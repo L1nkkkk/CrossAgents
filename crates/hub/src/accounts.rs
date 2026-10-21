@@ -27,6 +27,8 @@ pub struct Accounts {
     root: PathBuf,
     /// Running login processes by account id.
     logins: Arc<Mutex<HashMap<String, tokio::process::Child>>>,
+    /// How long `login` waits for the tool to print its link before answering.
+    url_wait: Duration,
 }
 
 impl Accounts {
@@ -43,6 +45,7 @@ impl Accounts {
                 .collect(),
             root,
             logins: Arc::default(),
+            url_wait: LOGIN_URL_WAIT,
         }
     }
 
@@ -204,7 +207,8 @@ impl Accounts {
     }
 
     /// Starts the provider's login tool for this account and returns the page to open.
-    /// The outcome arrives later as `account.login_finished`.
+    /// A link printed after the wait (e.g. while `npx` first downloads the tool) arrives
+    /// as a second `account.login_pending`. The outcome arrives as `account.login_finished`.
     pub async fn login(&self, id: &str) -> Result<LoginStarted, CoreError> {
         let account = self.store().get_account(id).await?;
         let login = self.provider(&account.provider)?.login_command(&account);
@@ -256,7 +260,7 @@ impl Accounts {
 
         let mut url = None;
         let mut tail = Vec::new();
-        let deadline = tokio::time::Instant::now() + LOGIN_URL_WAIT;
+        let deadline = tokio::time::Instant::now() + self.url_wait;
         while url.is_none() {
             match tokio::time::timeout_at(deadline, lines_rx.recv()).await {
                 Ok(Some(line)) => {
@@ -278,9 +282,19 @@ impl Accounts {
         let id_owned = id.to_owned();
         let provider = self.provider(&account.provider)?.clone();
         let logins = self.logins.clone();
+        let mut url_sent = url.is_some();
         tokio::spawn(async move {
             let mut rest = Vec::new();
             while let Some(line) = lines_rx.recv().await {
+                if !url_sent && let Some(late) = find_url(&line) {
+                    url_sent = true;
+                    let _ = bus
+                        .publish(EventKind::AccountLoginPending {
+                            id: id_owned.clone(),
+                            url: Some(late),
+                        })
+                        .await;
+                }
                 rest.push(line);
             }
             let exit = match logins.lock().await.remove(&id_owned) {
@@ -437,5 +451,136 @@ mod tests {
             Some("https://x.test/a")
         );
         assert!(find_url("no link here").is_none());
+    }
+
+    /// A provider whose login tool prints its link only after a delay.
+    struct SlowLogin(PathBuf);
+
+    #[async_trait::async_trait]
+    impl AccountProvider for SlowLogin {
+        fn name(&self) -> &str {
+            "slow"
+        }
+        fn default_home(&self) -> Option<PathBuf> {
+            None
+        }
+        async fn status(&self, _: &Account) -> AccountStatus {
+            AccountStatus {
+                logged_in: true,
+                auth_mode: None,
+                email: None,
+                plan: None,
+                subscription_until: None,
+                rate_limits: Vec::new(),
+                limit_reached: false,
+                credits: None,
+                source: None,
+                as_of: None,
+                note: None,
+            }
+        }
+        async fn sessions(
+            &self,
+            _: &Account,
+        ) -> Result<Vec<crossagents_core::SessionUsage>, CoreError> {
+            Ok(Vec::new())
+        }
+        async fn models(&self, _: &Account) -> Vec<crossagents_core::ModelInfo> {
+            Vec::new()
+        }
+        fn login_command(&self, _: &Account) -> crossagents_core::LoginCommand {
+            crossagents_core::LoginCommand {
+                command: vec![self.0.display().to_string()],
+                env: BTreeMap::new(),
+            }
+        }
+        fn agent_env(&self, _: &Account) -> Vec<(String, String)> {
+            Vec::new()
+        }
+    }
+
+    /// Like a first `npx -y @openai/codex login`, which downloads Codex before printing anything.
+    fn slow_login_tool(dir: &Path) -> PathBuf {
+        if cfg!(windows) {
+            let path = dir.join("login.cmd");
+            std::fs::write(
+                &path,
+                "@echo off\r\necho Starting local login server on http://localhost:1455.\r\n\
+                 ping -n 3 127.0.0.1 >nul\r\n\
+                 echo Open https://auth.example.test/oauth/authorize?x=1 to log in\r\n",
+            )
+            .unwrap();
+            path
+        } else {
+            let path = dir.join("login");
+            std::fs::write(
+                &path,
+                "#!/bin/sh\necho Starting local login server on http://localhost:1455.\nsleep 2\n\
+                 echo Open https://auth.example.test/oauth/authorize?x=1 to log in\n",
+            )
+            .unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            path
+        }
+    }
+
+    #[tokio::test]
+    async fn link_printed_after_the_wait_is_still_published() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(
+            crossagents_store_sqlite::SqliteStore::open(&dir.path().join("db.sqlite"))
+                .await
+                .unwrap(),
+        );
+        let bus = Arc::new(EventBus::new(store as Arc<dyn Store>));
+        let mut accounts = Accounts::new(
+            bus.clone(),
+            vec![Arc::new(SlowLogin(slow_login_tool(dir.path())))],
+            dir.path().join("accounts"),
+        );
+        accounts.url_wait = Duration::from_millis(300);
+        accounts
+            .create(CreateAccountRequest {
+                id: "slow-main".into(),
+                provider: "slow".into(),
+                label: None,
+                home: None,
+                import_default: false,
+            })
+            .await
+            .unwrap();
+
+        let mut rx = bus.subscribe();
+        let started = accounts.login("slow-main").await.unwrap();
+        assert_eq!(started.url, None);
+
+        let mut pending = Vec::new();
+        let finished = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                match rx.recv().await.unwrap().kind {
+                    EventKind::AccountLoginPending { id, url } if id == "slow-main" => {
+                        pending.push(url)
+                    }
+                    EventKind::AccountLoginFinished { id, ok, message } if id == "slow-main" => {
+                        return (ok, message);
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            pending,
+            [
+                None,
+                Some("https://auth.example.test/oauth/authorize?x=1".to_owned())
+            ]
+        );
+        assert!(finished.0, "{:?}", finished.1);
     }
 }
