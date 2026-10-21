@@ -46,7 +46,9 @@ function hubProxy(): Plugin {
             "content-type": upstream.headers.get("content-type") ?? "application/octet-stream",
             "cache-control": "no-cache",
           });
-          if (upstream.body) Readable.fromWeb(upstream.body as never).pipe(res);
+          // The browser closing a stream (e.g. the SSE on reload) aborts it; that is no
+          // reason to crash the dev server.
+          if (upstream.body) Readable.fromWeb(upstream.body as never).on("error", () => res.destroy()).pipe(res);
           else res.end();
         } catch (err) {
           if (abort.signal.aborted) return;

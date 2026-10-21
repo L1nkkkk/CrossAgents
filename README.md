@@ -83,7 +83,8 @@ crossagents run cancel <id>
 
 `apps/gui/` 是桌面 GUI（Electron + React），和 CLI 一样只是 hub 的客户端：先 `crossagents hub start`，
 GUI 读取 `~/.crossagents/hub.json` 与 `token` 连接（同样遵循 `CROSSAGENTS_HOME`）。
-可以登记 agent、发起 run、审批/驳回计划、跟踪任务与验收结果、看 agent 实时输出并对话、查看成本。
+可以登记 agent、发起 run、审批/驳回计划、跟踪任务与验收结果、看 agent 实时输出并对话、查看成本，
+以及管理账号（见下节）。
 
 ```sh
 cd apps/gui
@@ -107,6 +108,13 @@ crossagents account status codex-main                 # 套餐、额度窗口与
 crossagents account usage codex-main --by model       # token、缓存命中；还可按 day/origin/agent/role/run
 crossagents account models codex-main                 # 这个账号能用的模型
 ```
+
+GUI 里的「账号」页做同样的事：账号列表（登录状态、套餐），账号详情里有每个额度窗口的进度条
+（已用 %、窗口长度、重置倒计时，达到上限时变红）、余额、实时/快照标记，以及 token 用量图表
+（按天/模型/来源/agent/角色/run 分组，输入分为缓存命中与未命中，附命中率与合计）。
+「接入 Codex」向导对应 `crossagents setup codex`：环境 → 选择已有账号 / 导入本机 `~/.codex` / 新建 →
+登录（在系统浏览器打开登录页，完成后自动继续）→ 状态 → 选模型 → 建 `<账号>-planner` 与 `<账号>-worker` → 试连。
+Agents 页显示每个 agent 用的账号，登记表单可以选同一家的账号。
 
 令牌只在 hub 进程内用于查询额度，任何 API 和日志都不会输出令牌，邮箱打码显示。
 实时查询失败（没网、登录过期）时，回退到 Codex 会话日志里最近一次记录的额度，并标明时间。

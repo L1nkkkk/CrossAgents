@@ -6,7 +6,7 @@ import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { app, BrowserWindow, ipcMain, session, type IpcMainEvent, type IpcMainInvokeEvent, type WebContents } from "electron";
+import { app, BrowserWindow, ipcMain, session, shell, type IpcMainEvent, type IpcMainInvokeEvent, type WebContents } from "electron";
 
 const METHODS = new Set(["GET", "POST", "DELETE"]);
 const REQUEST_TIMEOUT_MS = 30_000;
@@ -94,6 +94,26 @@ ipcMain.handle("hub:request", async (event, method: unknown, path: unknown, body
       throw new Error(`cannot reach the hub: ${message(err)}`);
     }
     return { ok: true, response: { status: response.status, body: await response.text() } };
+  } catch (err) {
+    return { ok: false, error: message(err) };
+  }
+});
+
+/**
+ * Opens a login page in the system browser. Only well-formed `https:` URLs without
+ * credentials are accepted, so the page cannot launch other programs (`file:`, custom
+ * protocols) through this call.
+ */
+ipcMain.handle("shell:open-external", async (event, url: unknown) => {
+  try {
+    if (!fromApp(event)) throw new Error("request from an unknown page");
+    if (typeof url !== "string" || url.length > 4096) throw new Error("not a URL");
+    const parsed = new URL(url);
+    if (parsed.protocol !== "https:" || parsed.username || parsed.password) {
+      throw new Error(`only https links can be opened: ${parsed.protocol}`);
+    }
+    await shell.openExternal(parsed.href);
+    return { ok: true };
   } catch (err) {
     return { ok: false, error: message(err) };
   }

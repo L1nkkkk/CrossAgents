@@ -288,6 +288,7 @@ apps/
 | M2–M3 | 协作工具（MCP）、任务规格、hub 验收、固定 Pipeline：审批、worktree 并行、重试/升级、Reviewer、合并 | ✅ [任务书](tasks/M2.md) |
 | M4 | 插件目录（外部插件）、成本统计、收尾 | ✅ [任务书](tasks/M4.md) |
 | v2 | 桌面 GUI（Electron）：run 列表、计划审批、任务详情（验收输出、diff stat）、agent 实时输出与对话、成本面板 | ✅ [任务书](tasks/V2-GUI.md) |
+| M5 | 账号管理（先接 Codex）：套餐、额度、余额、token 与缓存命中；CLI 引导与 GUI 账号页、接入向导 | ✅ [任务书](tasks/M5.md) |
 | v2 后续 | 审批时编辑规格、完整 diff 查看、自由编排 Pipeline | 待做 |
 
 v1 的自动化测试全部用 mock agent 完成；与真实 Claude Code / Codex 的联调需要用户本人登录后进行。

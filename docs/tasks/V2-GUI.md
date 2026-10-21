@@ -25,7 +25,7 @@
 | **外壳用 Electron，不用 Tauri** | 前后端分离：GUI 外壳只剩 TypeScript，不再需要第二个 Rust/Cargo 工程和 WebView2；各平台渲染一致（自带 Chromium），打包工具（electron-builder）成熟。代价是体积大（免安装目录约 370 MB），对本地开发工具可以接受。两套外壳不并存 |
 | **主进程只做传输**：`hub:request`（method, path, body）与 `hub:events-start` 两个 IPC 通道，外加连接状态 | 业务逻辑全在 hub（DESIGN §11）。页面不能直接请求：hub 没有 CORS，`EventSource` 也带不了 `Authorization` 头 |
 | **令牌只在主进程**：主进程读 `token`、加 `Authorization` 头、转发到 `http://127.0.0.1:<port>`；页面只拿到状态码和响应体 | 页面里出问题（XSS 等）也拿不到令牌。主进程只接受 `GET`/`POST`/`DELETE` 和 `/v1/` 开头的路径，只响应来自本应用页面的 IPC |
-| preload 用 `contextBridge` 只暴露 `window.crossagents` 的四个函数：`request`、`startEvents`、`onEvent`、`onStatus` | 最小接口；不暴露 `ipcRenderer` 或任何 Node API |
+| preload 用 `contextBridge` 只暴露 `window.crossagents` 的五个函数：`request`、`startEvents`、`onEvent`、`onStatus`，以及 M5 加的 `openExternal`（只接受 `https:`，见 [M5](M5.md) §5） | 最小接口；不暴露 `ipcRenderer` 或任何 Node API |
 | **安全设置**：`contextIsolation: true`、`nodeIntegration: false`、`sandbox: true`；`index.html` 里有 CSP（`script-src 'self'`、`connect-src 'self'` 等）；只加载本地 `dist/index.html`，不加载远程内容；拒绝新窗口、拒绝导航到别处、拒绝 `<webview>`、拒绝所有权限请求 | Electron 官方安全清单的要点。开发时 Vite 插件只在 dev server 上放宽 CSP（HMR 需要内联脚本和 WebSocket），构建产物保持严格 |
 | 每次请求都重新读 `hub.json`（端口）与 `token`，路径遵循 `CROSSAGENTS_HOME` | hub 重启换端口、换令牌后 GUI 无需重启 |
 | SSE 在主进程读取，原样把 `data` 转发给页面（`hub:event`），断线 2 秒后带 `Last-Event-ID` 重连；页面刷新时重新开始 | 不重复、不丢事件；主进程不解析事件类型，新增事件无需改外壳 |

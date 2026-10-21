@@ -12,6 +12,8 @@ export interface CrossAgentsBridge {
   onEvent(listener: (data: string) => void): () => void;
   /** "connecting", "connected" or "offline: <reason>". Returns an unsubscribe function. */
   onStatus(listener: (status: string) => void): () => void;
+  /** Opens an `https:` URL in the system browser (the main process refuses anything else). */
+  openExternal(url: string): Promise<void>;
 }
 
 declare global {

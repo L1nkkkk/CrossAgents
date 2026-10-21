@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from 
 import type { Agent } from "@bindings/Agent";
 import type { Role } from "@bindings/Role";
 import { api, errorText } from "../api";
+import { accountOf, accountTitle, useAccounts } from "../accounts";
 import { navigate } from "../App";
 import { Badge, ErrorBox, Field, useAgents } from "../components";
 import { useHubData, useTranscript } from "../hub";
@@ -30,6 +31,7 @@ export function AgentsView({ selected }: { selected?: string }) {
             <div className="muted small">
               {a.role} · {a.plugin}
               {a.model ? `/${a.model}` : ""}
+              {accountOf(a) ? ` · 账号 ${accountOf(a)}` : ""}
             </div>
           </a>
         ))}
@@ -88,7 +90,14 @@ function AgentConsole({ agent }: { agent: Agent }) {
         <Badge status={agent.status} />
         <span className="muted small">
           {agent.role} · {agent.plugin}
-          {agent.model ? `/${agent.model}` : ""} · <code>{agent.cwd}</code>
+          {agent.model ? `/${agent.model}` : ""}
+          {accountOf(agent) && (
+            <>
+              {" · 账号 "}
+              <a href={`#/accounts/${encodeURIComponent(accountOf(agent)!)}`}>{accountOf(agent)}</a>
+            </>
+          )}{" "}
+          · <code>{agent.cwd}</code>
         </span>
         <div className="spacer" />
         {agent.status === "running" && (
@@ -141,10 +150,14 @@ function NewAgentForm({ onCreated }: { onCreated: (agent: Agent) => void }) {
   const [model, setModel] = useState("");
   const [role, setRole] = useState<Role>("worker");
   const [cwd, setCwd] = useState("");
+  const [account, setAccount] = useState("");
   const [error, setError] = useState<string>();
   const [busy, setBusy] = useState(false);
   const pluginValue = plugin || plugins.data?.[0]?.name || "";
   const models = plugins.data?.find((p) => p.name === pluginValue)?.models ?? [];
+  // Only accounts of the same vendor can run this plugin.
+  const accounts = (useAccounts().data ?? []).filter((a) => a.provider === pluginValue);
+  const accountValue = accounts.some((a) => a.id === account) ? account : "";
 
   async function submit(e: FormEvent) {
     e.preventDefault();
@@ -158,7 +171,7 @@ function NewAgentForm({ onCreated }: { onCreated: (agent: Agent) => void }) {
         model: model.trim() || null,
         role,
         cwd: cwd.trim(),
-        config: {},
+        config: accountValue ? { account: accountValue } : {},
       });
       onCreated(agent);
     } catch (err) {
@@ -189,6 +202,18 @@ function NewAgentForm({ onCreated }: { onCreated: (agent: Agent) => void }) {
           </select>
         </Field>
       </div>
+      {accounts.length > 0 && (
+        <Field label="账号">
+          <select value={accountValue} onChange={(e) => setAccount(e.target.value)}>
+            <option value="">（不绑定：用 {pluginValue} 的默认登录）</option>
+            {accounts.map((a) => (
+              <option key={a.id} value={a.id}>
+                {accountTitle(a)}
+              </option>
+            ))}
+          </select>
+        </Field>
+      )}
       <Field label="模型（可选）">
         <input list="models" value={model} onChange={(e) => setModel(e.target.value)} />
         <datalist id="models">

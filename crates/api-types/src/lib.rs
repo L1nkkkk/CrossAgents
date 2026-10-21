@@ -281,6 +281,9 @@ mod tests {
         Event::export_all(&cfg).unwrap();
         crossagents_core::Task::export_all(&cfg).unwrap();
         crossagents_core::Run::export_all(&cfg).unwrap();
+        // Account responses that no exported API type references.
+        AccountStatus::export_all(&cfg).unwrap();
+        ModelInfo::export_all(&cfg).unwrap();
     }
 
     #[test]

@@ -1,9 +1,11 @@
 import { useEffect, useState } from "react";
 import { api } from "./api";
 import { useConnectionStatus } from "./hub";
+import { AccountDetailView, AccountsView } from "./views/Accounts";
 import { AgentsView } from "./views/Agents";
 import { RunDetailView } from "./views/RunDetail";
 import { RunsView } from "./views/Runs";
+import { SetupView } from "./views/Setup";
 import { TaskDetailView } from "./views/TaskDetail";
 import { UsageView } from "./views/Usage";
 
@@ -39,6 +41,10 @@ function Page({ route }: { route: string[] }) {
       return <AgentsView selected={a} />;
     case "usage":
       return <UsageView />;
+    case "accounts":
+      return a ? <AccountDetailView key={a} id={a} /> : <AccountsView />;
+    case "setup":
+      return <SetupView />;
     default:
       return <RunsView />;
   }
@@ -61,7 +67,8 @@ function Connection() {
 
 export function App() {
   const route = useRoute();
-  const section = route[0] ?? "runs";
+  // The setup wizard belongs to the accounts section.
+  const section = route[0] === "setup" ? "accounts" : (route[0] ?? "runs");
   const link = (to: string, label: string) => (
     <a href={`#/${to}`} className={section === to ? "active" : ""}>
       {label}
@@ -73,6 +80,7 @@ export function App() {
         <div className="brand">CrossAgents</div>
         {link("runs", "Runs")}
         {link("agents", "Agents")}
+        {link("accounts", "账号")}
         {link("usage", "用量")}
         <div className="spacer" />
         <Connection />

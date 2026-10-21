@@ -2,14 +2,22 @@
 // through the preload bridge to the main process, which adds the bearer token; in a plain
 // browser they go to the same origin (the Vite dev server forwards them, see vite.config.ts).
 
+import type { Account } from "@bindings/Account";
+import type { AccountStatus } from "@bindings/AccountStatus";
+import type { AccountUsageGroup } from "@bindings/AccountUsageGroup";
+import type { AccountUsageResponse } from "@bindings/AccountUsageResponse";
 import type { Agent } from "@bindings/Agent";
 import type { ApiError as ApiErrorJson } from "@bindings/ApiError";
+import type { CreateAccountRequest } from "@bindings/CreateAccountRequest";
 import type { CreateAgentRequest } from "@bindings/CreateAgentRequest";
 import type { CreateRunRequest } from "@bindings/CreateRunRequest";
 import type { HubInfo } from "@bindings/HubInfo";
+import type { ListAccountsResponse } from "@bindings/ListAccountsResponse";
 import type { ListAgentsResponse } from "@bindings/ListAgentsResponse";
 import type { ListPluginsResponse } from "@bindings/ListPluginsResponse";
 import type { ListRunsResponse } from "@bindings/ListRunsResponse";
+import type { LoginStarted } from "@bindings/LoginStarted";
+import type { ModelInfo } from "@bindings/ModelInfo";
 import type { RejectRunRequest } from "@bindings/RejectRunRequest";
 import type { Run } from "@bindings/Run";
 import type { RunDetail } from "@bindings/RunDetail";
@@ -96,7 +104,28 @@ export const api = {
   cancelRun: (key: string) => request<RunDetail>("POST", `/v1/runs/${enc(key)}/cancel`),
 
   usage: (by: UsageGroup) => request<UsageResponse>("GET", `/v1/usage?by=${by}`),
+
+  listAccounts: () => request<ListAccountsResponse>("GET", "/v1/accounts"),
+  createAccount: (req: CreateAccountRequest) => request<Account>("POST", "/v1/accounts", req),
+  getAccount: (id: string) => request<Account>("GET", `/v1/accounts/${enc(id)}`),
+  removeAccount: (id: string) => request<void>("DELETE", `/v1/accounts/${enc(id)}`),
+  accountStatus: (id: string) => request<AccountStatus>("GET", `/v1/accounts/${enc(id)}/status`),
+  accountUsage: (id: string, by: AccountUsageGroup) =>
+    request<AccountUsageResponse>("GET", `/v1/accounts/${enc(id)}/usage?by=${by}`),
+  accountModels: (id: string) => request<ModelInfo[]>("GET", `/v1/accounts/${enc(id)}/models`),
+  login: (id: string) => request<LoginStarted>("POST", `/v1/accounts/${enc(id)}/login`),
 };
+
+/**
+ * Opens a link in the system browser. In Electron the main process only accepts `https:`;
+ * in a plain browser it opens a new tab (the caller shows the link as well, in case a
+ * popup blocker stops it).
+ */
+export async function openExternal(url: string): Promise<void> {
+  if (!/^https:\/\//i.test(url)) throw new Error("only https links can be opened");
+  if (bridge) await bridge.openExternal(url);
+  else window.open(url, "_blank", "noopener,noreferrer");
+}
 
 export function errorText(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
