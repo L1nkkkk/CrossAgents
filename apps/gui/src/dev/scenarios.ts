@@ -133,6 +133,7 @@ function qoderRegionsState(): MockState {
       connected_at: ago(0),
       local: true,
       online: true,
+      capabilities: ["accounts", "account_binding", "plugin_ops", "terminal", "workspaces"],
       // `installed` only means the CLI was found; the CN account above is still signed out.
       plugins: [intl, cn].map((p) => ({
         name: p.name,
@@ -272,6 +273,7 @@ export const SCENARIOS: Scenario[] = [
           connected_at: now,
           local: true,
           online: true,
+          capabilities: ["accounts", "account_binding", "plugin_ops", "terminal", "workspaces"],
           plugins: state.plugins.map((p) => ({
             name: p.name,
             installed: p.models.length > 0,
@@ -294,6 +296,7 @@ export const SCENARIOS: Scenario[] = [
           connected_at: now,
           local: false,
           online: true,
+          capabilities: ["accounts", "account_binding", "plugin_ops", "terminal", "workspaces"],
           plugins: macPlugins.map((p) => ({
             name: p.name,
             installed: true,
@@ -316,6 +319,7 @@ export const SCENARIOS: Scenario[] = [
           connected_at: ago(60 * 6),
           local: false,
           online: false,
+          capabilities: ["terminal"],
           plugins: [],
         },
       ];

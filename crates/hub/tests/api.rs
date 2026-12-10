@@ -2522,6 +2522,7 @@ async fn run_history_outlives_the_run() {
         title: "登录页".into(),
         repo: PathBuf::from("/repo"),
         lead: AgentId::new(),
+        node: None,
         created_at: now,
         updated_at: now,
     };
@@ -2529,6 +2530,8 @@ async fn run_history_outlives_the_run() {
     let run = Run {
         origin_chat_id: None,
         work_id: Some(work.id),
+        node: None,
+        worktrees_root: None,
         continuation: None,
         landed: None,
         lead_note: None,
