@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use async_trait::async_trait;
@@ -21,6 +21,10 @@ use crossagents_core::{
 };
 use serde_json::Value;
 
+use crossagents_drivers::codex_native::ModelCatalog;
+
+mod models;
+
 pub const USAGE_URL: &str = "https://chatgpt.com/backend-api/wham/usage";
 const LIVE_TTL: Duration = Duration::from_secs(60);
 
@@ -28,6 +32,8 @@ const LIVE_TTL: Duration = Duration::from_secs(60);
 type ScanEntry = (SystemTime, u64, Option<SessionUsage>);
 
 pub struct CodexAccounts {
+    plugins: Option<crate::PluginRegistry>,
+    catalogs: Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<models::Snapshot>>>>,
     usage_url: String,
     http: reqwest::Client,
     live: Mutex<HashMap<PathBuf, (Instant, AccountStatus)>>,
@@ -45,9 +51,16 @@ impl Default for CodexAccounts {
 }
 
 impl CodexAccounts {
+    pub(crate) fn with_plugins(mut self, plugins: crate::PluginRegistry) -> Self {
+        self.plugins = Some(plugins);
+        self
+    }
+
     /// `usage_url` is configurable so tests can point it at a local server.
     pub fn with_usage_url(usage_url: impl Into<String>) -> Self {
         Self {
+            plugins: None,
+            catalogs: Mutex::default(),
             usage_url: usage_url.into(),
             http: reqwest::Client::builder()
                 .timeout(Duration::from_secs(10))
@@ -727,37 +740,24 @@ impl AccountProvider for CodexAccounts {
         Ok(result)
     }
 
-    /// The models Codex itself lists for this login (`models_cache.json`, refreshed by
-    /// Codex), ordered by its priority.
+    fn forget_status(&self, account: &Account) {
+        self.live.lock().unwrap().remove(&account.home);
+        self.catalogs.lock().unwrap().remove(&account.home);
+    }
+
     async fn models(&self, account: &Account) -> Vec<ModelInfo> {
-        let Ok(text) = std::fs::read_to_string(account.home.join("models_cache.json")) else {
-            return Vec::new();
+        let disk = ModelCatalog::read(&account.home);
+        let Some(plugins) = &self.plugins else {
+            return disk.models;
         };
-        let Ok(cache) = serde_json::from_str::<Value>(&text) else {
-            return Vec::new();
-        };
-        let mut models: Vec<(i64, ModelInfo)> = cache["models"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|m| m["visibility"].as_str() == Some("list"))
-            .filter_map(|m| {
-                let id = m["slug"].as_str()?.to_owned();
-                Some((
-                    m["priority"].as_i64().unwrap_or(i64::MAX),
-                    ModelInfo {
-                        name: m["display_name"].as_str().unwrap_or(&id).to_owned(),
-                        description: m["description"].as_str().map(str::to_owned),
-                        context_window: m["context_window"].as_u64(),
-                        credit_multiplier: None,
-                        efforts: crossagents_drivers::codex_native::parse_model_efforts(m),
-                        id,
-                    },
-                ))
-            })
-            .collect();
-        models.sort_by_key(|(priority, _)| *priority);
-        models.into_iter().map(|(_, m)| m).collect()
+        let snapshot = self
+            .catalogs
+            .lock()
+            .unwrap()
+            .entry(account.home.clone())
+            .or_default()
+            .clone();
+        snapshot.lock().await.resolve(account, plugins, disk).await
     }
 
     async fn login_command(&self, account: &Account) -> LoginCommand {
