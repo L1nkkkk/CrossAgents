@@ -11,6 +11,7 @@ import { ApiError, api, errorText } from "../api";
 import { navigate } from "../App";
 import { avatarDataUrlFromFile } from "../avatarImages";
 import { ChatAvatar } from "../ChatAvatar";
+import { UiUpdateCard } from "../UiUpdateCard";
 import { ErrorBox, FamilyMark, Icon, VendorMark, ago, type IconName } from "../components";
 import { onHubEvent, useConnectionStatus } from "../hub";
 import { useNodePlugins, useSettingsNode } from "../nodes";
@@ -281,6 +282,7 @@ function AboutPage() {
         </div>
       </div>
       <HubUpdateCard hub={hub} onReconnected={() => void api.info().then(setHub, () => {})} />
+      <UiUpdateCard />
       <UpdateCard />
     </section>
   );

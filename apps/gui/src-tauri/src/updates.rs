@@ -41,7 +41,7 @@ fn normalize_proxy(raw: &str) -> Option<Url> {
     Url::parse(&with_scheme).ok()
 }
 
-fn system_proxy_url() -> Option<Url> {
+pub(crate) fn system_proxy_url() -> Option<Url> {
     for key in [
         "HTTPS_PROXY",
         "https_proxy",

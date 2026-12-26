@@ -6,6 +6,18 @@ export type HubResponse = { status: number; body: string };
 /** A development build of the hub running where the GUI's own would (src-tauri/src/startup.rs). */
 export type DevHub = { exe: string; running: string; shipped: string };
 
+export type UiUpdateAction = "status" | "check" | "download" | "apply" | "rollback";
+export type UiUpdateState = {
+  enabled: boolean;
+  active: number;
+  previous: number;
+  pending?: boolean;
+  available?: number | null;
+  size?: number | null;
+  staged?: number | null;
+  note?: string | null;
+};
+
 /** Where the GUI's own update stands (src-tauri/src/updates.rs). Times are ISO strings. */
 export type UpdateState =
   | { state: "manual"; current: string; reason: string }
@@ -330,7 +342,10 @@ export interface CrossAgentsBridge {
   notify?(notice: { title: string; body: string; agentId?: string }): void;
   /** The person clicked a notice: open that conversation. Returns an unsubscribe function. */
   onNoticeOpen?(listener: (agentId: string) => void): () => void;
-  /** The GUI's update, and checking or installing it. `null`: this build does not update itself. */
+  /** Updates to signed, same-origin interface resources within this desktop release. */
+  uiUpdate?(action: UiUpdateAction, revision?: number): Promise<UiUpdateState>;
+  uiReady?(revision: number): Promise<void>;
+  /** The desktop application's installer. */
   updates?: {
     get(): Promise<UpdateState | null>;
     check(): Promise<UpdateState | null>;

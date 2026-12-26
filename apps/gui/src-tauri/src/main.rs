@@ -26,6 +26,7 @@ mod routes;
 mod startup;
 mod terminal;
 mod transfer;
+mod ui_updates;
 mod updates;
 
 struct Hub {
@@ -315,8 +316,12 @@ fn main() {
         updates::updates_get,
         updates::updates_check,
         updates::updates_install,
+        ui_updates::ui_ready,
+        ui_updates::ui_update,
     ];
+    let (ui, context) = ui_updates::UiUpdates::attach(tauri::generate_context!());
     tauri::Builder::default()
+        .manage(ui)
         .plugin(tauri_plugin_single_instance::init(|app, _, _| {
             desktop::show_window(app)
         }))
@@ -383,6 +388,7 @@ fn main() {
         })
         .setup(|app| {
             let app_handle = app.handle().clone();
+            app.state::<ui_updates::UiUpdates>().initialize(&app_handle);
             app.manage(extensions::Extensions::new(&app_handle)?);
             app.manage(remote::Remote::new(&app_handle)?);
             app.manage(file_preview::Previews::new(&app_handle)?);
@@ -443,6 +449,7 @@ fn main() {
                     NewWindowResponse::Deny
                 })
                 .build()?;
+            ui_updates::watch(app.handle());
             desktop::install_tray(app.handle())?;
             desktop::install_notice_actions(app.handle())?;
             desktop::start_edge_dock_watcher(app.handle());
@@ -457,7 +464,7 @@ fn main() {
                 let _ = window.hide();
             }
         })
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("build CrossAgents Tauri")
         .run(|app, event| {
             if matches!(event, tauri::RunEvent::Exit) {

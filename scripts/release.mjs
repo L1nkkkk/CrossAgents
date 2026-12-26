@@ -3,6 +3,7 @@
 // 两条版本线：桌面（apps/gui 和它捆的 CLI，一个版本号）和 Hub（crates/hub，自己计数）。
 //
 // 用法：
+//   node scripts/release.mjs --ui-only 1 [--dry-run]  # 仅发布与当前壳匹配的前端资源
 //   node scripts/release.mjs              # 两条线一起发：各自补丁位 +1
 //   node scripts/release.mjs 0.2.0        # 指定桌面版本（--hub-only 时是 Hub 版本）
 //   node scripts/release.mjs --dry-run    # 只跑检查，什么都不改
@@ -29,6 +30,11 @@ const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const RELEASES_REPO = "L1nkkkk/CrossAgents-releases";
 const TAURI_UPDATE_ENDPOINT = `https://github.com/${RELEASES_REPO}/releases/latest/download/latest.json`;
 const args = process.argv.slice(2);
+if (args.includes("--ui-only")) {
+  const { releaseUi } = await import("./release-ui.mjs");
+  releaseUi(args);
+  process.exit(0);
+}
 const dryRun = args.includes("--dry-run");
 const skipPublish = args.includes("--skip-publish");
 const hubOnly = args.includes("--hub-only");

@@ -76,6 +76,8 @@ export function installTauriBridge() {
   }
 
   const bridge: CrossAgentsBridge = {
+    uiUpdate: (action, revision = 0) => invoke("ui_update", { action, revision }),
+    uiReady: (revision) => invoke("ui_ready", { revision }),
     updates: {
       get: getUpdate,
       check: checkUpdate,

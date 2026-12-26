@@ -46,6 +46,8 @@ export type Outgoing = {
 };
 
 let items: Outgoing[] = [];
+/** A reload would lose the retry id and attachments of an unacknowledged message. */
+export const hasUnsentMessages = () => items.some((item) => !item.id);
 let next = 0;
 const listeners = new Set<() => void>();
 
