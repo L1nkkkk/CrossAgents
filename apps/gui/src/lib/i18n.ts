@@ -187,7 +187,7 @@ const zhCN = {
   "home.titleField": "标题（可选）",
   "home.titlePlaceholder": "不填则由需求生成",
   "home.escalate": "失败后升级到",
-  "home.reviewer": "默认 Reviewer",
+  "home.reviewer": "默认审核人",
   "home.parallel": "并行数",
   "home.maxUsd": "预算上限（美元）",
   "home.maxMinutes": "时间上限（分钟）",

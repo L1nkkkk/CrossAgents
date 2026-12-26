@@ -1197,6 +1197,21 @@ export const SCENARIOS: Scenario[] = [
   { key: "paused", label: "run 已暂停", hint: "中间只有一行「已暂停」提示，展开看全文；计划、run 信息、策略都在右侧栏", build: () => pausedRun() },
   { key: "review", label: "审查任务", hint: "#c 已报告完成：整个任务的 diff 带行号，点行号写意见，可发给 worker 或打回重做", build: () => reviewRun() },
   { key: "landing", label: "落地前总 diff", hint: "所有任务都已合并、等落地：展开「查看全部改动」看 run 分支对 main 的总 diff", build: () => landingRun() },
+  { key: "work-review", label: "完成后审核分支", hint: "选择审核模型或同仓库的已有会话，不合并", build: () => {
+    const scene = landingRun();
+    const { run } = scene.state.runs[0];
+    run.status = "completed";
+    run.summary = "OAuth 登录改动已完成，等待审核。";
+    scene.state.sessions = scene.state.agents.filter((a) => a.cwd === run.repo && a.id !== run.planner).map((agent) => ({
+      agent: { ...agent, status: "idle" }, state: "idle", busy_with: null, last_execution: null, can_use: true, reason: null, unguarded: false,
+    }));
+    for (const { agent } of scene.state.sessions) {
+      scene.state.transcripts.set(agent.id, transcript(agent, [
+        turn({ input: "之前的登录方案", minutesAgo: 90, items: [say("已整理登录流程。")] }),
+      ]));
+    }
+    return scene;
+  } },
   { key: "sync", label: "落地等冲突解决", hint: "main 动过且和 run 冲突：hub 建了 #sync-main 交给 Rex，run 页写明原因，合并后再落地", build: () => syncRun() },
   { key: "reroute", label: "额度改派", hint: "Mia 的账号额度用完，#b 改到另一个账号；任务卡片写明原因", build: () => rerouteRun() },
   { key: "handoff", label: "交接卡", hint: "右侧栏的任务列表里每个任务下一条交接链：#a 派活、#c 返工后改派给 Mia、#d 升级给 Kai 还有问题没答、#b 额度改派（稍后到）；点节点展开卡片", build: () => handoffRun() },

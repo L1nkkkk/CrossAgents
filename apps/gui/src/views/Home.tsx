@@ -26,6 +26,8 @@ import { bypassOnlyReasonOf, configWithPermission, permissionOf, type Permission
 import { PermissionPicks, applyPermission } from "../permissionPicks";
 import * as draft from "../lib/draft";
 import { useQuota } from "./Quota";
+import { ReviewerPicker } from "../ReviewerPicker";
+import { reviewCatalog, reviewEntry, type Reviewer } from "../lib/workReview";
 import { PRESETS, presetPolicy, type Preset } from "../lib/policy";
 import { ChipMenu, type MenuItem } from "../menu";
 import { mentionsFor, sessionMentionsFor, useMention } from "../mention";
@@ -215,7 +217,7 @@ export function HomeView({
   const [workPerm, setWorkPerm] = useState<PermissionChoice>();
   const [workerReasoning, setWorkerReasoning] = useState<{ key: string; choice: ReasoningChoice }>();
   const [escalate, setEscalate] = useState("");
-  const [reviewer, setReviewer] = useState("");
+  const [reviewer, setReviewer] = useState<Reviewer>();
   const [continuation, setContinuation] = useState(false);
   const [continuationAttempts, setContinuationAttempts] = useState(3);
   const [continuationInterval, setContinuationInterval] = useState(60);
@@ -351,6 +353,10 @@ export function HomeView({
   // a role says how a session was made, not what it may do (docs/AGENT-WORKSPACE.md §2.1).
   const team = here.filter((a) => a.id !== chosenSession?.agent.id && a.id !== leadAgent?.id && (!where || wsKey(a.cwd) === wsKey(where)));
   const workers = team;
+  const reviewerModels = mode === "run" ? reviewCatalog(plugins.data ?? [], nodeAccounts) : [];
+  const reviewerSession = reviewer?.kind === "session" ? team.find((a) => a.id === reviewer.id) : undefined;
+  const reviewerModel = reviewEntry(reviewerModels, reviewer);
+  useEffect(() => setReviewer(undefined), [activeNodeId, where]);
   // 自动 (none picked) is a worker on the lead's login and the cheaper sibling of its model, not whoever worked last.
   const chosenWorker = worker ? workers.find((a) => a.name === worker) : undefined;
   // A chat needs only a model: the remembered one if the hub still offers it, else the first.
@@ -424,7 +430,7 @@ export function HomeView({
    * To carry a conversation on, pick that session by name under 已有会话. Workers are reused:
    * one is a template each task clones, not a conversation anyone reads.
    */
-  async function agentFor(role: "planner" | "worker", choice: Choice, dir: string, effort?: string, reuse = true, permission?: PermissionChoice): Promise<Agent> {
+  async function agentFor(role: "planner" | "worker" | "reviewer", choice: Choice, dir: string, effort?: string, reuse = true, permission?: PermissionChoice): Promise<Agent> {
     const { plugin, model, account } = choice;
     // The picked session leads this run: it cannot also be reused as the default worker.
     const found = reuse && everyone.find((a) => a.id !== chosenSession?.agent.id && a.role === role && a.plugin === plugin && a.model === model && accountOf(a) === account && wsKey(a.cwd) === wsKey(dir));
@@ -559,6 +565,10 @@ export function HomeView({
   async function submit() {
     if (mode === "chat") return startChat();
     if (!ready || (!lead && !chosenImport) || !where) return;
+    if (reviewer && !reviewerSession && (!reviewerModel || reviewerModel.blocked)) {
+      setError("默认审核人已不可用，请在「选项」中重新选择模型或会话。");
+      return;
+    }
     setBusy(true);
     setError(undefined);
     try {
@@ -595,6 +605,9 @@ export function HomeView({
       // A worker that already existed keeps its own permission until changed here: set it
       // before the run starts, so the first task already follows the choice.
       if (workerPermission !== permissionOf(workerAgent)) await applyPermission(workerAgent, workerPermission);
+      const reviewAgent = reviewer?.kind === "model"
+        ? await agentFor("reviewer", reviewer, where, reviewer.effort, false)
+        : reviewerSession;
       const run = await api.createRun({
         request: request.trim(),
         title: title.trim() || null,
@@ -602,7 +615,7 @@ export function HomeView({
         ...runSessionFields(chosenSession),
         worker: workerAgent.id,
         escalate: escalate || null,
-        reviewer: reviewer || null,
+        reviewer: reviewAgent?.id ?? null,
         auto_approve: false,
         max_parallel: maxParallel ? Number(maxParallel) : null,
         max_attempts: null,
@@ -1318,9 +1331,12 @@ export function HomeView({
               <Field label={t("home.escalate")}>
                 <AgentSelect agents={workers} value={escalate} onChange={setEscalate} empty={t("home.notUsed")} />
               </Field>
-              <Field label={t("home.reviewer")}>
-                <AgentSelect agents={team} value={reviewer} onChange={setReviewer} empty={t("home.notUsed")} />
-              </Field>
+              <div className="field">
+                <span>{t("home.reviewer")}</span>
+                <ReviewerPicker optional catalog={reviewerModels} sessions={team.map((agent) => ({ agent }))}
+                  value={reviewer} onChange={setReviewer} />
+                {reviewer && <span className="muted">供未单独指定审核人的任务使用。默认按所选配置新开审核会话。</span>}
+              </div>
             </div>
             <div className="row row-top">
               <div className="field">

@@ -290,7 +290,7 @@ export function WorkView({ workId, roundId }: { workId: string; roundId?: string
 
   const bottom =
     currentRun && (currentRun.status === "completed" || (currentRun.status === "running" && allEnded)) ? (
-      <Ending run={currentRun} closing={currentRun.status === "running"} onDone={reloadAll} />
+      <Ending key={currentRun.id} run={currentRun} closing={currentRun.status === "running"} onDone={reloadAll} />
     ) : undefined;
 
   const side = (

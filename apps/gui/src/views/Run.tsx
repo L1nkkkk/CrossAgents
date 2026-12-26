@@ -68,6 +68,8 @@ import { cursorMode, reasoningModels, usesVariantReasoning } from "../lib/reason
 import { refusedTasks, unusableOf } from "../lib/unusable";
 import { StateWord, TaskChanges } from "../parts";
 import { RunChanges, TaskReview } from "../review";
+import { WorkReviewDialog } from "../WorkReviewDialog";
+import { landingMessage } from "../lib/workReview";
 import { InlineNeeds } from "../inlineask";
 import { RelayBanner } from "../relay";
 import { useQuestions } from "../questions";
@@ -220,7 +222,7 @@ export function RunView({
   );
 
   const bottom =
-    run.status === "completed" || (run.status === "running" && allEnded) ? <Ending run={run} closing={run.status === "running"} onDone={detail.reload} /> : undefined;
+    run.status === "completed" || (run.status === "running" && allEnded) ? <Ending key={run.id} run={run} closing={run.status === "running"} onDone={detail.reload} /> : undefined;
 
   const side = <RunRail run={run} tasks={tasks} agents={agents.data} selectedTask={selectedTask} onPolicyChange={detail.reload} />;
 
@@ -745,6 +747,7 @@ function LeadPhaseModelsCard({ run, agents, onDone }: { run: Run; agents?: Agent
  * where the result landed and the whole diff open under it.
  */
 export function Ending({ run, closing, onDone }: { run: Run; closing: boolean; onDone: () => void }) {
+  const [reviewing, setReviewing] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
   async function act(action: () => Promise<unknown>) {
@@ -761,9 +764,10 @@ export function Ending({ run, closing, onDone }: { run: Run; closing: boolean; o
   }
   const landed = run.landed;
   // A run that only answered has nothing to land (docs/tasks/W1.md §4).
-  const diff = useHubData(() => (landed || run.in_place ? Promise.resolve(undefined) : api.runDiff(run.id)), [run.id, !!landed], () => false);
+  const diff = useHubData(() => (landed || run.in_place ? Promise.resolve(undefined) : api.runDiff(run.id)), [run.id, !!landed, closing], () => false);
   const empty = !!diff.data && !diff.data.diff.trim();
   const landable = !landed && !run.in_place && !empty;
+  const reviewable = landable && !closing && !!run.branch && !!run.base_branch;
   // The line's gist: what the lead concluded, else where it ended.
   const gist = run.summary
     ? firstSentence(run.summary)
@@ -778,7 +782,7 @@ export function Ending({ run, closing, onDone }: { run: Run; closing: boolean; o
             : `结果在 ${run.branch}，还没进 ${run.base_branch}`;
   return (
     <div className="done-line">
-      <OneLine tone={closing ? "warn" : "ok"} icon={<span className="done-glyph" aria-hidden="true">{closing ? "○" : "✓"}</span>} title={closing ? "收尾中" : "完成"} summary={gist}>
+      <OneLine tone={closing ? "warn" : "ok"} icon={<span className="done-glyph" aria-hidden="true">{closing ? "○" : "✓"}</span>} title={closing ? "收尾中" : landable && run.branch ? "完成 · 未合并" : "完成"} summary={gist}>
         {run.in_place ? (
           <div className="small muted">
             改动已直接写在 <code>{run.repo}</code>
@@ -797,11 +801,15 @@ export function Ending({ run, closing, onDone }: { run: Run; closing: boolean; o
         )}
         {landable && <RunChanges run={run} />}
         {run.summary && <Prose text={run.summary} />}
-        <ErrorBox error={error} />
       </OneLine>
-      <div className="done-actions">
+      <div className="done-actions" style={{ flexWrap: "wrap", maxWidth: "100%" }}>
         {landable && (
           <>
+            {reviewable && (
+              <button className="ghost small" disabled={busy} onClick={() => setReviewing(true)} title="选择模型或已有会话审核分支改动">
+                审核改动
+              </button>
+            )}
             <button className="primary small" disabled={busy} onClick={() => act(() => api.landRun(run.id, "merge"))} title={`在 ${run.base_branch} 上生成一个合并提交`}>
               合并进 {run.base_branch}
             </button>
@@ -816,6 +824,8 @@ export function Ending({ run, closing, onDone }: { run: Run; closing: boolean; o
           </button>
         )}
       </div>
+      {error && <div role="alert" style={{ width: "100%", maxHeight: "22vh", overflow: "auto" }}><ErrorBox error={landingMessage(error, run)} /></div>}
+      {reviewing && reviewable && <WorkReviewDialog run={run} close={() => setReviewing(false)} />}
     </div>
   );
 }
