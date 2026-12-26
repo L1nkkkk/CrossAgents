@@ -112,8 +112,11 @@ Windows 安装版打开即用，自带的 `hub` 会在后台自动启动：
 1. **添加账号与项目**：在左侧栏或首页「新建」中选择项目仓库（或直接开启独立对话），绑定已登录的 Claude Code、Codex、Antigravity、Gemini、Cursor 或 Qoder 账号。
 2. **直接对话（Chat）或协同工作（Work）**：
    - **日常对话（Chat）**：选择执行节点、目录、模型与推理强度即可开聊，支持图片/PDF 附件、`@会话` 拖放引用、独立 Git Worktree 分支隔离与多模型 Council 会诊；每轮下方展示改动文件摘要与批量压缩步骤，右侧工具列查看完整 Diff、Git 提交图与文件树。
-   - **多 Agent 协同工作（Work）**：发起 Work 后，主导模型先分析代码库并提交任务计划，再并行派发给团队成员在各自 worktree 中实现，通过 Hub 命令验收与代码评审后一键合入你的工作区。
+   - **多 Agent 协同工作（Work）**：在「选项 → 默认审核人」里选模型和账号，或复用已有会话。主导会话提交计划后，团队成员在各自的 worktree 中实现，Hub 负责验收和调度评审。
+   - **复核已完成的分支**：看到「完成 · 未合并」时，点「审核改动」，选模型或同一项目的空闲会话，填入关注点。审核意见会出现在对话中。确认后再合并。如有文件冲突，先处理列出的本地改动，交付仍保留在原分支。
 3. **三形态随心切换**：全屏编码用**效率模式**（`Alt+Shift+1`），边写代码边聊用**经典贴边窄面板**（`Alt+Shift+2`），挂后台跑长任务用**迷你悬浮窗**（`Alt+Shift+3`）。
+
+支持独立界面更新的桌面版可在「设置 → 关于 → 界面更新」检查并下载界面包。确认刷新前请先保存表单和终端里的工作，内嵌网页会关闭，后台 Agent 继续运行。切换后可离线回退，详见[更新和恢复指南](docs/UI-UPDATES.md)。
 
 ### 方式二：使用命令行 CLI
 
@@ -198,6 +201,8 @@ flowchart TD
     Verify -->|"通过"| Review["（可选）评审会话 Reviewer"]
     Review -->|"驳回修改"| Worker
     Review -->|"通过并合入 crossagents/run 分支"| Done["汇总交付，等待用户确认落地"]
+    Done -->|"可选，审核改动"| ChatReview["用新模型或已有会话复核分支"]
+    Done -->|"用户确认合并"| Land["尝试合入目标分支"]
 ```
 
 1. **Hub 不思考，只守规矩**：所有的代码理解、拆解与评审判断都在 Agent 会话中完成；`hub` 只负责管理 Git Worktree、挂载角色受限的 MCP 协作工具、托管长耗时后台任务、执行命令验收与维护状态机。
@@ -287,8 +292,13 @@ npm --prefix apps/gui test
 
 若修改了 `crates/api-types` 中的前后端共享数据结构，运行 `cargo test -p crossagents-api-types -j 4` 会自动将最新的 TypeScript 类型定义重新生成到 `bindings/` 目录。
 
+### 选择发布方式
+
+只调整页面、样式或使用已有接口的交互时，先用 `node scripts/release.mjs --ui-only 1 --dry-run` 演练。正式发布时按当前桌面版本选择递增编号。改动原生能力、桥接协议或权限时，需要用 `node scripts/release.mjs` 发布桌面版。Hub 的 API 和兼容性另行验证。具体步骤见[发布指南](docs/UI-UPDATES.md#选择发布方式)。
+
 ## 深入了解设计文档
 
+- [桌面界面独立更新](docs/UI-UPDATES.md) 介绍如何发布纯前端资源、确认刷新和离线回退。
 - [总体架构设计 (DESIGN.md)](docs/DESIGN.md)：微内核控制面与执行面分离、状态机与协议设计
 - [平等 Agent 与项目工作区 (AGENT-WORKSPACE.md)](docs/AGENT-WORKSPACE.md)：去固定角色化、职责指派与侧栏信息架构
 - [会话优先与工作流设计 (SESSION-FIRST.md)](docs/SESSION-FIRST.md)：日常对话（Chat）与多轮协同工作（Work）的衔接
