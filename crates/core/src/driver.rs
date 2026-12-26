@@ -691,6 +691,12 @@ pub trait DriverSession: Send + Sync {
     /// The vendor's session id (see [`SessionEventKind::Started`]).
     fn session_id(&self) -> &str;
 
+    /// The runtime handle is permanently gone, even if its exit event is still
+    /// queued. A transient disconnect must leave this false.
+    fn is_invalidated(&self) -> bool {
+        false
+    }
+
     /// Runs one turn to completion. Output arrives as [`SessionEvent`]s meanwhile.
     async fn prompt(&self, text: &str) -> Result<TurnOutcome, CoreError>;
 

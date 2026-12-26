@@ -38,6 +38,7 @@ const RECONNECT_DELAY: Duration = Duration::from_millis(20);
 const UNROUTED_LIMIT: usize = 10_000;
 
 const OFFLINE: &str = "node offline: the hub has no connection to it";
+const RESTARTED: &str = "execution node restarted; previous session handles expired";
 
 fn offline() -> CoreError {
     CoreError::Agent(OFFLINE.to_owned())
@@ -202,6 +203,19 @@ struct Route {
     commands: Arc<Mutex<Option<Vec<AgentCommand>>>>,
 }
 
+impl Route {
+    fn exit(self, cause: ExitCause, message: &str) {
+        let _ = self.events.send(
+            SessionEventKind::Exited {
+                cause: Some(cause),
+                code: None,
+                message: message.to_owned(),
+            }
+            .into(),
+        );
+    }
+}
+
 /// Lifecycle and reconnect behaviour for a [`RemoteNode`].
 #[derive(Debug, Clone)]
 pub struct RemoteNodeOptions {
@@ -263,7 +277,8 @@ struct HubShared {
     next_id: AtomicU64,
     register: Mutex<Option<Result<RegisterInfo, ProtocolMismatch>>>,
     register_tx: watch::Sender<Option<RegisterInfo>>,
-    /// Kept across rejected registrations so a later restart resets replay tracking.
+    /// Kept across rejected registrations. Hold across handle lookup/attachment
+    /// and enqueue so a restart cannot rebind an old operation to a new process.
     accepted_epoch: Mutex<Option<String>>,
 }
 
@@ -277,7 +292,11 @@ impl HubShared {
         self.connect_gen.fetch_add(1, Ordering::SeqCst);
     }
 
-    fn fail_all_on_disconnect(&self, message: &str) {
+    fn invalidate_sessions(&self, cause: ExitCause, message: &str) {
+        let sessions = std::mem::take(&mut *self.sessions.lock().expect("sessions lock poisoned"));
+        for (_, route) in sessions {
+            route.exit(cause, message);
+        }
         let pending = std::mem::take(&mut *self.pending.lock().expect("pending lock poisoned"));
         for (_, item) in pending {
             let _ = item.answer.send(WireResult::Err {
@@ -285,17 +304,6 @@ impl HubShared {
                     message: message.to_owned(),
                 },
             });
-        }
-        let sessions = std::mem::take(&mut *self.sessions.lock().expect("sessions lock poisoned"));
-        for (_, route) in sessions {
-            let _ = route.events.send(
-                SessionEventKind::Exited {
-                    cause: Some(ExitCause::Crashed),
-                    code: None,
-                    message: message.to_owned(),
-                }
-                .into(),
-            );
         }
         self.unrouted
             .lock()
@@ -385,28 +393,44 @@ impl HubShared {
         }
     }
 
-    async fn call(&self, op: Op, session: Option<String>) -> Result<WireReply, CoreError> {
+    async fn call(
+        &self,
+        op: Op,
+        session: Option<&RemoteSession>,
+    ) -> Result<(WireReply, String), CoreError> {
         let writer = self.writer_for_call().await?;
         let id = format!("c{}", self.next_id.fetch_add(1, Ordering::SeqCst) + 1);
         let (answer, response) = oneshot::channel();
-        self.pending.lock().expect("pending lock poisoned").insert(
-            id.clone(),
-            Pending {
-                answer,
-                session: session.clone(),
-            },
-        );
         let frame = OutFrame {
             line: encode(&ToNode::Call { id: id.clone(), op }),
             call: Some(id.clone()),
         };
-        if writer.send(frame).is_err() {
-            self.pending
-                .lock()
-                .expect("pending lock poisoned")
-                .remove(&id);
-            return Err(offline());
-        }
+        let epoch = {
+            let current = self.accepted_epoch.lock().expect("epoch lock poisoned");
+            let epoch = current.as_ref().ok_or_else(offline)?;
+            if session.is_some_and(|s| &s.epoch != epoch) {
+                return Err(CoreError::Agent(RESTARTED.into()));
+            }
+            if session.is_some_and(|s| s.closed.load(Ordering::SeqCst)) {
+                return Err(CoreError::Agent("execution node session closed".into()));
+            }
+            if !self.writer().is_some_and(|w| w.same_channel(&writer)) {
+                return Err(offline());
+            }
+            let mut pending = self.pending.lock().expect("pending lock poisoned");
+            pending.insert(
+                id.clone(),
+                Pending {
+                    answer,
+                    session: session.map(|s| s.handle.clone()),
+                },
+            );
+            if writer.send(frame).is_err() {
+                pending.remove(&id);
+                return Err(offline());
+            }
+            epoch.clone()
+        };
         struct RemoveCall<'a>(&'a HubShared, String);
         impl Drop for RemoveCall<'_> {
             fn drop(&mut self) {
@@ -415,7 +439,7 @@ impl HubShared {
         }
         let _pending = RemoveCall(self, id);
         match response.await {
-            Ok(WireResult::Ok { reply }) => Ok(reply),
+            Ok(WireResult::Ok { reply }) => Ok((reply, epoch)),
             Ok(WireResult::Err { error }) => Err(error.into()),
             Err(_) => Err(offline()),
         }
@@ -558,7 +582,7 @@ async fn run(shared: Arc<HubShared>) {
                     });
                     shared.record_error(message.clone());
                     if shared.options.fail_on_disconnect {
-                        shared.fail_all_on_disconnect(&message);
+                        shared.invalidate_sessions(ExitCause::Crashed, &message);
                     }
                 }
                 if !shared.options.lazy_connect && shared.options.fail_on_disconnect {
@@ -622,6 +646,9 @@ fn dispatch(shared: &Arc<HubShared>, frame: ToHub) {
                 .is_some_and(|previous| previous != &epoch);
             if restarted {
                 shared.last_seq.store(0, Ordering::SeqCst);
+                // Only a reconnect to the same process can replay pending
+                // replies. Handles, buffered events and ask IDs all restart at 1.
+                shared.invalidate_sessions(ExitCause::Lost, RESTARTED);
             }
             *accepted_epoch = Some(epoch.clone());
             let info = RegisterInfo {
@@ -695,6 +722,11 @@ fn dispatch(shared: &Arc<HubShared>, frame: ToHub) {
                 .expect("sessions lock poisoned")
                 .get(&session)
                 .and_then(|route| route.permissions.clone());
+            let epoch = shared
+                .accepted_epoch
+                .lock()
+                .expect("epoch lock poisoned")
+                .clone();
             let shared = shared.clone();
             tokio::spawn(async move {
                 let request = request.into();
@@ -703,10 +735,13 @@ fn dispatch(shared: &Arc<HubShared>, frame: ToHub) {
                     // The hub did not say it has a handler; refusing is the safe answer.
                     None => PermissionDecision::Deny,
                 };
-                shared.send(ToNode::Answer {
-                    id,
-                    decision: (&decision).into(),
-                });
+                let current = shared.accepted_epoch.lock().expect("epoch lock poisoned");
+                if *current == epoch {
+                    shared.send(ToNode::Answer {
+                        id,
+                        decision: (&decision).into(),
+                    });
+                }
             });
         }
         ToHub::Pong => {}
@@ -851,17 +886,8 @@ impl RemoteDriver {
         &self.node.shared
     }
 
-    async fn call(&self, op: Op, session: Option<String>) -> Result<WireReply, CoreError> {
-        self.shared().call(op, session).await
-    }
-
-    fn attach(
-        &self,
-        info: SessionInfo,
-        events: mpsc::UnboundedSender<SessionEvent>,
-        permissions: Option<Arc<dyn PermissionHandler>>,
-    ) -> RemoteSession {
-        attach_session(&self.node, info, events, permissions)
+    async fn call(&self, op: Op) -> Result<(WireReply, String), CoreError> {
+        self.shared().call(op, None).await
     }
 
     fn session_info(reply: WireReply) -> Result<SessionInfo, CoreError> {
@@ -876,13 +902,9 @@ impl RemoteDriver {
         op: Op,
         spec: &SessionSpec,
     ) -> Result<Box<dyn DriverSession>, CoreError> {
-        let reply = self.call(op, None).await?;
+        let (reply, epoch) = self.call(op).await?;
         let info = Self::session_info(reply)?;
-        Ok(Box::new(self.attach(
-            info,
-            spec.events.clone(),
-            spec.permissions.clone(),
-        )))
+        attach_session(&self.node, epoch, info, spec)
     }
 }
 
@@ -894,19 +916,33 @@ fn unexpected(want: &str, reply: &WireReply) -> CoreError {
 /// commands the node reported sit in a cell the driver and the frames both update.
 fn attach_session(
     node: &Arc<RemoteNode>,
+    epoch: String,
     info: SessionInfo,
-    events: mpsc::UnboundedSender<SessionEvent>,
-    permissions: Option<Arc<dyn PermissionHandler>>,
-) -> RemoteSession {
+    spec: &SessionSpec,
+) -> Result<Box<dyn DriverSession>, CoreError> {
+    // A replacement may have registered between Return and the caller waking.
+    let current = node
+        .shared
+        .accepted_epoch
+        .lock()
+        .expect("epoch lock poisoned");
+    if current.as_ref() != Some(&epoch) {
+        return Err(CoreError::Agent(RESTARTED.into()));
+    }
     let commands = Arc::new(Mutex::new(
         info.commands
             .clone()
             .map(|xs| xs.into_iter().map(Into::into).collect()),
     ));
-    node.shared
-        .register(&info.handle, events, permissions, commands.clone());
-    RemoteSession {
+    node.shared.register(
+        &info.handle,
+        spec.events.clone(),
+        spec.permissions.clone(),
+        commands.clone(),
+    );
+    Ok(Box::new(RemoteSession {
         node: node.clone(),
+        epoch,
         handle: info.handle,
         session_id: info.session_id,
         attachment_support: info.attachment_support.map(Into::into),
@@ -915,7 +951,7 @@ fn attach_session(
         uploads: Default::default(),
         cancel: watch::channel(()).0,
         closed: AtomicBool::new(false),
-    }
+    }))
 }
 
 #[async_trait]
@@ -950,23 +986,17 @@ impl Driver for RemoteDriver {
 
     async fn probe_cli(&self) {
         let _ = self
-            .call(
-                Op::ProbeCli {
-                    plugin: self.plugin.clone(),
-                    driver: self.driver.clone(),
-                },
-                None,
-            )
+            .call(Op::ProbeCli {
+                plugin: self.plugin.clone(),
+                driver: self.driver.clone(),
+            })
             .await;
         if self.info.fetch_cli_status_on_probe()
-            && let Ok(WireReply::CliStatus { status }) = self
-                .call(
-                    Op::CliStatus {
-                        plugin: self.plugin.clone(),
-                        driver: self.driver.clone(),
-                    },
-                    None,
-                )
+            && let Ok((WireReply::CliStatus { status }, _)) = self
+                .call(Op::CliStatus {
+                    plugin: self.plugin.clone(),
+                    driver: self.driver.clone(),
+                })
                 .await
         {
             self.info.on_cli_status(status.map(Into::into));
@@ -1022,25 +1052,20 @@ impl Driver for RemoteDriver {
         spec: SessionSpec,
     ) -> Result<Option<Box<dyn DriverSession>>, CoreError> {
         let wire = WireSpec::from_spec(&spec);
-        let reply = self
-            .call(
-                Op::Adopt {
-                    plugin: self.plugin.clone(),
-                    driver: self.driver.clone(),
-                    session_id: session_id.to_owned(),
-                    turn_running,
-                    spec: Box::new(wire),
-                },
-                None,
-            )
+        let (reply, epoch) = self
+            .call(Op::Adopt {
+                plugin: self.plugin.clone(),
+                driver: self.driver.clone(),
+                session_id: session_id.to_owned(),
+                turn_running,
+                spec: Box::new(wire),
+            })
             .await?;
         match reply {
             WireReply::NoSession => Ok(None),
-            WireReply::Session { session } => Ok(Some(Box::new(self.attach(
-                session,
-                spec.events.clone(),
-                spec.permissions.clone(),
-            )))),
+            WireReply::Session { session } => {
+                attach_session(&self.node, epoch, session, &spec).map(Some)
+            }
             other => Err(unexpected("a session or none", &other)),
         }
     }
@@ -1049,6 +1074,7 @@ impl Driver for RemoteDriver {
 /// The hub's [`DriverSession`]: every call names the node's handle for it.
 pub struct RemoteSession {
     node: Arc<RemoteNode>,
+    epoch: String,
     handle: String,
     session_id: String,
     attachment_support: Option<AttachmentSupport>,
@@ -1057,7 +1083,7 @@ pub struct RemoteSession {
     /// Prompt and steer may reference the same partial upload concurrently.
     uploads: tokio::sync::Mutex<()>,
     cancel: watch::Sender<()>,
-    /// `shutdown` already told the node; `Drop` must not send it again.
+    /// The handle was shut down or the node reported it missing.
     closed: AtomicBool,
 }
 
@@ -1092,7 +1118,30 @@ impl RemoteSession {
     }
 
     async fn call(&self, op: Op) -> Result<WireReply, CoreError> {
-        self.node.shared.call(op, Some(self.handle.clone())).await
+        let shared = &self.node.shared;
+        let result = shared.call(op, Some(self)).await;
+        // A node can also lose one handle without restarting. Only the exact
+        // typed lookup failure means the session itself has gone away.
+        if let Err(CoreError::NotFound {
+            kind: "session",
+            id,
+        }) = &result
+            && id == &self.handle
+        {
+            let current = shared.accepted_epoch.lock().expect("epoch lock poisoned");
+            if current.as_ref() == Some(&self.epoch) {
+                self.closed.store(true, Ordering::SeqCst);
+                if let Some(route) = shared
+                    .sessions
+                    .lock()
+                    .expect("sessions lock poisoned")
+                    .remove(id)
+                {
+                    route.exit(ExitCause::Lost, "execution node lost the session handle");
+                }
+            }
+        }
+        result.map(|(reply, _)| reply)
     }
 
     fn session(&self) -> String {
@@ -1102,6 +1151,15 @@ impl RemoteSession {
 
 impl Drop for RemoteSession {
     fn drop(&mut self) {
+        let current = self
+            .node
+            .shared
+            .accepted_epoch
+            .lock()
+            .expect("epoch lock poisoned");
+        if current.as_ref() != Some(&self.epoch) {
+            return;
+        }
         self.node
             .shared
             .sessions
@@ -1123,6 +1181,18 @@ impl Drop for RemoteSession {
 impl DriverSession for RemoteSession {
     fn session_id(&self) -> &str {
         &self.session_id
+    }
+
+    fn is_invalidated(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
+            || self
+                .node
+                .shared
+                .accepted_epoch
+                .lock()
+                .expect("epoch lock poisoned")
+                .as_ref()
+                != Some(&self.epoch)
     }
 
     async fn prompt(&self, text: &str) -> Result<TurnOutcome, CoreError> {
@@ -1212,12 +1282,9 @@ impl DriverSession for RemoteSession {
             })
             .await?;
         match reply {
-            WireReply::Session { session } => Ok(Box::new(attach_session(
-                &self.node,
-                session,
-                spec.events.clone(),
-                spec.permissions.clone(),
-            ))),
+            WireReply::Session { session } => {
+                attach_session(&self.node, self.epoch.clone(), session, &spec)
+            }
             other => Err(unexpected("a session", &other)),
         }
     }

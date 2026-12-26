@@ -199,6 +199,16 @@ impl DriverSession for ScriptedSession {
         Ok(())
     }
 
+    async fn rollback(&self, before_turn: &str, _: bool) -> Result<(), CoreError> {
+        match before_turn.strip_prefix("missing:") {
+            Some(id) => Err(CoreError::NotFound {
+                kind: "session",
+                id: id.to_owned(),
+            }),
+            None => Err(CoreError::Unsupported("rollback".into())),
+        }
+    }
+
     async fn shutdown(&self) {
         self.shutdowns.fetch_add(1, Ordering::SeqCst);
     }
@@ -813,6 +823,59 @@ async fn dropping_a_session_shuts_it_down_on_the_node() {
     harness.stop();
 }
 
+#[tokio::test]
+async fn only_a_missing_current_handle_retires_the_route() {
+    let harness = start();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let session = harness.remote.open(spec(tx, None)).await.unwrap();
+    assert!(session.rollback("missing:other", false).await.is_err());
+    assert!(!session.is_invalidated());
+    assert!(session.rollback("missing:s1", false).await.is_err());
+    assert!(session.is_invalidated());
+    assert!(session.prompt("already gone").await.is_err());
+    assert!(matches!(
+        turn_events(&mut rx).await.last().unwrap().kind,
+        SessionEventKind::Exited {
+            cause: Some(crossagents_core::ExitCause::Lost),
+            ..
+        }
+    ));
+    harness.stop();
+}
+
+#[tokio::test]
+async fn a_restart_ends_calls_that_can_no_longer_be_replayed() {
+    let driver = ScriptedDriver::new("scripted", Duration::from_secs(60));
+    let source = Arc::new(SingleDriverSource {
+        plugin: "scripted".into(),
+        driver: driver.clone(),
+    });
+    let (hub, node) = memory_pair();
+    let server = Arc::new(node);
+    let first = tokio::spawn(NodeService::new(source.clone()).run(server.clone()));
+    let link = Arc::new(RemoteNode::new(Arc::new(hub.clone())));
+    let remote = link.driver("scripted", None, Arc::new(LocalDriverInfo::new(driver)));
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let session = remote.open(spec(tx, None)).await.unwrap();
+    let prompt = tokio::spawn(async move { session.prompt("once").await });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !matches!(
+            rx.recv().await.unwrap().kind,
+            SessionEventKind::TurnStarted { .. }
+        ) {}
+        hub.disconnect().await;
+        first.abort();
+        let _ = first.await;
+        let second = tokio::spawn(NodeService::new(source).run(server));
+        hub.set_online(true);
+        let error = prompt.await.unwrap().unwrap_err();
+        assert!(error.to_string().contains("node restarted"), "{error}");
+        second.abort();
+    })
+    .await
+    .expect("a new process cannot answer a previous process's call");
+}
+
 /// A restarted node numbers its frames from 1 again; the hub must not take them for replays
 /// of the run before.
 #[tokio::test]
@@ -839,7 +902,8 @@ async fn a_restarted_node_starts_its_sequence_over() {
     session.prompt("before").await.unwrap();
     let before = turn_events(&mut rx).await;
     assert_eq!(text_of(&before), "echo[scripted]: before");
-    session.shutdown().await;
+    let old = session;
+    let mut old_events = rx;
     let previous_epoch = node_link.register().unwrap().epoch;
 
     // The node restarts on the same link: a new `NodeService`, so a new epoch and seq 1.
@@ -862,6 +926,17 @@ async fn a_restarted_node_starts_its_sequence_over() {
     .expect("restarted node registers");
     let (tx, mut rx) = mpsc::unbounded_channel();
     let session = remote.open(spec(tx, None)).await.unwrap();
+    // Both processes allocate s1. Neither a late call nor dropping the old
+    // object may touch the replacement or unregister its event route.
+    assert!(old.prompt("wrong recipient").await.is_err());
+    assert!(matches!(
+        old_events.try_recv().unwrap().kind,
+        SessionEventKind::Exited {
+            cause: Some(crossagents_core::ExitCause::Lost),
+            ..
+        }
+    ));
+    drop(old);
     session.prompt("after").await.unwrap();
     let after = turn_events(&mut rx).await;
     assert_eq!(

@@ -3,6 +3,8 @@
 
 mod dispatch;
 use dispatch::run_turns;
+#[cfg(test)]
+mod node_restart;
 mod notices;
 mod recovery;
 use notices::NoticeState;
@@ -919,8 +921,25 @@ impl Runtime {
         }
         let lock = self.agent_lock(agent.id).await;
         let _guard = lock.lock().await;
-        if self.is_live(agent.id).await {
-            return Ok(agent);
+        {
+            // The first send after a node restart can beat the exit event.
+            // Retire an expired idle handle here too, under the lifecycle lock,
+            // so the normal open path resumes the last vendor session.
+            let mut live = self.live.lock().await;
+            if let Some(current) = live.get(&agent.id) {
+                if !current.session.is_invalidated() {
+                    return Ok(agent);
+                }
+                // The exit callback owns settlement of an interrupted turn
+                // and its queue. Do not accept more work into that inbox.
+                if !current.inbox.is_idle() {
+                    return Err(CoreError::Busy(format!(
+                        "{} is finishing an interrupted session",
+                        agent.name
+                    )));
+                }
+                live.remove(&agent.id);
+            }
         }
         // Read again under the lock: `place` may have moved it meanwhile.
         let agent = self.store().get_agent(&AgentKey::Id(agent.id)).await?;
@@ -3106,7 +3125,7 @@ async fn forward_events(
                     if let Some(witness) = witness.as_mut() { witness.observe(&event); }
                     if let SessionEventKind::Error { message } | SessionEventKind::Exited { message, .. } = &event.kind && unavailable_model_error(message) { turn_error = Some(message.clone()); }
                     let reason = if matches!(&event.kind, SessionEventKind::Exited { cause: Some(crossagents_core::ExitCause::Killed), .. }) { StopReason::Cancelled } else { StopReason::Error };
-                    if handle_session_event(&bus, id, event, &mut out, &live, generation, &mut rules, &notices).await {
+                    if handle_session_event(&bus, id, event, &mut out, &live, generation, running.is_some(), &mut rules, &notices).await {
                         if let Some(message_id) = running.take() {
                             learn_model_result(&bus, turn_agent.as_ref(), reason, turn_error.as_deref()).await;
                             publish(&bus, EventKind::AgentTurnCompleted { id, message_id, stop_reason: reason }).await;
@@ -3130,7 +3149,7 @@ async fn forward_events(
                         if let Some(witness) = witness.as_mut() { witness.observe(&event); }
                         if let SessionEventKind::Error { message } | SessionEventKind::Exited { message, .. } = &event.kind && unavailable_model_error(message) { turn_error = Some(message.clone()); }
                         let reason = if matches!(&event.kind, SessionEventKind::Exited { cause: Some(crossagents_core::ExitCause::Killed), .. }) { StopReason::Cancelled } else { StopReason::Error };
-                        if handle_session_event(&bus, id, event, &mut out, &live, generation, &mut rules, &notices).await {
+                        if handle_session_event(&bus, id, event, &mut out, &live, generation, running.is_some(), &mut rules, &notices).await {
                             if let Some(message_id) = running.take() {
                                 learn_model_result(&bus, turn_agent.as_ref(), reason, turn_error.as_deref()).await;
                                 publish(&bus, EventKind::AgentTurnCompleted { id, message_id, stop_reason: reason }).await;
@@ -3235,6 +3254,7 @@ async fn handle_session_event(
     out: &mut Coalescer,
     live: &LiveMap,
     generation: u64,
+    turn_running: bool,
     rules: &mut StreamRules,
     notices: &NoticeState,
 ) -> bool {
@@ -3381,6 +3401,16 @@ async fn handle_session_event(
                 return true;
             }
             if let Some(gone) = gone {
+                // An idle node restart is a normal stop. Do not turn every
+                // resumable conversation red when the desktop updates.
+                if !turn_running
+                    && cause == Some(crossagents_core::ExitCause::Lost)
+                    && gone.session.is_invalidated()
+                    && gone.inbox.is_idle()
+                {
+                    set_status(bus, id, AgentStatus::Stopped).await;
+                    return true;
+                }
                 let waiting: Vec<MessageId> = gone
                     .inbox
                     .waiting
@@ -4930,6 +4960,7 @@ mod tests {
                 &mut Coalescer::default(),
                 &runtime.live,
                 generation + 1,
+                false,
                 &mut StreamRules::default(),
                 &runtime.notice_state
             )
