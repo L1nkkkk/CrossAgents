@@ -4,7 +4,7 @@
 //
 // 用法：
 //   node scripts/release.mjs --ui-only 1 [--dry-run]  # 仅发布与当前壳匹配的前端资源
-//   node scripts/release.mjs              # 两条线一起发：各自补丁位 +1
+//   node scripts/release.mjs              # 桌面补丁位 +1，Hub 有改动时一起发
 //   node scripts/release.mjs 0.2.0        # 指定桌面版本（--hub-only 时是 Hub 版本）
 //   node scripts/release.mjs --dry-run    # 只跑检查，什么都不改
 //   node scripts/release.mjs --skip-publish  # 只提交和打 tag，不打包、不推（排查用）
@@ -20,7 +20,7 @@
 
 import { execFileSync, execSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { signMinisign, TAURI_UPDATE_PUBKEY } from "./release-signing.mjs";
+import { signMinisign, TAURI_UPDATE_PUBKEY, verifyManifest } from "./release-signing.mjs";
 import { copyFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
@@ -122,7 +122,10 @@ const HUB_PATHS = [
   "crates/cli", "crates/hub", "crates/drivers", "crates/plugins", "crates/core",
   "crates/orchestrator", "crates/node", "crates/api-types", "crates/store-sqlite", "crates/link",
 ];
-const hubSince = tryGit(["describe", "--tags", "--abbrev=0", "--match", "hub-v*"]) || tryGit(["describe", "--tags", "--abbrev=0"]);
+// 联合发布也会更新 Hub。按 main 上的先后顺序找最近一次包含 Hub 清单的发布，
+// 否则一个较早的 hub-v* 会一直遮住后来的 v*，让每次桌面修补都误发 Hub。
+const hubSince = tryGit(["describe", "--first-parent", "--tags", "--abbrev=0",
+  "--match", "hub-v[0-9]*", "--match", "v[0-9]*"]);
 const hubChanged = !hubSince || git(["diff", "--name-only", `${hubSince}..HEAD`, "--", ...HUB_PATHS]) !== "";
 const releaseHub = line === "hub" || (line === "both" && hubChanged);
 if (line === "gui" && hubChanged) {
@@ -405,11 +408,15 @@ if (carried.length) {
         { stdio: "pipe", env: ghEnv },
       );
     } catch {
-      console.warn(`  上一个 release 里没有 ${name}，带不过来；解析 releases/latest 的老客户端会找不到它`);
-      continue;
+      die(`无法从上一稳定版下载 ${name}，不能发布缺少更新清单的版本`);
     }
     uploads.push(join(carryDir, name));
     want.push(name);
+  }
+  if (!hubNext) {
+    const manifest = readFileSync(join(carryDir, "hub-latest.json"));
+    verifyManifest(manifest, readFileSync(join(carryDir, "hub-latest.json.sig"), "utf8"));
+    if (JSON.parse(manifest).version !== hubVersion) die("上一稳定版的 Hub 清单与当前随包 Hub 版本不一致");
   }
 }
 
