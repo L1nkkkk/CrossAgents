@@ -245,6 +245,12 @@ models = ["fast", "smart"]
 
 > **Windows Proxy Note**: Claude Code does not read the Windows system proxy by default. When `HTTPS_PROXY` is unset in the `hub` environment, `hub` automatically forwards the Windows system proxy to child agent processes (excluding loopback addresses).
 
+## Updating official model packages
+
+First deploy a Hub advertising `vendor_models_v1` and a desktop build with the rollback route and model controls. In Settings → Agents, sync the official vendor source, inspect the current and candidate versions under model packages, then install or update explicitly. Check the selected node and login after the account refresh. Existing turns keep their original selection. Rollback works offline for the displayed target. Sync again before reinstalling after a restart.
+
+For built-in vendors, signed data can change IDs, names, aliases, removals, effort levels, context windows and image declarations within the existing protocol. Driver, permission and bridge changes require native releases. See the [deployment guide](docs/VENDOR-MODEL-UPDATES.md), [offline rehearsal](scripts/model-overlay.md) and [isolated Hub test with a mock CLI](scripts/live-models.md).
+
 ## Building from Source
 
 ### Prerequisites

@@ -11,6 +11,9 @@ use serde_json::{Value, json};
 #[tokio::test]
 async fn codex_native_through_the_hub() {
     let t = TestHub::start_with(|config| {
+        config.detect_accounts = false;
+        config.probe_defaults = false;
+        config.codex_usage_url = Some("http://127.0.0.1:1/unused".into());
         config.plugins.insert(
             "codex".into(),
             PluginConfig {
@@ -42,6 +45,9 @@ async fn codex_native_through_the_hub() {
 
     // The account's home becomes the app-server's CODEX_HOME (M5 isolation).
     let account_home = tempfile::tempdir().unwrap();
+    // Resetting to the CLI default revalidates the live session's login.
+    let auth = account_home.path().join("auth.json");
+    std::fs::write(&auth, r#"{"OPENAI_API_KEY":"mock"}"#).unwrap();
     let resp = t
         .post(
             "/v1/accounts",
@@ -89,7 +95,12 @@ async fn codex_native_through_the_hub() {
         (None, "mock-codex"),
     ] {
         let response = t.post("/v1/agents/cx/model", json!({"model": model})).await;
-        assert!(response.status().is_success());
+        assert!(
+            response.status().is_success(),
+            "set_model({model:?}) returned {}: {}",
+            response.status(),
+            response.text().await.unwrap()
+        );
         let stored: Value = response.json().await.unwrap();
         assert_eq!(stored["model"], json!(model));
         let mut next = t.watch().await;
@@ -105,6 +116,13 @@ async fn codex_native_through_the_hub() {
         );
         assert!(output.contains("history=hi"), "{output}");
     }
+
+    // A cached default on the same thread cannot authorize a signed-out login.
+    std::fs::remove_file(auth).unwrap();
+    let reset = t.post("/v1/agents/cx/model", json!({"model":null})).await;
+    assert_eq!(reset.status(), 409);
+    let reason = reset.text().await.unwrap();
+    assert!(reason.contains("account is signed out"), "{reason}");
 
     // An unknown driver is refused.
     let resp = t

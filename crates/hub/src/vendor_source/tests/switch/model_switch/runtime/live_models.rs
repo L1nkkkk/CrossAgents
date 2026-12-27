@@ -242,7 +242,25 @@ async fn send(
     (events, sent)
 }
 
-async fn finish(events: &mut TurnEvents, sent: SendMessageResponse, model: &str) -> String {
+fn has_echo(output: &str, model: &str, effort: &str) -> bool {
+    output.contains(&format!("echo(model={model},effort={effort}):"))
+}
+
+#[test]
+fn echo_rejects_wrong_or_missing_effort_for_the_right_model() {
+    let expected = |output| has_echo(output, "demo-a", "high");
+    assert!(expected("echo(model=demo-a,effort=high): probe"));
+    assert!(!expected("echo(model=demo-a,effort=medium): probe"));
+    assert!(!expected("echo(model=demo-a,effort=): probe"));
+    assert!(!expected("echo(model=demo-b,effort=high): probe"));
+}
+
+async fn finish(
+    events: &mut TurnEvents,
+    sent: SendMessageResponse,
+    model: &str,
+    effort: &str,
+) -> String {
     let end = events
         .until("EndTurn", |k| {
             matches!(k, EventKind::AgentTurnCompleted { .. })
@@ -265,7 +283,10 @@ async fn finish(events: &mut TurnEvents, sent: SendMessageResponse, model: &str)
     }
     assert_eq!(starts, [sent.message_id]);
     assert_eq!(sessions.len(), 1);
-    assert!(output.contains(&format!("echo(model={model},")), "{output}");
+    assert!(
+        has_echo(&output, model, effort),
+        "expected {model}/{effort}, got {output}"
+    );
     println!(
         "agent={} message={} EndTurn {output}",
         events.agent, sent.message_id
@@ -299,9 +320,9 @@ fn wire(home: &Path, thread: &str, model: &str) -> u64 {
     t["pid"].as_u64().unwrap()
 }
 
-async fn probe(hub: &crate::RunningHub, home: &Path, model: &str) {
+async fn probe(hub: &crate::RunningHub, home: &Path, model: &str, effort: &str) {
     let (mut events, sent) = send(hub, home, model, "probe").await;
-    let thread = finish(&mut events, sent, model).await;
+    let thread = finish(&mut events, sent, model, effort).await;
     wire(home, &thread, model);
 }
 
@@ -365,7 +386,7 @@ async fn isolated_model_child() {
     );
     if restart {
         inspect(&hub, "restart", &root).await;
-        probe(&hub, &home, "demo-a").await;
+        probe(&hub, &home, "demo-a", "high").await;
     } else {
         account(
             &home,
@@ -386,11 +407,11 @@ async fn isolated_model_child() {
         inspect(&hub, "A", &root).await;
         let (mut events, sent) = send(&hub, &home, "demo-a", "long [checkpoints]").await;
         let identity = events.checkpoint(0).await;
-        probe(&hub, &home, "demo-a").await;
+        probe(&hub, &home, "demo-a", "high").await;
         let gate = |n| fs::write(home.join(format!("primary/checkpoint-{n}")), []).unwrap();
         publish(&f, &hub, "B", "2.0.0").await;
         inspect(&hub, "B", &root).await;
-        probe(&hub, &home, "demo-b").await;
+        probe(&hub, &home, "demo-b", "medium").await;
         gate(0);
         assert_eq!(events.checkpoint(1).await, identity);
         f.server.abort();
@@ -401,11 +422,11 @@ async fn isolated_model_child() {
         let result = outcome(revert(&hub, status.revision.as_deref().unwrap()).await).await;
         assert_eq!(result.current, version("1.0.0"));
         inspect(&hub, "rollback", &root).await;
-        probe(&hub, &home, "demo-a").await;
+        probe(&hub, &home, "demo-a", "high").await;
         gate(1);
         assert_eq!(events.checkpoint(2).await, identity);
         gate(2);
-        let thread = finish(&mut events, sent, "demo-a").await;
+        let thread = finish(&mut events, sent, "demo-a", "high").await;
         let pid = wire(&home, &thread, "demo-a");
         assert!(identity.starts_with(&format!("pid={pid} thread={thread} turn=turn-{pid}-")));
     }

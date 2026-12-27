@@ -2,9 +2,15 @@
 
 `codex` 官方覆盖包只声明 `name` 和 `efforts`。Hub 验证目录索引的 Minisign 签名、`plugin.toml` 的 SHA-256 和清单字段，再切换生效版本。内置 `codex-native` 驱动继续服务已打开的线程。通过 `GET /v1/plugins` 新读到的 Codex `efforts` 是厂商档位列表。某个登录或模型由 CLI 明确提供的档位仍遵循原有优先级，正在执行的轮次也继续使用启动该轮时选定的档位。
 
+## 与模型包并存
+
+本页记录第三阶段。已发布的 0.4.10 也不含该审阅版，下面的版本仅供历史演练。正式最低版本应取实际首个支持相应能力的发行版。需要按模型设置档位、别名、窗口或图片时使用[官方模型包](VENDOR-MODEL-UPDATES.md)，其安装与回退请求使用 `models:codex`。裸 `codex` 只改厂商默认档位，两者分开验签恢复和记录最高版本。明确的账号限制、显式本地档位和逐模型包值优先于厂商默认，明确空数组禁止回填。
+
+重建官方索引须保留 `vendors`、`codex_efforts` 和 `model_overlays_v1` 以及历史载荷。已有模型条目时，下面的档位演练、打包与 `--check` 命令末尾均需追加 `--first-model-hub <实际首个支持模型包的正式版本>`，该版本必须高于 0.4.10。无需真实源的流程见[离线演练](../scripts/model-overlay.md)。
+
 ## 与既有厂商源一起演练
 
-已发布的 Hub 0.4.9 及更老版本缺少强制最低版本检查。不要把 Codex 放进旧索引的 `vendors` 数组。新索引使用同级字段 `codex_efforts`，只允许已验签的内置官方源将它合并到内存目录。旧客户端仍能读取已有厂商，桌面降级后也不会从普通目录缓存获得 Codex 安装项。
+已发布的 Hub 0.4.10 及更老版本缺少第三阶段的强制最低版本检查。不要把 Codex 放进旧索引的 `vendors` 数组。新索引使用同级字段 `codex_efforts`，只允许已验签的内置官方源将它合并到内存目录。旧客户端仍能读取已有厂商，桌面降级后也不会从普通目录缓存获得 Codex 安装项。
 
 准备一份含有效 `index.json` 和 `index.json.sig` 的官方厂商源检出。以下命令中的 0.4.10 是示例，正式签名前请填写实际首个包含安全切换能力的 Hub 版本。工具验证已有索引，保留其他条目，向新临时目录写入索引、签名和版本专用的 `overlays/codex/<版本>/plugin.toml`。演练只用临时密钥。
 
@@ -64,7 +70,7 @@ try {
 
 ## API、权限与限制
 
-- 使用有人授权的凭据执行 `POST /v1/vendor-sources/sync`、`/install`、`/rollback`。只读凭据可查询 `GET /v1/vendor-sources` 和 `GET /v1/plugins`。同步正文为 `{"source_id":"official"}`，安装正文为 `{"source_id":"official","name":"codex","install_token":"…"}`，回退正文为 `{"source_id":"official","name":"codex","revision":"…"}`。该回退接口只适用于内置官方源的 Codex 覆盖包。从最新响应的 `codex_efforts` 取令牌或 revision。发生冲突时重新读取状态，安装前重新同步。
+- 使用有人授权的凭据执行 `POST /v1/vendor-sources/sync`、`/install`、`/rollback`。只读凭据可查询 `GET /v1/vendor-sources` 和 `GET /v1/plugins`。同步正文为 `{"source_id":"official"}`，安装正文为 `{"source_id":"official","name":"codex","install_token":"…"}`，回退正文为 `{"source_id":"official","name":"codex","revision":"…"}`。此处的裸 `codex` 请求只适用于内置官方源的 Codex 档位覆盖包。从最新响应的 `codex_efforts` 取令牌或 revision。发生冲突时重新读取状态，安装前重新同步。
 - 重启后有效版本从本地恢复，安装需在当前 Hub 进程重新同步。回退使用已保存且仍通过验证的上一个版本或内置版本，支持离线，并消耗这次回退目标。回退保留已安装过的最高版本记录。低于它的候选安装会被拒绝，同最高版本只有签名绑定的相同版本及载荷可以再次安装，已处于活动状态的版本也无需重装。
 - 本地 `plugins/codex` 或 `config.toml` 中显式配置的 Codex `efforts` 会阻止官方切换。保留手改文件，按需备份并将本地目录移出插件目录，或经确认后移除本地档位覆盖，再刷新、同步并查看阻塞原因。普通源的历史安装缺少安装指纹，或者树已偏离原指纹时，更新与卸载会返回冲突。先保全原目录，再由维护者将其移出托管位置并按受信任来源重新安装。运行审批和自动信任只授权运行当前树。
 - 官方活动包被手改或损坏时，Hub 在启动或刷新中复验，保留受损目录，并尝试选择可验证的上一版，否则恢复内置配置。若最高版本的签名凭据也无法验证，Hub 会阻止候选安装。

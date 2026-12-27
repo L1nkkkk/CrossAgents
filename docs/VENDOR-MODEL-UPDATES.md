@@ -1,6 +1,6 @@
 # 官方厂商模型包的更新、选择与回退契约
 
-本文供 #package、#switch、#pack、#runtime、#gui、#live 和 #verify 共用。第 1、2 节描述本次检出的实现，第 3 节起是后续实现与验收约定。示例均用虚构模型和隔离环境，不能据此认定已部署或已通过联调。
+本文记录审核分支上的实现和验收。操作人员可直接看[部署与日常操作](#8-部署与日常操作)，复核人员可看[集成回归与合入条件](#9-集成回归与合入条件)。第 2 节保留接入前的第三阶段行为，便于比较。示例模型和登录均为测试数据，尚未生产部署。
 
 一次更新分三步。同步只刷新候选，用户安装或回退才切换已验证的模型数据，新建会话或用户明确换模型时才把选择解析为驱动接收的 ID。源、插件、账号和会话各有自己的状态，不能把一次目录刷新当成重新登录或重建驱动的理由。
 
@@ -10,12 +10,12 @@
 | --- | --- |
 | Work 起点 | `a8d6d3b38a0118ace0952fdcaa06d16d1b1acf4d`，桌面 0.3.40，Hub 0.4.9 |
 | 第三阶段审阅分支 `review/codex-efforts-0340` | `9b7fe243ef256fe0bbccbad0e7299fcdea29e3d7` → `741b0810a9ef61b080396f1025ea0b05d24f3695`。#baseline 复用这两笔相对起点的净改动，41 个文件 |
-| 实际运行分支 `crossagents/d3af0e14` | `aa7e2dd0ff5ebc8d7db27fc140eead2d9a806520`。与上述审阅末端的整树均为 `ef05002680b8bf3f0170368da1219f96bdfde5d1`。本任务同步后的检出头 `c6b31c03` 含旧文档草稿，代码依据为 `aa7e2dd0` |
+| 运行分支的第三阶段基线 | `aa7e2dd0ff5ebc8d7db27fc140eead2d9a806520`。与上述审阅末端的整树均为 `ef05002680b8bf3f0170368da1219f96bdfde5d1`。后续提交见 §9 |
 | #baseline 核对时的本地 `main` | 另经 `30b7e15f` 到 `af3ee2434f7a43977e2e8fae2c81fdb080e831ff`，桌面 0.3.41，Hub 0.4.10。未含以上两笔，逐任务审核人等后续改动不在本次运行基线，最终集成时应保留 |
 
 [第三阶段指南](CODEX-EFFORTS-UPDATE.md) 中的 0.4.10 只是当时的例子。即便同为 0.4.9，运行分支也比已发布版本多了第三阶段代码。版本号、桌面版本、`API_VERSION` 和 `codex_efforts` 均不能单独证明支持模型包。首次需部署含解析器、存储、运行时和 API 的 Hub，以及具备相应桥接路由的桌面。后续仅换符合本文的签名数据即可。驱动协议、可执行适配器、权限、桥接、密钥或新能力需要相应原生实现和部署，参见 [设计 §9、§11](DESIGN.md) 和 [界面更新](UI-UPDATES.md)。
 
-## 2. 现有数据流与接入点
+## 2. 第三阶段基线的数据流与接入点
 
 ### 2.1 清单、信任与第三阶段
 
@@ -122,20 +122,20 @@
 
 ## 4. 统一合并接口与字段优先级
 
-#package 提供以下纯函数语义，具体 Rust 名称可随模块调整。#switch 只发布验证后的不可变快照，#runtime 给同一套函数提供真实账号和驱动输入。#pack 的正反例与 Rust 共用原始字节和预期。
+`crates/plugins/src/model_overlay/` 实现以下纯函数。Hub 发布验证后的不可变快照，运行时按账号和驱动提供输入。脚本与 Rust 共用正反例的原始字节和预期。
 
 - `parse_model_overlay(entry, bytes) -> Result<VerifiedData>` 验证条目绑定、大小、摘要、结构及静态冲突。调用者先验签并检查版本。输出仅为受限模型数据，不能独立证明官方身份。
 - `merge_models(snapshot, scope, inputs) -> EffectiveCatalog`。`scope` 至少包含执行节点、插件、实际登录身份和驱动。`inputs` 区分显式本地列表、内置兜底、登录/CLI 的真实发现、驱动约束和可见性。输出有序真实 ID、每项有效值与来源、可用别名、移除或阻塞原因。发现状态至少区分未知、已知集合（可为空）、静态兜底，不能只传一个无来源的数组。
-- `resolve_model(catalog, requested, effort) -> Result<ResolvedChoice>`。结果含真实 ID、档位、有效能力及目录代次。列表、招人、审核、新建、显式换模和提交前校验同源，不能在驱动和 GUI 各做一次不同的映射。
+- `resolve_model(catalog, requested, effort) -> Result<ResolvedChoice>` 用于显式新选择。`resolve_saved_model` 只按已保存的真实 ID 查找。结果含真实 ID、档位、有效能力及目录代次。列表、招人、审核、新建、显式换模和提交前校验同源，不能在驱动和 GUI 各做一次不同的映射。
 
 | 字段 | 从何取值及冲突规则 |
 | --- | --- |
 | 模型集合 | 先按内置顺序更新同 ID，包新增项按声明顺序附后。显式非空本地列表按 `config.toml` 高于目录的顺序整体固定，保留顺序与原 ID，包不能增删、改名或重定向固定选择。无固定列表时，实际登录的权威集合优先于静态兜底，缺登录目录才用同作用域的 CLI 发现，再缺才用补丁后的兜底。权威集合保留其原顺序和包未提到的 ID。对非固定选择最后扣除 `remove`。不可把包写成 `pinned` |
 | 账号和驱动限制 | 有权威限制的登录只能使用它允许的目标，驱动明确拒绝、CLI 过低、账号不可用、风控、出口阻塞、已知模型不可用均不能由包解除。多项适用限制取交集。固定项仍保留可见，包不赋予额外资格。旧固定列表允许未被发现的自定义 ID，不能仅凭未枚举推翻本地设定，也不能绕过明确拒绝。无关登录、默认 home 与聚合并集没有授权作用 |
 | 空集、未知 | 旧 `Vec<ModelInfo>` 为空、超时、未登录、尚未探测都不足以证明禁止全部。没有可靠来源时按未知处理，允许展示受限的兜底，不宣称账号已支持。可靠发现明确返回已知空集、移除后为空或账号交集为空时保持空集，禁止再退到全局列表。已知限制在同一登录刷新期间保留，不因超时拓宽 |
-| 显示名称 | 同登录同 ID 的真实非空名称优先，其次包的 `name`、内置展示名或客户端 `prettyModel(id)`。固定列表不改写原有本地名称。重名显示真实 ID。保留原描述，名称和图标不参与请求匹配 |
+| 显示名称 | 同登录同 ID 的真实非空名称优先，其次为适用的 CLI 名称、包的 `name`、内置展示名或客户端 `prettyModel(id)`。固定列表不改写原有本地名称。重名显示真实 ID。保留原描述，名称和图标不参与请求匹配 |
 | 推理档位 | 先看同登录该 ID 的明确 `efforts`，以及确实适用于该登录的 CLI、协议硬限制。两者都有时按账号顺序取交集。缺失时依次用显式本地档位、包中该模型档位、现行厂商默认（含第三阶段 Codex 或内置）。若存在本地非空档位限制，最终结果再按该限制收窄，交集为空则明确无档位。已知硬限制不能被默认覆盖。绑定账号未报告时绝不借用默认登录的 `driver.model_efforts` 或聚合值。只有明确适用的驱动信息才算限制。厂商默认是后备，并非该登录实测值 |
-| 档位的空值 | 账号/API 缺省或旧 `null` 代表无报告，包中用省略表示无报告。明确 `[]` 保留到 API，抑制所有后备，无档位参数。非空数组只许其中的值。无证据且无默认时保持未知，不展示可用档位。独立档位、变体与混合模式仍遵守驱动，包不能生成一个变体 ID 或把变体再配冲突参数 |
+| 档位的空值 | 账号/API 缺省或旧 `null` 代表无报告，包中用省略表示无报告。明确 `[]` 保留到 API，抑制所有后备，无档位参数。非空数组只许其中的值。无证据且无默认时保持未知，不展示可用档位。纯解析器对未知档位保留显式输入，后续仍受驱动协议约束。明确空集拒绝非空输入。独立档位、变体与混合模式仍遵守驱动，包不能生成一个变体 ID 或把变体再配冲突参数 |
 | 上下文窗口 | 同账号同 ID 的有效正整数优先，缺失依次取适用的 CLI/驱动值、包值、内置值，都无则未知。已知硬上限取较小值。不得用包改写当前轮真实 token 用量、会话报告的窗口或价格 |
 | 图片 | `false` 是明确不支持，缺失是未知。模型值依次取登录、适用 CLI、包、内置。驱动或会话明确不支持一律禁止。只有模型肯定支持且传输路径支持时才显示该模型可用，未知保持未知。`image=true` 无权开启附件通道、放宽格式大小限制或改变文件权限。无新数据时保留旧附件协议 |
 | 设置筛选 | `all_models` 为合并后、设置过滤前的候选，`models` 再过安装状态与 `ModelChoice`。保留旧 Allow/Hide 及其失配兜底，但最多回到当前合法集合。用户隐藏不等于账号拒绝。不得写回清理用户偏好，不能借别名绕过选择器过滤 |
@@ -144,7 +144,7 @@
 
 ## 5. 真实别名、保存和在途边界
 
-1. 别名是同一插件内从**显式请求值**到单个真实 ID 的一次精确映射。先确定节点、插件、驱动、账号。包不得覆盖本地或内置真实 ID，静态冲突拒包。以后登录或 CLI 出现同名真实 ID 时禁用冲突别名并提示，保留真实 ID。不得跨 `qoder` 与 `qoder-cn`，不得用前缀、子串、显示名、计费名、大小写折叠或历史下线名猜测。`None`、空串、协议保留的默认值（如 `auto`）不得作为别名。
+1. 别名是同一插件内从**显式请求值**到单个真实 ID 的一次精确映射。先确定节点、插件、驱动、账号。包不得覆盖本地或内置真实 ID，静态冲突拒包。以后登录或 CLI 出现同名真实 ID 时禁用冲突别名并提示，保留真实 ID。不得跨 `qoder` 与 `qoder-cn`，不得用前缀、子串、显示名、计费名、大小写折叠或历史下线名猜测。`None`、空串、协议保留的默认值（`auto`、`default`）不得作为别名。
 2. 新请求传 `model=demo-fast` 时，A 解析为 `demo-a`，B 解析为 `demo-b`。目标必须通过同一个有效目录的账号、驱动、移除和档位校验。绑定别名无法解析时明确拒绝。未经目录声明的任意输入不能当成别名，已知列表外、已移除或不可用项不自动换成默认。无模型包的旧路径保留原有直接 ID 和默认模型约定。未知能力不因映射成功而升级。
 3. 在 `api.rs::create_agent`、`collab.rs::HubHost::spawn_agent/set_model` 和 `Runtime::open/set_model` 对齐解析，先得到真实 ID，再做目标账号适配、持久化、运行参数和失败记录。实际传给 `SessionSpec.agent.model`、`DriverSession::set_model`、已授权 RPC/外部适配器的值必须是该 ID，不能只改显示。ACP 对包映射的目标须命中会话提供的真实选项，不能靠 `resolve` 的模糊匹配或宽松警告退到默认。保持原生变体、ACP 档位和 Codex 清除覆盖的协议语义。
 4. 新选择保存真实 ID 和作用域。已存的模型、默认审核人、模板、历史 Agent 和既有线程**不得重新按新别名解释**。旧记忆只有别名、目标变了、模型被移除、权限变化或档位失效时显示原值和原因，要求重选，禁止自动选第一项、自动清档或改投另一登录。显式新选择不支持的档位要在写入前拒绝。保留用户主动清空 `effort=""` 和无模型包时旧客户端换模的既有行为，持久化失败仍回滚活会话设置。
@@ -163,9 +163,9 @@
 | 差异和刷新 | `changes` 为 `{from, to, added, removed, changed}`，前两项用 `VendorRelease`，其余为真实 ID 数组。比较同一基础下包声明的模型、字段和别名变化，别名迁移涉及旧、新目标，去重排序。标明是包数据差异，账号最终可用性另算。只知道索引摘要时省略并提示尚未校验载荷，成功后显示上次切换的实际差异。`refresh` 取 `pending/ready/failed`，区分本地发布和账号重读，失败保留原因 |
 | `POST /v1/vendor-sources/sync` | `{"source_id":"official"}`。按现行方式同步，令牌只能来自当前进程本次成功同步，不能自动切换。同步失败撤销旧令牌，不使正在使用的模型失效 |
 | `POST /v1/vendor-sources/install` | `{"source_id":"official","name":"models:codex","install_token":"…"}`。`models:<插件名>` 只作请求选择器，在普通 `prepare_install` 前精确分派，后半段仍需合法内置 slug。冒号使旧 Hub 的 `validate_slug` 拒绝该请求。不得把选择器用作路径或传给普通安装。裸 `codex` 仍是第三阶段，裸 `qoder-cn` 仍按原规则 |
-| `POST /v1/vendor-sources/rollback` | `{"source_id":"official","name":"models:codex","revision":"…"}`。只回退当前状态记录的目标，无网络依赖，不接受任意版本。若支持显式恢复内置，沿用 `/uninstall` 的 `name` 与 `revision`，仅撤销模型层，不能落入普通目录删除逻辑。冲突返回 409，重读状态，必要时重新同步，不自动重试写入 |
+| `POST /v1/vendor-sources/rollback` | `{"source_id":"official","name":"models:codex","revision":"…"}`。只回退当前状态记录的目标，无网络依赖，不接受任意版本。当前没有模型包专用卸载操作，勿用普通 `/uninstall`。冲突返回 409，重读状态，必要时重新同步，不自动重试写入 |
 | `GET /v1/plugins` | 保持 `PluginInfo.models/all_models/shown/models_pinned/efforts/efforts_by_model`。增加 `model_revision?: string` 和 `model_details?: ModelInfo[]`，按真实 ID 展示，`ModelInfo` 新增 `image?: boolean`、`aliases?: string[]`。只公开对该作用域有效的映射。聚合层冲突的能力留未知，不能把甲的能力给乙。`PluginInfo.efforts` 继续表示厂商档位，不改为模型档位并集 |
-| `GET /v1/quota`、`GET /v1/accounts/{id}/models` | `AccountQuota.models` 与后者的 `ModelInfo[]` 返回同登录有效数据，保留 `efforts: []` 和 `image: false`。`AccountQuota` 增加 `model_revision?: string`、`models_known?: boolean` 区分已知空集和暂无证据。桌面通过现有 `quota` 获取，不增加桥接白名单。`model_revision` 标识同一插件发布代次，刷新、回退到同版也可识别过期响应 |
+| `GET /v1/quota`、`GET /v1/accounts/{id}/models` | `AccountQuota.models` 与后者的 `ModelInfo[]` 返回同登录有效数据，保留 `efforts: []` 和 `image: false`。`AccountQuota` 增加 `model_revision?: string`、`models_known?: boolean` 区分已知空集和暂无证据。桌面通过现有 `quota` 获取，不增加桥接白名单。`model_revision` 标识同一插件发布代次，回退到同版也可识别过期响应。单纯同步不必改变包修订，另以读取序号防止旧结果覆盖新读取 |
 | `POST /v1/agents`、`POST /v1/agents/{key}/model` 与运行创建 | 沿用 `model`、已有账号和档位参数。直接 API 传明确别名须能发出实际目标。GUI 选择后展示并提交已确认的真实 ID，禁止异步换目标。新建审核走同一校验。已有审核会话传 ID，保留原会话。不可用时返回可读原因和重选提示，不能写入半成品 |
 
 ### 6.2 隔离、提交、恢复
@@ -182,7 +182,7 @@
 
 ### 6.3 GUI 一致性
 
-`#gui` 仅改 `apps/gui/`。可在 `src/lib/` 增加统一的账号视图函数，包裹现有 `apps/shared/modelCatalog.ts`，不要求修改共享目录。以连接、节点、插件、账号、`model_revision` 和请求序号判断响应是否仍有效。同步、安装、回退后以及 SSE 重连时重读源、插件和 quota，旧响应不得覆盖新结果。重读未完成时展示刷新状态，避免混用两个代次提交。旧 Hub 缺字段则沿用原逻辑，不能以 0.4.10 推断支持，缺失新能力不隐藏原有厂商或档位操作。
+桌面以连接、节点、插件、账号、`model_revision` 和请求序号判断响应是否仍有效。同步、安装、回退后以及 SSE 重连时重读源、插件和 quota，旧响应不得覆盖新结果。重读未完成时展示刷新状态，避免混用两个代次提交。旧 Hub 缺字段则沿用原逻辑，不能以 0.4.10 推断支持，缺失新能力不隐藏原有厂商或档位操作。
 
 聊天、Work 主导及默认 Worker、会话换模、`/model`、默认审核人与审核改动统一按节点和登录选模型与档位。`SessionComposer` 传 `agent.node`，避免默认查本机。明确空集时不能经 `ids?.length` 退回并集。按字段是否存在区分未知与空值。登录、节点或目录变化后重验整个选择。已保存项失效保留原文，标出失效原因，禁用依赖它的新提交直至手动重选。正在运行的会话仍显示原有值。搜索可按名称发现模型，模糊命中不得作为真实映射执行。
 
@@ -215,3 +215,88 @@ cargo test --workspace --lib -j 4
 ```
 
 联调另显式执行新增的隔离长轮测试，最终补直接相关的 1–2 个模拟集成目标。全量门禁留给 Hub。全部演练只用隔离目录和临时密钥，不接触真实源、登录、桌面或在用 Hub。
+
+## 8. 部署与日常操作
+
+### 首次原生部署
+
+1. 发布前在隔离环境核对 Hub 解析器、签名公钥、专用存储、会话解析、账号刷新与 API 同时可用。桌面壳应包含 `apps/gui/shared/hub-routes.json` 的厂商源读取与管理路由，尤其是第三阶段加入的 `rollback`，并配套支持模型包的界面。模型包沿用该桥接清单。旧壳不能靠刷新页面获得新权限。
+2. 审核合入、门禁通过且正式发布获授权后，遵循 [AGENTS.md](../AGENTS.md) 的完整发布流程部署 Hub 和桌面。记录实际首个支持契约的 Hub 正式版。0.4.9 仅对应隔离夹具，0.4.10 已被另一路发布占用，两者都不能当作生产最低版本。检查实际连接的 Hub，尤其是桌面另连的独立 Hub。
+3. 调用 `GET /v1/info` 核对 `features` 含 `vendor_models_v1`，再查 `GET /v1/vendor-sources` 的 `model_overlays_v1`。空数组表示暂时无模型包行。缺任一信号时保留旧厂商和档位操作，不显示模型包控制。旧 Hub 只读原有索引字段，旧桌面无新控件。不得用普通目录安装模型包或手改缓存。远端执行能力另验。
+
+### 只发布数据
+
+- 只允许现有内置厂商在现有协议内调整 ID、显示名、精确别名、逐模型档位、上下文、图片声明或移除项。按 §3 准备新的完整补丁，递增该厂商包版本，保留历史载荷和其他厂商条目。仅调整 Codex 厂商默认档位走[第三阶段](CODEX-EFFORTS-UPDATE.md)。新增驱动、协议选项、可执行逻辑、登录方式、能力字段语义、信任根、底层传图能力或 API 需更新对应原生组件。桥接与权限变化需更新壳，纯展示变化可按[界面包指南](UI-UPDATES.md)发布。
+- 先用[临时密钥演练](../scripts/model-overlay.md)，再由正式厂商源发布流程生成并签署最终索引。仓库的 `--rehearse-models` 只生成夹具，`--sign` 面向旧 Codex 档位包。不得把测试公钥或签名用于生产。正式模型包在厂商源侧准备，确认每个 `min_hub_version` 不低于实际首版。
+- 对上次正式目录和待发布完整目录执行下面的只读检查。它使用内置正式公钥。首版未定、验证失败或缺少旧目录时暂停发布。核对后先确保所有不可变载荷就位，再一同发布最终索引和签名，复查镜像可读性。客户端撤回靠本地回退或发布更高版本的修正补丁，不覆盖旧文件。
+
+```text
+crossagents exec --resource build -- node scripts/codex-overlay.mjs --check <上次正式目录> <待发布完整目录> --first-model-hub <首个支持版本>
+```
+
+### 安装与恢复
+
+1. 在「设置 → 智能体 → 厂商源与热修补」找到官方源，点该行「同步」。检查「模型包」里对应厂商、当前版本、候选、限制与回退目标。同步不会切换。未验证候选载荷时没有新差异，切换后的差异只比较包数据。API 操作用 §6.1 的正文，写操作需要本人授权，不能把安装令牌写进指南或日志。
+2. 点「安装」或「更新」。检查 `current` 和 `refresh`，等账号重读完成，再查目标节点和账号的模型、档位、图片及窗口。按 §4 核对本地固定、明确空集和权限。用新请求确认真实目标。旧选择失效应主动重选，复用原会话保留原绑定。
+3. `pending` 表示重读中，`failed` 时看 `refresh_error`，排查对应登录、CLI 与出口后点「重新同步」。本地切换可能已经完成。403 核查权限，409 重读状态和选择，安装前重新同步。禁止静默重试旧令牌或改投其他账号。
+4. 停源也能点「回退」。首装后目标为内置，A → B 后目标为 A。成功后检查新修订和账号目录，目标已消耗，最高版本仍为 B。重启后验证当前版本，无安装令牌。要重新安装 B，先同步同版同内容的有效签名候选，或改装更高版本。损坏时先留存现场，按 §6.2 核对恢复状态与阻塞原因，不删除最高版本记录。
+
+## 9. 集成回归与合入条件
+
+### 审阅基线和运行分支
+
+`git log --reverse --oneline a8d6d3b3..ec52f3da` 可复查以下顺序。核对时 `crossagents/d3af0e14` 为 `ec52f3da`，独立检出同步点 `b687901a` 和正式联调审阅提交 `309a438e` 与其整树同为 `debf7e2444af9bc407925a66fb8494084cdaf501`。本次在该树上增加回显断言、负例和文档，由 Hub 收尾登记。
+
+| 提交 | 交付内容 |
+| --- | --- |
+| `aa7e2dd0` | 复用 §1 的第三阶段两笔审阅改动，41 个文件 |
+| `fef3bb65` | 模型包契约、账号优先级与离线边界 |
+| `6f6c980c` | 解析、合并、真实别名与夹具 |
+| `a651a53e` | 离线演练、过渡检查与脚本测试 |
+| `d4471803` | Hub 切换、隔离缓存与恢复 |
+| `09d7118d` | 账号与会话运行时、能力和审核解析 |
+| `fdfc1766` | 在途、排队、接管与图片投递修复 |
+| `dd38ab25` | GUI 模型包状态、按账号选择和审核 |
+| `ec52f3da` | 正式复核后的隔离长轮与重启联调 |
+
+原 #live 保留版 `8307b69c` 已处理独立子入口、缺少 mock 的提示及日志整行写入三项建议。#live-review 以 `309a438e` 接续正式审核，六个路径中只有 `runtime.rs` 调整模块顺序。复用该审核的两次联调通过记录及 #delivery 的 `adopt` 45、`codex_native` 集成 9、驱动定向 21 项通过记录。#runtime 初期在隔离 HOME 出现过 Qoder/Cursor 探测缓存，随后已屏蔽非目标 CLI 并复测，未见访问真实登录的证据。
+
+### 本次复跑环境
+
+Windows、Node.js 24.14.1，使用 [联调指南](../scripts/live-models.md) 的执行器定位和本检出独占 target。表中列出执行器后的参数，Rust 使用 `exec --resource "build=$env:CARGO_TARGET_DIR" --`，GUI 使用本检出的 `apps/gui` 锁，离线复验锁定各自的演练目录，Cargo 串行，`RUST_TEST_THREADS=4`。HOME、USERPROFILE、应用数据、Hub 与 Codex home 独立，PATH 优先放返回失败的厂商命令占位文件，以防 Windows 补搜注册表路径。Rust 工具链与依赖缓存单独指定。联调子进程另有限制，见[重启边界](../scripts/live-models.md#边界与清理)。
+
+重跑整个工作区时请把 TEMP 和 TMP 指向仓库**外**的新临时目录。第一次放在本检出 target 内，`crates/cli/src/cmd/retro.rs` 的无仓库测试找到了上层工作树的 `.git`，因此失败。保持测试不变，换临时目录重跑。PowerShell 包装函数可能吞掉 Cargo 参数分隔符，导致 `--ignored` 或 `--test-threads` 被 Cargo 拒绝，改成直接执行原生命令。
+
+### 本次执行结果
+
+| 执行器后的命令或复现入口 | 结果 |
+| --- | --- |
+| `cargo build -p crossagents-mock-agent -p crossagents-cli -j 4 --locked --offline` | 在同一 target 预构建 CLI、Hub 和模拟程序 |
+| `cargo test -p crossagents-api-types -j 4` | 268 通过。以 `TS_RS_EXPORT_DIR` 隔离生成 402 个绑定，6 个文件只有行尾空白差异，用 `git diff --no-index --ignore-space-at-eol` 比较无差异 |
+| `cargo test --workspace --lib -j 4` | 1491 通过，0 失败，6 默认忽略。包括 Hub 373、插件 116 和回显错误档位负例。模型切换父子测试另跑，第三阶段长轮复用 #switch 证据，其余忽略项未执行 |
+| `cargo test -p crossagents-mock-agent --test codex_hub --test adopt -j 4` | 接管 45 通过，含实际接收轮次的图片投递、延迟回执和队列。Codex 集成首轮 2 通过，1 项重置失败。修正登录夹具后单跑 `cargo test -p crossagents-mock-agent --test codex_hub -j 4`，3 项全过 |
+| `cargo test -p crossagents-hub --test api --test plugin_adapters -j 4 -- --test-threads=1` | HTTP API 36、插件适配器 3 项全过，包含普通厂商源的 HTTP 安装、审批和卸载 |
+| `npm.cmd --prefix apps/gui` 依次运行 `ci --offline --no-audit --no-fund`、`run typecheck`、`test`、`run build` | 依赖安装等 Rust 锁超时后，改用执行器锁本检出 `apps/gui`。离线安装 182 个包，类型检查和构建通过，测试 584 + 3 全过。Vite 提示部分分块超过 500 kB |
+| [离线演练](../scripts/model-overlay.md) 的三份 Node 测试、`--rehearse-models`、`--check-rehearsal` | 18 项通过，临时公钥复验 base → A → B 通过，A/B 原始载荷 SHA-256 与 §3 一致 |
+
+Codex 集成的 `codex_native_through_the_hub` 原来注册空账号目录。加上响应诊断后单线程复现 `set_model(None)` 返回 409、`account is signed out`。重置默认模型需要重新验证原登录。在临时目录写入模拟登录，关闭自动账号和默认探测，使用回环用量地址。保留原换模、重置和历史断言，并在删除模拟登录后再次请求重置，确认 409。生产校验未放宽。
+
+已有 ts-rs 属性解析警告。部分构建结束时执行器报告清理未退出的子进程，未提供进程名。没有启动真实厂商会话、桌面或旧客户端，没有接触在用 Hub 或真实厂商源。
+
+### 长轮实测与重启边界
+
+按 [scripts/live-models.md](../scripts/live-models.md) 在同一 target 构建 mock，并单跑 `cargo test -p crossagents-hub --lib -j 4 isolated_model_processes -- --ignored --nocapture`。Windows 两次父测试分别用时 2.09 秒和 2.42 秒，均通过。以下前三项记录第一次运行。回显负例除工作区单测外另按指南单跑 1 项通过。真实测试进程调用 Hub 的启动、HTTP、签名验证、持久化、驱动及事件代码。回环源使用临时私钥签名，Hub 用注入的测试公钥验签，登录、发现、CLI 响应和输出均为模拟数据。
+
+- 源端口 60700，Hub PID 3284、端口 60701。Agent `01a2b7fb-65d1-74f1-b3c1-751bec398c86` 只有消息 `01a2b7fb-65d8-7222-87a3-65a278f2dc6e`。A → B → 停源退 A 三个检查点均为 PID 88348、`thread-88348-0`、`turn-88348-1`，仅一次会话与轮次启动，原消息 EndTurn，最终 `echo(model=demo-a,effort=high): long [checkpoints]`。
+- 旁路显式传 `demo-fast`，A、B、退 A、重启后的 `thread/start` 及最终回显分别对应 `demo-a/high`、`demo-b/medium`、`demo-a/high`、`demo-a/high`。首轮 `turn/start` 省略模型，继承线程设置。F1 在 `finish` 同时断言实际 ID 和档位。B 的主登录只见 demo-b、128000、禁图，受限登录从仅 demo-a 且无档位变为空，不能用别名绕过。退 A 恢复 demo-a、64000 和图片声明。
+- 长轮结束后正常关闭 Hub，再启动 PID 35812、端口 61778，沿用同一 home。构造器注入测试源后手动调用生产 `load_cache` 恢复普通展示缓存，模型活动版另走本地凭据复验。断源恢复 A，无安装令牌。未验证崩溃中重启、跨重启续同一轮或生产程序引导。事后核对本轮临时树和两次 Hub、五个模拟 CLI 的 PID 均已消失。
+- 第二次在仓库外独立临时目录运行。Hub PID 59436 → 77584，长轮 PID 54156、`thread-54156-0`、`turn-54156-1`。原消息 `01a2b7fd-93e2-7241-89c9-b328a2f42ab2` 连续三个检查点后 EndTurn，回显与第一次一致。复查第二次临时树及七个相关 PID 也均已消失。
+- 普通 Qoder CN 只核对目录、模型与档位列表，Claude 是复用的第二厂商解析和离线载荷夹具。未用真实账号或远端节点联调，未安装 Qoder CN 或 Claude 做并行切换。图像投递和接管由另组 mock 测试覆盖，GUI 证据来自类型检查、单测和构建。
+
+### 合入前仍需完成
+
+只在本检出临时对象库用 `git merge-tree --write-tree --name-only af3ee243 ec52f3da` 预演，与第三阶段基线单独预演不同，综合分支有 **7 个内容冲突文件**。以下路径须在获准集成时处理，不可单边覆盖。
+
+- `apps/gui/src/ReviewerPicker.tsx`、`apps/gui/src/views/Run.tsx`、`apps/gui/src/lib/workReview.ts` 和 `apps/gui/src/lib/workReview.test.ts` 需保留逐任务审核人的新建、复用与还原默认行为，同时校验对应登录和最新模型目录。已有会话按原 ID 交由 Hub 判断。
+- `apps/gui/src/lib/features.ts`、`apps/gui/src/lib/features.test.ts`、`crates/api-types/src/lib.rs` 要同时保留 `plan_reviewers` 和 `vendor_models_v1` 的显式能力判断，以及 `PlanReviewer` 与 `ApproveRunRequest.reviewers` 和模型相关类型。
+- 保留主线后续版本和其余改动，复核自动合并的 API、编排器及锁文件。重新生成绑定，复跑 GUI、逐任务审批与模型选择、相关集成和隔离长轮。以实际集成树重跑 Hub 全量门禁（含工作区 E2E 和 sandbox smoke）并完成审核。这里没有合并主线、修改版本或检查配置，也没有进行生产签名、推送或发布。
