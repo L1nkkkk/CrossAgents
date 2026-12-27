@@ -430,8 +430,23 @@ impl MockAppServer {
         if status == "completed" {
             self.directives(tid, uid, &text, &thread).await;
         }
-        if status == "completed" && text.contains("[fail]") {
-            let error = json!({ "message": "mock failure", "codexErrorInfo": "other", "additionalDetails": null });
+        if status == "completed" && (text.contains("[fail]") || text.contains("[reject-model]")) {
+            let message = if text.contains("[reject-model]") {
+                self.say(
+                    tid,
+                    uid,
+                    &format!(
+                        "rejected-model={} ",
+                        thread["model"].as_str().unwrap_or_default()
+                    ),
+                )
+                .await;
+                "unsupported model"
+            } else {
+                "mock failure"
+            };
+            let error =
+                json!({ "message": message, "codexErrorInfo": "other", "additionalDetails": null });
             self.notify(
                 "error",
                 json!({ "threadId": tid, "turnId": uid, "willRetry": false, "error": error }),

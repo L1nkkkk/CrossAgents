@@ -2,12 +2,13 @@
 import type { Capabilities } from "./Capabilities";
 import type { CliInfo } from "./CliInfo";
 import type { DriverKind } from "./DriverKind";
+import type { ModelInfo } from "./ModelInfo";
 import type { PluginTrustInfo } from "./PluginTrustInfo";
 import type { ReasoningMode } from "./ReasoningMode";
 import type { SettingsControlMeta } from "./SettingsControlMeta";
 import type { VendorRegion } from "./VendorRegion";
 
-export type PluginInfo = { name: string, 
+export type PluginInfo = { model_revision?: string, model_details?: Array<ModelInfo>, name: string,
 /**
  * The models offered: [`Self::all_models`] narrowed to those picked on the settings
  * page (all of them when none are).

@@ -116,6 +116,12 @@ pub fn parse_model_efforts(entry: &Value) -> Option<Vec<String>> {
 
 fn model_info(id: &str, entry: &Value) -> ModelInfo {
     ModelInfo {
+        image: entry["inputModalities"]
+            .as_array()
+            .or_else(|| entry["input_modalities"].as_array())
+            .map(|items| items.iter().any(|item| item == "image"))
+            .or_else(|| entry["image"].as_bool()),
+        aliases: None,
         id: id.to_owned(),
         name: nonempty(&entry["displayName"])
             .or_else(|| nonempty(&entry["display_name"]))

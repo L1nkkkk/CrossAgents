@@ -633,6 +633,33 @@ impl Orchestrator {
     // -----------------------------------------------------------------------------------
     // Runs
 
+    pub(crate) async fn validate_round_models(
+        &self,
+        planner: crossagents_core::AgentId,
+        config: &crossagents_core::RunConfig,
+    ) -> Result<(), CoreError> {
+        // All entry points (including Work continuations and scheduled run_next)
+        // pass here before allocating a checkout or inserting a run.
+        let mut validated = std::collections::HashSet::new();
+        for id in [
+            Some(planner),
+            Some(config.worker),
+            config.escalate,
+            config.reviewer,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if validated.insert(id) {
+                if id != planner {
+                    self.store.get_agent(&AgentKey::Id(id)).await?;
+                }
+                self.host.validate_template(id).await?;
+            }
+        }
+        Ok(())
+    }
+
     pub async fn create_run(&self, new: NewRun) -> Result<Run, CoreError> {
         self.create_run_with_choice(new, None, false).await
     }
@@ -737,15 +764,7 @@ impl Orchestrator {
             .into_iter()
             .find(|r| work_id.is_some() && r.work_id == work_id);
         let planner = self.store.get_agent(&AgentKey::Id(new.planner)).await?;
-        self.store
-            .get_agent(&AgentKey::Id(new.config.worker))
-            .await?;
-        for extra in [new.config.escalate, new.config.reviewer]
-            .into_iter()
-            .flatten()
-        {
-            self.store.get_agent(&AgentKey::Id(extra)).await?;
-        }
+        self.validate_round_models(new.planner, &new.config).await?;
         if new.request.trim().is_empty() {
             return Err(CoreError::Conflict("the request is empty".into()));
         }

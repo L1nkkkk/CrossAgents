@@ -52,18 +52,25 @@ pub async fn unusable_for_with_constraint(
     if let Some(reason) = platform_reason {
         return Ok(Some(reason));
     }
+    // A remote node owns its account evidence. The hub's historical table
+    // has local keys only, even when the node reports identical login IDs.
+    if is_remote_agent(agent) {
+        return Ok(None);
+    }
     let Some(model) = agent.model.as_deref().filter(|m| !m.is_empty()) else {
         return Ok(None);
     };
-    let account = agent
-        .config
-        .get("account")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
+    let account = crossagents_core::driver::model_account(agent).unwrap_or("");
     Ok(store
         .unavailable_model(&agent.plugin, account, model)
         .await?
         .map(|error| format!("Model {model} is unavailable for this account: {error}")))
+}
+
+pub fn is_remote_agent(agent: &Agent) -> bool {
+    agent.node.as_deref().map(str::trim).is_some_and(|node| {
+        !node.is_empty() && !node.eq_ignore_ascii_case(crate::projects::LOCAL_NODE)
+    })
 }
 
 /// Checks whether `agent` cannot be handed work (learned model unavailability only).

@@ -90,6 +90,9 @@ impl Orchestrator {
                 "run_next requires a terminal run; this run is still in progress".into(),
             ));
         }
+        // Reject an already stale template before acknowledging a scheduled
+        // continuation. Actual creation rechecks after any wait.
+        self.validate_round_models(run.planner, &run.config).await?;
         // Every run belongs to a work group. One without (from before groups existed) gets
         // the group that carries it on, so the next round reuses its checkout and branch.
         let work = self.work_of_run(&mut run).await?.id;

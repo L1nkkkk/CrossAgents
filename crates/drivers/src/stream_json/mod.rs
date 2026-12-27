@@ -414,6 +414,7 @@ struct Shared {
     translator: Mutex<Translator>,
     /// The CLI's own slash commands and skills, from its `system`/`init` message.
     commands: Mutex<Option<Vec<AgentCommand>>>,
+    initial_model: std::sync::OnceLock<String>,
     /// The last assistant message of each finished turn, by the turn's user message uuid:
     /// where a fork "up to and including this turn" cuts.
     turn_ends: Mutex<HashMap<String, String>>,
@@ -520,6 +521,7 @@ impl Shared {
             turn: Mutex::default(),
             translator: Mutex::new(Translator::new(dialect)),
             commands: Mutex::default(),
+            initial_model: Default::default(),
             turn_ends: Mutex::default(),
             events: spec.events.clone(),
             permission: spec.permission,
@@ -745,6 +747,12 @@ impl Shared {
             *self.commands.lock().expect("commands lock") = Some(commands);
         }
         let kind = message.get("type").and_then(Value::as_str);
+        if kind == Some("system")
+            && message["subtype"] == "init"
+            && let Some(model) = message["model"].as_str().filter(|m| !m.is_empty())
+        {
+            let _ = self.initial_model.set(model.to_owned());
+        }
         // The CLI opens a turn of its own for a message written too late (`system/init`
         // while it waits): that turn's result belongs to this one, not to the next. A
         // steer already read in this turn is not one of those: a later init (compaction,
@@ -1029,8 +1037,33 @@ async fn read(shared: Arc<Shared>, stdout: BoxRead, tail: StderrTail, exit: Exit
     }
 }
 
+#[derive(Clone, Default)]
+struct Selection {
+    model: Option<String>,
+    effort: Option<String>,
+}
+
+#[derive(Default)]
+struct Settings {
+    current: Selection,
+    undo: Option<Selection>,
+}
+
+impl Settings {
+    fn new(spec: &SessionSpec) -> Self {
+        Self {
+            current: Selection {
+                model: spec.agent.model.clone(),
+                effort: spec.agent.config["effort"].as_str().map(str::to_owned),
+            },
+            undo: None,
+        }
+    }
+}
+
 /// A stream-json control-protocol session in its own CLI process.
 pub struct StreamJsonSession {
+    settings: tokio::sync::Mutex<Settings>,
     shared: Arc<Shared>,
     process: Arc<ProcessHandle>,
     command: Vec<String>,
@@ -1103,6 +1136,7 @@ impl StreamJsonSession {
         });
         tokio::spawn(read(shared.clone(), stdout, tail, process.watch()));
         Self {
+            settings: Settings::new(&spec).into(),
             shared,
             process,
             command,
@@ -1198,6 +1232,7 @@ impl StreamJsonSession {
         }
         shared.emit(SessionEventKind::Started { session_id }, None);
         Ok(Self {
+            settings: Settings::new(&spec).into(),
             shared,
             process,
             command,
@@ -1205,6 +1240,48 @@ impl StreamJsonSession {
             last_limits: Mutex::new(None),
             adopted: Mutex::new(None),
         })
+    }
+
+    async fn apply_model(&self, model: &str) -> Result<(), CoreError> {
+        self.shared
+            .control(
+                json!({"subtype":"set_model","model":model}),
+                REQUEST_TIMEOUT,
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn apply_effort(&self, effort: &str) -> Result<(), CoreError> {
+        let control = self.hooks.dialect().effort_control;
+        self.shared
+            .control(wire::set_effort(control, effort), REQUEST_TIMEOUT)
+            .await?;
+        Ok(())
+    }
+
+    // A model change can reset the effort, so always restore both controls.
+    // A CLI whose settings are uncertain must never accept another prompt.
+    async fn restore_selection(&self, before: &Selection) -> Result<(), CoreError> {
+        let restore = async {
+            let model = before
+                .model
+                .as_ref()
+                .or(self.shared.initial_model.get())
+                .ok_or_else(|| CoreError::Agent("CLI did not report its default model".into()))?;
+            self.apply_model(model).await?;
+            self.apply_effort(before.effort.as_deref().unwrap_or_default())
+                .await
+        }
+        .await;
+        if let Err(err) = restore {
+            self.shared.closing.store(true, Ordering::SeqCst);
+            self.process.start_kill();
+            return Err(CoreError::Agent(format!(
+                "could not restore model and effort, session closed: {err}"
+            )));
+        }
+        Ok(())
     }
 
     fn check_open(&self) -> Result<(), CoreError> {
@@ -1302,6 +1379,7 @@ impl DriverSession for StreamJsonSession {
 
     /// Files go as content blocks (docs/tasks/DOGFOOD.md §3).
     async fn prompt_with(&self, prompt: &Prompt) -> Result<TurnOutcome, CoreError> {
+        let settings = self.settings.lock().await;
         self.check_open()?;
         let uuid = new_id();
         let (tx, rx) = oneshot::channel();
@@ -1328,6 +1406,7 @@ impl DriverSession for StreamJsonSession {
             );
             self.shared.enqueue(permit, &message)
         };
+        drop(settings);
         self.shared.wait_written(done).await?;
         let stop_reason = rx.await.map_err(|_| {
             CoreError::Agent(
@@ -1345,6 +1424,7 @@ impl DriverSession for StreamJsonSession {
     /// Writes the message into the running turn's stdin, naming it with the hub's message
     /// id. No new turn, and no waiter: the running `prompt_with` still awaits its result.
     async fn steer(&self, message_id: MessageId, prompt: &Prompt) -> Result<(), CoreError> {
+        let _settings = self.settings.lock().await;
         self.check_open()?;
         let snippet: String = prompt
             .text
@@ -1449,8 +1529,8 @@ impl DriverSession for StreamJsonSession {
     }
 
     async fn set_model(&self, model: Option<&str>, effort: Option<&str>) -> Result<(), CoreError> {
+        let mut settings = self.settings.lock().await;
         self.check_open()?;
-        let effort_control = self.hooks.dialect().effort_control;
         if self.hooks.set_model_includes_effort() {
             if let Some(model) = model {
                 let mut request = json!({ "subtype": "set_model", "model": model });
@@ -1458,28 +1538,42 @@ impl DriverSession for StreamJsonSession {
                     request["reasoning_effort"] = json!(effort);
                 }
                 self.shared.control(request, REQUEST_TIMEOUT).await?;
-                return Ok(());
-            }
-            if let Some(effort) = effort {
-                self.shared
-                    .control(wire::set_effort(effort_control, effort), REQUEST_TIMEOUT)
-                    .await?;
+            } else if let Some(effort) = effort {
+                self.apply_effort(effort).await?;
             }
             return Ok(());
         }
+
+        let before = settings.current.clone();
         if let Some(model) = model {
-            self.shared
-                .control(
-                    json!({ "subtype": "set_model", "model": model }),
-                    REQUEST_TIMEOUT,
-                )
-                .await?;
+            self.apply_model(model).await?;
         }
-        if let Some(effort) = effort.filter(|e| !e.is_empty()) {
-            self.shared
-                .control(wire::set_effort(effort_control, effort), REQUEST_TIMEOUT)
-                .await?;
+        if let Some(level) = effort.or_else(|| model.and(before.effort.as_deref()))
+            && let Err(err) = self.apply_effort(level).await
+        {
+            if model.is_some() {
+                self.restore_selection(&before).await?;
+            }
+            return Err(err);
         }
+        settings.undo = Some(before);
+        if let Some(model) = model {
+            settings.current.model = Some(model.to_owned());
+        }
+        if let Some(effort) = effort {
+            settings.current.effort = Some(effort.to_owned());
+        }
+        Ok(())
+    }
+
+    async fn restore_model_exact(&self) -> Result<(), CoreError> {
+        let mut settings = self.settings.lock().await;
+        let before = settings
+            .undo
+            .take()
+            .ok_or_else(|| CoreError::Conflict("no model switch to undo".into()))?;
+        self.restore_selection(&before).await?;
+        settings.current = before;
         Ok(())
     }
 
@@ -1673,6 +1767,7 @@ mod interrupt_tests {
 
     fn test_session(shared: Arc<Shared>, process: Arc<ProcessHandle>) -> StreamJsonSession {
         StreamJsonSession {
+            settings: Default::default(),
             shared,
             process,
             command: vec![],
@@ -1713,6 +1808,7 @@ mod interrupt_tests {
             turn: Mutex::default(),
             translator: Mutex::default(),
             commands: Mutex::default(),
+            initial_model: Default::default(),
             turn_ends: Mutex::default(),
             events,
             permission: PermissionPolicy::Bypass,
@@ -1772,6 +1868,40 @@ mod interrupt_tests {
         while let Some(line) = lines.next_line().await.unwrap() {
             shared.handle(serde_json::from_str(&line).unwrap());
         }
+    }
+
+    #[tokio::test]
+    async fn failed_model_rollback_closes_the_session_before_another_prompt() {
+        let (cli, stdin) = tokio::io::duplex(4096);
+        let (shared, _, _) = setup_io(None, Box::new(stdin), None);
+        *shared.turn.lock().unwrap() = Turn::default();
+        shared.handle(json!({"type":"system","subtype":"init","model":"original"}));
+        let process = test_process();
+        let session = test_session(shared.clone(), process.clone());
+        let mock = async {
+            let mut lines = tokio::io::BufReader::new(cli).lines();
+            for (i, subtype) in ["set_model", "apply_flag_settings", "set_model"]
+                .into_iter()
+                .enumerate()
+            {
+                let frame: Value =
+                    serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+                let id = frame["request_id"].as_str().unwrap();
+                assert_eq!(frame["request"]["subtype"], subtype);
+                if i == 2 {
+                    assert_eq!(frame["request"]["model"], "original");
+                }
+                shared.handle(if i == 0 {
+                    wire::control_success(id, json!({}))
+                } else {
+                    wire::control_error(id, "rejected")
+                });
+            }
+        };
+        let (result, _) = tokio::join!(session.set_model(Some("next"), Some("high")), mock);
+        assert!(result.unwrap_err().to_string().contains("session closed"));
+        assert!(process.exit_info().is_some());
+        assert!(session.prompt("blocked").await.is_err());
     }
 
     #[tokio::test]

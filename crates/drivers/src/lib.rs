@@ -39,3 +39,63 @@ pub mod process;
 pub mod qoder_native;
 pub mod stream_json;
 pub mod with_native;
+
+/// Startup probes and model publications can overlap. Reserve a ticket before
+/// spawning either read. Compare and publish under the same lock, so a late
+/// result cannot overwrite a newer request, even if that request failed.
+#[derive(Default)]
+struct DiscoveryGate(std::sync::Arc<std::sync::Mutex<u64>>);
+
+impl DiscoveryGate {
+    fn read<T: Send + 'static>(
+        &self,
+        dest: &std::sync::Arc<std::sync::Mutex<T>>,
+        fetch: impl std::future::Future<Output = Option<T>> + Send + 'static,
+    ) -> crossagents_core::driver::ModelDiscovery {
+        let tickets = self.0.clone();
+        let ticket = {
+            let mut current = tickets.lock().expect("model discovery");
+            *current += 1;
+            *current
+        };
+        let dest = dest.clone();
+        Box::pin(async move {
+            if *tickets.lock().expect("model discovery") != ticket {
+                return false;
+            }
+            let Some(rows) = fetch.await else {
+                return false;
+            };
+            let current = tickets.lock().expect("model discovery");
+            if *current != ticket {
+                return false;
+            }
+            *dest.lock().expect("model list") = rows;
+            true
+        })
+    }
+}
+
+#[cfg(test)]
+mod discovery_tests {
+    use super::DiscoveryGate;
+    use std::sync::{Arc, Mutex};
+
+    #[tokio::test]
+    async fn late_cli_answer_cannot_replace_evidence_after_a_newer_read_failed() {
+        let gate = DiscoveryGate::default();
+        let listed = Arc::new(Mutex::new("original"));
+        let (started, running) = tokio::sync::oneshot::channel();
+        let (resume, paused) = tokio::sync::oneshot::channel();
+        let old = tokio::spawn(gate.read(&listed, async move {
+            started.send(()).unwrap();
+            paused.await.unwrap();
+            Some("stale")
+        }));
+        running.await.unwrap();
+        assert!(!gate.read(&listed, async { None }).await);
+        resume.send(()).unwrap();
+        assert!(!old.await.unwrap());
+        assert_eq!(*listed.lock().unwrap(), "original");
+    }
+}

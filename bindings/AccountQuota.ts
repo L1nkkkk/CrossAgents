@@ -7,7 +7,7 @@ import type { ModelInfo } from "./ModelInfo";
 /**
  * One account with its live status and models. `GET /v1/quota` lists every account.
  */
-export type AccountQuota = { account: Account, status: AccountStatus, models: Array<ModelInfo>, 
+export type AccountQuota = { model_revision?: string, models_known?: boolean, account: Account, status: AccountStatus, models: Array<ModelInfo>,
 /**
  * Agents that run on this account (named in their config, or using the provider's
  * own login).

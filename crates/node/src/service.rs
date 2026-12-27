@@ -605,6 +605,8 @@ async fn run_op(source: &Arc<dyn DriverSource>, shared: &Arc<Shared>, op: Op) ->
             Ok((WireReply::Unit, None, Some(state)))
         }
         Op::SetModel {
+            exact,
+            restore,
             session,
             model,
             effort,
@@ -617,11 +619,25 @@ async fn run_op(source: &Arc<dyn DriverSource>, shared: &Arc<Shared>, op: Op) ->
                     .validate_model(&state.agent, target, effort.as_deref())
                     .await?;
             }
-            state
-                .session
-                .set_model(model.as_deref(), effort.as_deref())
-                .await?;
+            if restore {
+                state.session.restore_model_exact().await?;
+            } else if exact {
+                state
+                    .session
+                    .set_model_exact(model.as_deref(), effort.as_deref())
+                    .await?;
+            } else {
+                state
+                    .session
+                    .set_model(model.as_deref(), effort.as_deref())
+                    .await?;
+            }
             Ok((WireReply::Unit, None, Some(state)))
+        }
+        Op::DefaultModel { session } => {
+            let state = shared.session(&session)?;
+            let id = state.session.default_model().await?;
+            Ok((WireReply::Model { id }, None, Some(state)))
         }
         Op::Compact { session } => {
             let state = shared.session(&session)?;

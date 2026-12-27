@@ -218,6 +218,19 @@ impl Driver for CodexNativeDriver {
         }
     }
 
+    fn discovered_models(&self) -> Vec<crossagents_core::ModelInfo> {
+        default_codex_home()
+            .map(|home| {
+                self.default_catalog
+                    .lock()
+                    .unwrap()
+                    .read(&home)
+                    .models
+                    .clone()
+            })
+            .unwrap_or_default()
+    }
+
     /// The configured models, else the ones Codex lists for the default login.
     fn models(&self) -> Vec<String> {
         if self.models.is_empty() {
@@ -267,6 +280,25 @@ impl Driver for CodexNativeDriver {
 
     fn cli_places(&self) -> Vec<String> {
         self.cli.searched()
+    }
+
+    async fn launch_default_model(
+        &self,
+        command: Option<Vec<String>>,
+        env: &[(String, String)],
+        cwd: &std::path::Path,
+    ) -> Result<String, CoreError> {
+        let key = ProcessKey {
+            command: command.unwrap_or_else(|| self.command.clone()),
+            env: wire::sorted_env(env),
+        };
+        // Same command, profile and cwd as resume. No owned host or thread.
+        tokio::time::timeout(Duration::from_secs(8), async {
+            let server = AppServer::spawn(&key.env, self.command_for(&key), None).await?;
+            models::default_model(&server, &cwd.display().to_string()).await
+        })
+        .await
+        .map_err(|_| CoreError::Agent("codex default model lookup timed out".into()))?
     }
 
     async fn open(&self, spec: SessionSpec) -> Result<Box<dyn DriverSession>, CoreError> {
@@ -839,6 +871,18 @@ pub struct CodexSession {
 }
 
 impl CodexSession {
+    fn queue_model(&self, model: Option<&str>, effort: Option<&str>) -> Result<(), CoreError> {
+        self.check_open()?;
+        let mut next = self.next.lock().expect("next lock");
+        if let Some(model) = model {
+            next.0 = Some(model.to_owned());
+        }
+        if let Some(effort) = effort {
+            next.1 = Some(effort.to_owned()).filter(|e| !e.is_empty());
+        }
+        Ok(())
+    }
+
     fn attach(
         server: Arc<AppServer>,
         thread_id: String,
@@ -867,6 +911,12 @@ impl CodexSession {
         let (tx, rx) = oneshot::channel();
         let waiter = turn_running.then_some(tx);
         let session = Self::new(server, thread_id, spec, settings, waiter);
+        // set_model writes the next turn's override in the hub process.
+        // The surviving app-server may still be busy with the old model.
+        let binding = &spec.agent.config[crossagents_core::driver::VERIFIED_MODEL];
+        if binding["session"].as_str() == Some(&session.thread_id) {
+            session.next.lock().expect("next lock").0 = spec.agent.model.clone();
+        }
         *session.sink.requests.lock().expect("requests lock") = None;
         if turn_running {
             *session.adopted.lock().expect("adopted lock") = Some(rx);
@@ -1184,19 +1234,15 @@ impl DriverSession for CodexSession {
     }
 
     async fn set_model(&self, model: Option<&str>, effort: Option<&str>) -> Result<(), CoreError> {
+        if model == Some("") {
+            return self.queue_model(Some(&self.default_model().await?), effort);
+        }
+        self.queue_model(model, effort)
+    }
+
+    async fn default_model(&self) -> Result<String, CoreError> {
         self.check_open()?;
-        let model = match model {
-            Some("") => Some(models::default_model(&self.server, &self.settings.cwd).await?),
-            other => other.map(str::to_owned),
-        };
-        let mut next = self.next.lock().expect("next lock");
-        if model.is_some() {
-            next.0 = model;
-        }
-        if let Some(effort) = effort {
-            next.1 = Some(effort.to_owned()).filter(|e| !e.is_empty());
-        }
-        Ok(())
+        models::default_model(&self.server, &self.settings.cwd).await
     }
 
     async fn compact(&self) -> Result<(), CoreError> {

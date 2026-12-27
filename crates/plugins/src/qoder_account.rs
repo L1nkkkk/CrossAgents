@@ -15,7 +15,9 @@ use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, SystemTime};
+
+use crate::account_probe::{Probe, ProbeCache};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -273,7 +275,6 @@ fn cn_usage_answer(quota: &Value, plan: &Value) -> Value {
 }
 
 type ScanEntry = (SystemTime, u64, Option<SessionUsage>);
-type LiveEntry = (Instant, AccountStatus, Vec<ModelInfo>);
 
 enum CliLookup {
     /// Look up `qodercli` on demand so an install while the hub runs is picked up.
@@ -285,7 +286,7 @@ enum CliLookup {
 pub struct QoderAccounts {
     region: QoderRegion,
     command: CliLookup,
-    live: Mutex<HashMap<PathBuf, LiveEntry>>,
+    live: ProbeCache,
     scanned: Mutex<HashMap<PathBuf, ScanEntry>>,
     job_tokens: Mutex<HashMap<PathBuf, JobToken>>,
 }
@@ -295,7 +296,7 @@ impl Default for QoderAccounts {
         Self {
             region: QoderRegion::International,
             command: CliLookup::Live(crate::builtin::cli("qoder")),
-            live: Mutex::default(),
+            live: ProbeCache::default(),
             scanned: Mutex::default(),
             job_tokens: Mutex::default(),
         }
@@ -307,7 +308,7 @@ impl QoderAccounts {
         Self {
             region: QoderRegion::China,
             command: CliLookup::Live(cli),
-            live: Mutex::default(),
+            live: ProbeCache::default(),
             scanned: Mutex::default(),
             job_tokens: Mutex::default(),
         }
@@ -321,7 +322,7 @@ impl QoderAccounts {
         Self {
             region,
             command: CliLookup::Fixed(command),
-            live: Mutex::default(),
+            live: ProbeCache::default(),
             scanned: Mutex::default(),
             job_tokens: Mutex::default(),
         }
@@ -362,8 +363,17 @@ impl QoderAccounts {
         env
     }
 
+    async fn snapshot(&self, account: &Account) -> Probe {
+        let mut slot = self.live.slot(account).await;
+        if let Some(cached) = slot.recent(LIVE_TTL) {
+            return cached;
+        }
+        slot.store(Utc::now(), self.read_status(account).await)
+    }
+
     async fn read_status(&self, account: &Account) -> (AccountStatus, Vec<ModelInfo>) {
         let mut status = AccountStatus {
+            login_unknown: true,
             logged_in: false,
             auth_mode: None,
             email: None,
@@ -394,6 +404,7 @@ impl QoderAccounts {
             status.note = Some(format!("cannot read {} CLI status", self.name()));
             return (status, Vec::new());
         };
+        status.login_unknown = !auth.get("logged_in").is_some_and(Value::is_boolean);
         let cn_token = (self.region == QoderRegion::China)
             .then(|| read_token(&account.home))
             .flatten();
@@ -441,6 +452,8 @@ impl QoderAccounts {
             Ok(list) => list
                 .into_iter()
                 .map(|(id, name)| ModelInfo {
+                    image: None,
+                    aliases: None,
                     id,
                     name,
                     description: None,
@@ -495,18 +508,6 @@ impl QoderAccounts {
                 .any(|a| disjoint.contains(&a.provider.as_str()) && matches(&a.home))
     }
 
-    async fn refresh_live(&self, account: &Account) -> AccountStatus {
-        let started = Instant::now();
-        let (status, models) = self.read_status(account).await;
-        let mut live = self.live.lock().unwrap();
-        if let Some((at, status, _)) = live.get(&account.home)
-            && *at > started
-        {
-            return status.clone();
-        }
-        live.insert(account.home.clone(), (started, status.clone(), models));
-        status
-    }
 
     /// Reads the Qoder CN quota with the pasted token. The gateway refuses that token, so it is
     /// exchanged for the session token the CLI itself uses; a session token the gateway rejects
@@ -919,12 +920,7 @@ impl AccountProvider for QoderAccounts {
     }
 
     async fn status(&self, account: &Account) -> AccountStatus {
-        if let Some((at, status, _)) = self.live.lock().unwrap().get(&account.home)
-            && at.elapsed() < LIVE_TTL
-        {
-            return status.clone();
-        }
-        self.refresh_live(account).await
+        self.snapshot(account).await.status
     }
 
     async fn sessions(&self, account: &Account) -> Result<Vec<SessionUsage>, CoreError> {
@@ -966,15 +962,11 @@ impl AccountProvider for QoderAccounts {
     }
 
     async fn models(&self, account: &Account) -> Vec<ModelInfo> {
-        if !self.live.lock().unwrap().contains_key(&account.home) {
-            self.status(account).await;
-        }
-        self.live
-            .lock()
-            .unwrap()
-            .get(&account.home)
-            .map(|(_, _, models)| models.clone())
-            .unwrap_or_default()
+        self.discover_models(account).await.models
+    }
+
+    async fn discover_models(&self, account: &Account) -> crossagents_core::AccountModels {
+        self.snapshot(account).await.discovery()
     }
 
     /// Runs `qodercli login` with `NO_BROWSER=1`: the CLI prints the OAuth URL to stdout
@@ -1010,11 +1002,12 @@ impl AccountProvider for QoderAccounts {
     }
 
     async fn confirm_login(&self, account: &Account) -> AccountStatus {
-        self.refresh_live(account).await
+        self.forget_status(account);
+        self.status(account).await
     }
 
     fn forget_status(&self, account: &Account) {
-        self.live.lock().unwrap().remove(&account.home);
+        self.live.forget(account);
     }
 
     async fn set_token(&self, account: &Account, token: Option<&str>) -> Result<(), CoreError> {
@@ -1083,6 +1076,7 @@ mod tests {
     #[test]
     fn auth_status_parses_signed_in_and_signed_out_json() {
         let mut status = AccountStatus {
+            login_unknown: false,
             logged_in: false,
             auth_mode: None,
             email: None,
@@ -1118,6 +1112,7 @@ mod tests {
         assert!(status.note.is_none());
 
         let mut signed_out = AccountStatus {
+            login_unknown: false,
             logged_in: false,
             auth_mode: None,
             email: None,

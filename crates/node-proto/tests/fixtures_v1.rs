@@ -217,6 +217,8 @@ fn cases() -> Vec<Case> {
         Case {
             name: "call_set_model",
             frame: Frame::ToNode(call(Op::SetModel {
+                exact: false,
+                restore: false,
                 session: "h-1".into(),
                 model: Some("claude-opus-4-6".into()),
                 effort: Some("high".into()),
@@ -1010,6 +1012,8 @@ fn frames_decode_to_their_recorded_meaning() {
     );
 
     let Op::SetModel {
+        exact: false,
+        restore: false,
         session,
         model,
         effort,

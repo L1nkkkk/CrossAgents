@@ -431,6 +431,19 @@ fn not_found(key: &AgentKey) -> CoreError {
 
 #[async_trait]
 impl Store for SqliteStore {
+    async fn unavailable_models(
+        &self,
+        plugin: &str,
+        account: &str,
+    ) -> Result<Vec<String>, CoreError> {
+        sqlx::query_scalar("SELECT model FROM unavailable_models WHERE plugin = ? AND account = ?")
+            .bind(plugin)
+            .bind(account)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(storage)
+    }
+
     async fn unavailable_model(
         &self,
         plugin: &str,
@@ -806,6 +819,29 @@ impl Store for SqliteStore {
             .execute(&self.pool)
             .await
             .map_err(storage)?;
+        if result.rows_affected() == 0 {
+            return Err(not_found(&AgentKey::Id(id)));
+        }
+        Ok(())
+    }
+
+    async fn record_session_model(
+        &self,
+        id: AgentId,
+        marker: &serde_json::Value,
+    ) -> Result<(), CoreError> {
+        // One field in one statement so a concurrent config edit is not undone.
+        let result = sqlx::query(
+            "UPDATE agents SET config = json_set(
+                CASE WHEN json_type(config) = 'object' THEN config ELSE '{}' END,
+                ?, json(?)) WHERE id = ?",
+        )
+        .bind(format!("$.{}", crossagents_core::driver::VERIFIED_MODEL))
+        .bind(marker.to_string())
+        .bind(id.to_string())
+        .execute(&self.pool)
+        .await
+        .map_err(storage)?;
         if result.rows_affected() == 0 {
             return Err(not_found(&AgentKey::Id(id)));
         }

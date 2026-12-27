@@ -7,9 +7,11 @@ use dispatch::run_turns;
 mod node_restart;
 mod notices;
 mod recovery;
+mod session_model;
 use notices::NoticeState;
 #[cfg(test)]
 use notices::compose_notices;
+use session_model::SessionModel;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -73,6 +75,8 @@ pub trait SessionSetup: Send + Sync {
 
 #[derive(Default, Clone)]
 pub struct SessionExtras {
+    /// Login that supplied this session's environment, including implicit logins.
+    pub login: Option<String>,
     pub mcp_servers: Vec<McpServerSpec>,
     pub instructions: Option<String>,
     /// Extra environment for the agent process (e.g. its account's home).
@@ -91,6 +95,7 @@ struct Live {
     /// What the session's agent declared it takes as files (ACP `promptCapabilities`);
     /// `None` when only its driver's static answer is known.
     attachments: Option<AttachmentSupport>,
+    model: Mutex<SessionModel>,
     /// The driver can hand a message to the running turn (`DriverSession::steer`).
     steer: bool,
 }
@@ -489,6 +494,21 @@ struct AgentUnit {
 
 type LiveMap = Arc<Mutex<HashMap<AgentId, Arc<Live>>>>;
 
+pub(crate) enum ModelChange {
+    Requested(Option<String>),
+    Resolved {
+        id: String,
+        revision: Option<String>,
+    },
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum ModelInput {
+    Requested,
+    Saved,
+    Resolved,
+}
+
 /// The agent config key that says its next session starts fresh ([`Runtime::renew`]). Unlike
 /// [`crossagents_core::CONTEXT_LOST`] it is not a warning: starting a round is not a loss.
 const NEW_SESSION: &str = "new_session";
@@ -498,6 +518,10 @@ pub struct Runtime {
     bus: Arc<EventBus>,
     plugins: PluginRegistry,
     setup: Option<Arc<dyn SessionSetup>>,
+    catalog: Option<(
+        Arc<crate::accounts::Accounts>,
+        Arc<crate::models::ModelChoice>,
+    )>,
     /// The CrossAgents home, for what a session reads from it as it starts (an extension's
     /// stream rules). `None` when the runtime was built without one: then only the
     /// project's own rules are read.
@@ -528,12 +552,7 @@ pub struct Runtime {
 }
 
 /// Whether `agent` executes on a remote node rather than the hub's built-in local node.
-pub fn is_remote_agent(agent: &Agent) -> bool {
-    matches!(
-        agent.node.as_deref().map(str::trim),
-        Some(n) if !n.is_empty() && !n.eq_ignore_ascii_case(crate::builtin_node::LOCAL)
-    )
-}
+pub use crossagents_orchestrator::approval::is_remote_agent;
 
 /// Messages to an agent's event forwarder, kept in order with the session's own events.
 enum Control {
@@ -586,6 +605,7 @@ impl Runtime {
             bus,
             plugins,
             setup: None,
+            catalog: None,
             home: None,
             live: LiveMap::default(),
             units: Arc::new(Mutex::default()),
@@ -885,29 +905,37 @@ impl Runtime {
         if agent.plugin == EXTERNAL_PLUGIN {
             return Ok(Some(AttachmentSupport::ALL));
         }
-        let declared = self
-            .live
-            .lock()
-            .await
-            .get(&agent.id)
-            .and_then(|live| live.attachments);
-        if declared.is_some() {
-            return Ok(declared);
+        let live = self.live.lock().await.get(&agent.id).cloned();
+        if let Some(live) = &live
+            && let Some(mut declared) = live.attachments
+        {
+            declared.image &= live.model.lock().await.image;
+            return Ok(Some(declared));
         }
         let Ok(resolved) = self.resolve_driver(agent).await else {
             return Ok(None);
         };
-        if let Some(support) = resolved.driver.capabilities().attachments {
-            return Ok(Some(support));
-        }
-        // An ACP agent declares its kinds at `initialize`, once its session starts.
-        self.start(&AgentKey::Id(agent.id)).await?;
-        Ok(self
-            .live
-            .lock()
-            .await
-            .get(&agent.id)
-            .and_then(|live| live.attachments))
+        let declared = resolved.driver.capabilities().attachments;
+        let (support, image) = if let Some(live) = live {
+            (declared, live.model.lock().await.image)
+        } else if declared.is_some() {
+            let mut pending = agent.clone();
+            let image = self
+                .select_launch_model(&mut pending, effort_of(agent).as_deref())
+                .await?;
+            (declared, image.unwrap_or(true))
+        } else {
+            // ACP reports transport capabilities after initialization.
+            self.start(&AgentKey::Id(agent.id)).await?;
+            let Some(live) = self.live.lock().await.get(&agent.id).cloned() else {
+                return Ok(None);
+            };
+            (live.attachments, live.model.lock().await.image)
+        };
+        Ok(support.map(|mut support| {
+            support.image &= image;
+            support
+        }))
     }
 
     /// Starts the agent's session if it is not running. Idempotent.
@@ -951,7 +979,7 @@ impl Runtime {
     /// session that cannot be resumed is an error instead of a new one: the agent was moved
     /// to work with its conversation (docs/tasks/S1.md §3.1).
     async fn open(&self, agent: &Agent, carry: bool) -> Result<(), CoreError> {
-        let agent = agent.clone();
+        let mut agent = agent.clone();
         // Guardrail: never silently degrade an explicit account binding on an older remote node
         // that does not advertise local account resolution & egress enforcement.
         if let Some(node) = agent
@@ -1001,8 +1029,23 @@ impl Runtime {
             Err(err) => return Err(err),
         };
 
-        if let Some(allowed) = self.model_levels(&agent, resolved.driver.as_ref()).await?
-            && let Some(effort) = effort_of(&agent)
+        let effort = effort_of(&agent);
+        let model_image = self
+            .select_launch_model(&mut agent, effort.as_deref())
+            .await?;
+        // An old session can outlive a cleared launch preference. Never give
+        // its marker to a new default session, even on a resumed thread.
+        let old_marker = agent.config[crossagents_core::driver::VERIFIED_MODEL].is_object();
+        if model_image.is_none() && old_marker {
+            agent
+                .config
+                .as_object_mut()
+                .unwrap()
+                .remove(crossagents_core::driver::VERIFIED_MODEL);
+        }
+        if model_image.is_none()
+            && let Some(allowed) = self.model_levels(&agent, resolved.driver.as_ref()).await?
+            && let Some(effort) = effort
             && !allowed.iter().any(|a| a.eq_ignore_ascii_case(&effort))
         {
             return Err(CoreError::Unsupported(format!(
@@ -1110,6 +1153,18 @@ impl Runtime {
             }
         };
 
+        // The restrictions at OPEN belong to this session, not to the older
+        // selection or to whatever catalog is current when a new hub adopts it.
+        let model = SessionModel::new(&agent, extras.login, model_image.unwrap_or(true));
+        if !model.remote && (old_marker || model.login != crate::accounts::account_of(&agent)) {
+            let marker = model.marker(&agent, session.session_id());
+            if let Err(err) = self.store().record_session_model(agent.id, &marker).await {
+                session.shutdown().await;
+                set_status(&self.bus, agent.id, AgentStatus::Error).await;
+                return Err(err);
+            }
+        }
+
         // Only now that the new session is up: a start that failed says it again next time.
         // Both marks are cleared once the new session is up. A renewed session (a round the lead
         // chose to start) is not a loss of context: its handoff is in the kickoff, so no warning.
@@ -1146,6 +1201,7 @@ impl Runtime {
             diff_dir,
             None,
             resolved.driver.capabilities().steer,
+            model,
         )
         .await;
         set_status(&self.bus, agent.id, AgentStatus::Idle).await;
@@ -1174,11 +1230,17 @@ impl Runtime {
                 agent.name
             )));
         }
+        // A move resumes in a new process. Validate before tearing down
+        // the original session. In-place reuse keeps the original binding.
+        if carry && (agent.cwd != dir || !self.is_live(agent.id).await) {
+            self.validate_saved_model(&mut agent.clone()).await?;
+        }
         let live = {
             let mut live = self.live.lock().await;
             match live.get(&agent.id) {
                 Some(l) => match l.inbox.busy_with(&agent.name) {
                     Some(why) => return Err(CoreError::Busy(why)),
+                    None if carry && agent.cwd == dir => return Ok(agent),
                     None => live.remove(&agent.id),
                 },
                 None => None,
@@ -1518,6 +1580,7 @@ impl Runtime {
         diff_dir: Option<PathBuf>,
         adopted: Option<MessageId>,
         steer: bool,
+        mut model: SessionModel,
     ) -> Arc<Inbox> {
         let Channels {
             events,
@@ -1534,12 +1597,14 @@ impl Runtime {
             }
             None => Arc::new(Inbox::default()),
         };
+        let adopted_model = adopted.map(|id| model.start_turn(id));
         let live = Arc::new(Live {
             generation,
             session: session.clone(),
             inbox: inbox.clone(),
             control: control_tx.clone(),
             attachments: session.attachment_support(),
+            model: Mutex::new(model),
             steer,
         });
         // The stream rules of the agent's workspace, read as its session starts.
@@ -1560,6 +1625,7 @@ impl Runtime {
             control_rx,
             unit.clone(),
             adopted,
+            adopted_model,
             self.live.clone(),
             generation,
             rules,
@@ -2408,6 +2474,158 @@ impl Runtime {
         .map_err(|err| CoreError::Agent(format!("compaction stopped: {err}")))?
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_model_catalog(
+        &self,
+    ) -> (
+        Arc<crate::accounts::Accounts>,
+        Arc<crate::models::ModelChoice>,
+    ) {
+        self.catalog.clone().unwrap()
+    }
+
+    pub(crate) fn with_model_catalog(
+        mut self,
+        accounts: Arc<crate::accounts::Accounts>,
+        choice: Arc<crate::models::ModelChoice>,
+    ) -> Self {
+        self.catalog = Some((accounts, choice));
+        self
+    }
+
+    pub(crate) fn model_revision(&self, agent: &Agent) -> Option<String> {
+        if is_remote_agent(agent) {
+            return None;
+        }
+        self.plugins
+            .model_snapshot(&agent.plugin)
+            .map(|s| s.revision.clone())
+    }
+
+    // Only explicit new selections may use an alias. The persisted marker keeps
+    // the real ID subject to validation even after a rollback to built-in.
+    async fn select_model(
+        &self,
+        agent: &mut Agent,
+        effort: Option<&str>,
+        input: ModelInput,
+    ) -> Result<Option<bool>, CoreError> {
+        if is_remote_agent(agent) {
+            return Ok(None);
+        }
+        let saved = input != ModelInput::Requested;
+        let scope = crossagents_core::driver::selected_model_account(agent)
+            .filter(|_| saved)
+            .map(str::to_owned);
+        if let Some(account) = &scope {
+            if crate::accounts::account_of(agent).is_some_and(|id| id != *account) {
+                return Err(CoreError::Conflict(
+                    "已保存模型的登录与所选账号不符，请重新选择账号和模型".into(),
+                ));
+            }
+            agent.config["account"] = account.clone().into();
+        }
+        let (Some((accounts, choice)), Some(snapshot)) =
+            (&self.catalog, self.plugins.model_snapshot(&agent.plugin))
+        else {
+            if scope.is_some() {
+                return Err(CoreError::Conflict(
+                    "无法确认已保存模型的登录，请重新选择账号和模型".into(),
+                ));
+            }
+            return Ok(None);
+        };
+        let legacy = snapshot.data.is_none() && !(saved && session_model::verified(agent));
+        // The overlay may have been withdrawn since the source selected the
+        // login. A recruit's inherited real ID still belongs to that login.
+        let inherited =
+            saved && (agent.recruiter().is_some() || agent.config.get("spawned_by_run").is_some());
+        let marker = &agent.config[crossagents_core::driver::VERIFIED_MODEL];
+        let bound =
+            (inherited || marker["reset"] == true) && crate::accounts::account_of(agent).is_some();
+        if legacy && !bound {
+            return Ok(None);
+        }
+        let Some(requested) = agent.model.as_deref().filter(|m| !m.is_empty()) else {
+            return Ok(None);
+        };
+        // Protocol defaults retain their legacy behavior only when entered
+        // literally. A catalog alias may resolve to an actual option with
+        // that spelling, including on a later launch or a team switch.
+        let exact = input == ModelInput::Resolved
+            || inherited
+            || (saved && session_model::verified(agent) && marker["id"] == requested);
+        if !exact && matches!(requested, "auto" | "default") {
+            return Ok(None);
+        }
+        crate::version_gate::check(agent, &self.plugins).await?;
+        let resolved = self.resolve_driver(agent).await?;
+        let catalog = crate::models::Catalog {
+            accounts,
+            choice,
+            snapshot: &snapshot,
+            driver: resolved.driver.as_ref(),
+        };
+        if legacy {
+            let login = accounts
+                .model_login(agent)
+                .await
+                .map_err(|err| CoreError::Conflict(format!("{err} · 请重新选择账号和模型")))?;
+            catalog
+                .real_target(login.as_ref(), requested, effort)
+                .await?;
+            return Ok(None);
+        }
+        let selected = catalog.select(agent, requested, effort, saved).await?;
+        agent.model = Some(selected.model.info.id);
+        if !agent.config.is_object() {
+            agent.config = serde_json::json!({});
+        }
+        agent.config[crossagents_core::driver::VERIFIED_MODEL] = serde_json::json!({
+            "image": selected.model.image == Some(true),
+            "id": agent.model,
+            "efforts": selected.model.info.efforts,
+        });
+        if let Some(account) = scope {
+            agent.config[crossagents_core::driver::VERIFIED_MODEL]["selected_account"] =
+                account.into();
+        }
+        if let Some(id) = selected.scope.account {
+            agent.config["account"] = id.into();
+        }
+        Ok(Some(selected.model.image == Some(true)))
+    }
+
+    pub(crate) async fn select_new_model(&self, agent: &mut Agent) -> Result<(), CoreError> {
+        if let Some(config) = agent.config.as_object_mut() {
+            config.remove(crossagents_core::driver::VERIFIED_MODEL);
+        }
+        let effort = effort_of(agent);
+        self.select_model(agent, effort.as_deref(), ModelInput::Requested)
+            .await?;
+        Ok(())
+    }
+
+    pub(crate) async fn validate_saved_model(&self, agent: &mut Agent) -> Result<(), CoreError> {
+        let effort = effort_of(agent);
+        if agent.model.is_none() {
+            self.select_launch_model(&mut agent.clone(), effort.as_deref())
+                .await?;
+        } else {
+            self.select_model(agent, effort.as_deref(), ModelInput::Saved)
+                .await?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn validate_template(&self, id: AgentId) -> Result<(), CoreError> {
+        if !self.is_live(id).await {
+            let mut agent = self.store().get_agent(&AgentKey::Id(id)).await?;
+            self.validate_saved_model(&mut agent).await?;
+        }
+        Ok(())
+    }
+
     async fn model_levels(
         &self,
         agent: &Agent,
@@ -2451,15 +2669,135 @@ impl Runtime {
         model: Option<String>,
         effort: Option<String>,
     ) -> Result<Agent, CoreError> {
+        self.set_model_checked(key, ModelChange::Requested(model), effort)
+            .await
+    }
+
+    // A collaborator already checked visibility. Its real ID may never be
+    // interpreted as an alias, even when the publication changed meanwhile.
+    pub(crate) async fn set_model_checked(
+        &self,
+        key: &AgentKey,
+        change: ModelChange,
+        effort: Option<String>,
+    ) -> Result<Agent, CoreError> {
         let id = self.store().get_agent(key).await?.id;
         let unit = self.unit(id).await;
         let mut stop = unit.stop.subscribe();
         let _guard = unit.lifecycle.lock().await;
         let mut agent = self.store().get_agent(&AgentKey::Id(id)).await?;
         let (from_model, from_effort) = (agent.model.clone(), effort_of(&agent));
-        agent.model = model;
+        let live = self.live.lock().await.get(&id).cloned();
+        let before = agent.config.clone();
+        if live.is_none() {
+            self.bind_codex_reset(&mut agent).await?;
+        }
+        let confirmed = crate::accounts::account_of(&agent);
+        let input = match &change {
+            ModelChange::Requested(model) => {
+                agent.model = model.clone().filter(|id| !id.is_empty());
+                ModelInput::Requested
+            }
+            ModelChange::Resolved { id, .. } => {
+                agent.model = Some(id.clone());
+                ModelInput::Resolved
+            }
+        };
         let mut effort = effort;
-        if let Ok(resolved) = self.resolve_driver(&agent).await
+        // Validate on the process's account, not a newly inferred sole
+        // account. Restore the user's original preference before writing.
+        let login = match &live {
+            Some(live) if !is_remote_agent(&agent) => live.model.lock().await.login.clone(),
+            None if !is_remote_agent(&agent) => confirmed,
+            _ => None,
+        };
+        if let Some(login) = &login {
+            if !agent.config.is_object() {
+                agent.config = serde_json::json!({});
+            }
+            agent.config["account"] = login.clone().into();
+        }
+        let kind = self.driver_kind(&agent).await;
+        let codex = kind == Some(crossagents_core::DriverKind::CODEX_NATIVE);
+        let reset = codex && agent.model.is_none();
+        let local_reset = reset && !is_remote_agent(&agent);
+        let level = effort.as_deref().or(from_effort.as_deref());
+        let model_image = if local_reset {
+            let thread = match &live {
+                Some(live) => Some(live.session.session_id().to_owned()),
+                None if agent.context_lost().is_none()
+                    && agent.config.get(NEW_SESSION).is_none() =>
+                {
+                    self.store().last_session_id(id).await?
+                }
+                None => None,
+            };
+            Some(
+                self.select_codex_default(&mut agent, level, live.as_deref(), thread.as_deref())
+                    .await?,
+            )
+        } else {
+            self.select_model(&mut agent, level, input).await?
+        };
+        if let ModelChange::Resolved { revision, .. } = change
+            && revision != self.model_revision(&agent)
+        {
+            return Err(CoreError::Conflict("模型目录已变化，请重新选择模型".into()));
+        }
+        if live.is_some()
+            && !is_remote_agent(&agent)
+            && model_image.is_some()
+            && crate::accounts::account_of(&agent) != login
+        {
+            return Err(CoreError::Conflict(
+                "当前会话的登录已变化，请重新选择账号".into(),
+            ));
+        }
+        // None clears the *next launch* preference. Except for Codex it leaves
+        // the live model alone, including its attachment and adoption policy.
+        let target = agent.model.as_deref().or(reset.then_some(""));
+        let retain_binding = live.is_some() && target.is_none();
+        // Clearing the launch preference does not switch a running non-Codex
+        // driver. Validate an effort change against its actual session ID and
+        // original limits, as well as the current catalog (never as an alias).
+        let binding = &before[crossagents_core::driver::VERIFIED_MODEL];
+        if retain_binding
+            && let Some(level) = effort.as_deref().filter(|v| !v.is_empty())
+            && !is_remote_agent(&agent)
+            && (session_model::verified(&agent)
+                || self
+                    .plugins
+                    .model_snapshot(&agent.plugin)
+                    .is_some_and(|s| s.data.is_some()))
+        {
+            let bound = binding["id"]
+                .as_str()
+                .filter(|_| {
+                    binding["session"].as_str() == live.as_ref().map(|l| l.session.session_id())
+                })
+                .ok_or_else(|| {
+                    CoreError::Conflict("无法确认当前会话模型，请重新选择模型和推理档位".into())
+                })?;
+            if let Some(allowed) = binding["efforts"].as_array()
+                && !allowed.iter().any(|value| value.as_str() == Some(level))
+            {
+                return Err(CoreError::Conflict(format!(
+                    "模型 {bound} 不支持 {level}，请重新选择推理档位"
+                )));
+            }
+            let mut actual = agent.clone();
+            actual.model = Some(bound.into());
+            self.select_model(&mut actual, Some(level), ModelInput::Saved)
+                .await?;
+        }
+        if model_image.is_none()
+            && !retain_binding
+            && let Some(config) = agent.config.as_object_mut()
+        {
+            config.remove(crossagents_core::driver::VERIFIED_MODEL);
+        }
+        if model_image.is_none()
+            && let Ok(resolved) = self.resolve_driver(&agent).await
             && let Some(allowed) = self.model_levels(&agent, resolved.driver.as_ref()).await?
             && let Some(target) = effort
                 .as_deref()
@@ -2480,25 +2818,97 @@ impl Runtime {
                 config.insert("effort".into(), effort.clone().into());
             }
         }
-        let live = self.live.lock().await.get(&id).cloned();
+        if retain_binding
+            && !binding.is_object()
+            && !is_remote_agent(&agent)
+            && let Some(live) = &live
+        {
+            // A direct ID from a legacy launch also survives clearing the
+            // preference. Preserve it for takeover without verifying it.
+            let bound = live.model.lock().await;
+            if bound.id.is_some() {
+                if !agent.config.is_object() {
+                    agent.config = serde_json::json!({});
+                }
+                agent.config[crossagents_core::driver::VERIFIED_MODEL] =
+                    bound.marker(&agent, live.session.session_id());
+            }
+        }
         let mut switched = None;
+        let exact_acp = (model_image.is_some()
+            || (retain_binding && session_model::verified(&agent)))
+            && kind.as_ref().is_some_and(|k| k.is_acp());
+        // An older remote node only understands ordinary model/effort controls.
+        let split_controls = !is_remote_agent(&agent)
+            && (kind == Some(crossagents_core::DriverKind::CLAUDE_NATIVE)
+                || kind == Some(crossagents_core::DriverKind::CODEBUDDY_NATIVE));
+        // Serialize the driver + storage transaction with the next turn's
+        // snapshot. Neither step changes an already dispatched turn.
+        let mut next = None;
         if let Some(live) = &live {
-            // Only Codex needs an explicit model to undo the thread's sticky override.
-            // Other protocols retain their existing None/effort semantics.
-            let reset = agent.model.is_none()
-                && self.driver_kind(&agent).await
-                    == Some(crossagents_core::DriverKind::CODEX_NATIVE);
-            let target = agent.model.as_deref().or(reset.then_some(""));
             if target.is_some() || effort.is_some() {
+                let bound = live.model.lock().await;
                 let switched_result = tokio::select! {
                     biased;
                     _=stop.changed()=>return Err(CoreError::Conflict("model switch cancelled".into())),
-                    result=live.session.set_model(target, effort.as_deref())=>result
+                    result=async {
+                        if exact_acp {
+                            live.session.set_model_exact(target, effort.as_deref().or(from_effort.as_deref())).await
+                        } else {
+                            live.session.set_model(target, effort.as_deref()).await
+                        }
+                    }=>result
                 };
                 match switched_result {
-                    Ok(()) => switched = Some(&live.session),
-                    Err(CoreError::Unsupported(_)) => {}
+                    Ok(()) => {
+                        if !retain_binding {
+                            let mut updated = bound.clone();
+                            updated.retain_turn(*live.inbox.running.lock().unwrap());
+                            updated.id = agent.model.clone();
+                            updated.image = model_image.unwrap_or(true);
+                            if !updated.remote
+                                && (codex
+                                    || model_image.is_some()
+                                    || binding.is_object()
+                                    || updated.needs_adoption_marker())
+                            {
+                                let mut marker = updated.marker(&agent, live.session.session_id());
+                                if !local_reset
+                                    && model_image.is_some()
+                                    && before["account"].as_str().is_none()
+                                    && let Some(account) = &updated.login
+                                {
+                                    marker["selected_account"] = account.clone().into();
+                                }
+                                agent.config[crossagents_core::driver::VERIFIED_MODEL] = marker;
+                            }
+                            next = Some(updated);
+                        }
+                        switched = Some((&live.session, bound))
+                    }
+                    Err(CoreError::Unsupported(_)) if model_image.is_none() && !local_reset => {
+                        if binding.is_object() {
+                            agent.config[crossagents_core::driver::VERIFIED_MODEL] =
+                                binding.clone();
+                        }
+                    }
                     Err(err) => return Err(err),
+                }
+            }
+        }
+        if local_reset {
+            agent.model = None;
+        }
+        if (live.is_some() || local_reset)
+            && !is_remote_agent(&agent)
+            && let Some(config) = agent.config.as_object_mut()
+        {
+            match before.get("account") {
+                Some(account) => {
+                    config.insert("account".into(), account.clone());
+                }
+                None => {
+                    config.remove("account");
                 }
             }
         }
@@ -2507,23 +2917,35 @@ impl Runtime {
             .update_agent_model_settings(
                 id,
                 agent.model.as_deref(),
-                effort.as_ref().map(|_| &agent.config),
+                (effort.is_some() || before != agent.config).then_some(&agent.config),
             )
             .await
         {
-            if let Some(session) = switched
-                && let Err(rollback) = session
-                    .set_model(
-                        Some(from_model.as_deref().unwrap_or_default()),
-                        effort
-                            .as_ref()
-                            .map(|_| from_effort.as_deref().unwrap_or_default()),
-                    )
-                    .await
+            if let Some((session, current)) = switched
+                && let Err(rollback) = async {
+                    let model = if retain_binding {
+                        None
+                    } else {
+                        Some(current.id.as_deref().unwrap_or_default())
+                    };
+                    let effort = effort
+                        .as_ref()
+                        .map(|_| from_effort.as_deref().unwrap_or_default());
+                    if exact_acp || split_controls {
+                        session.restore_model_exact().await
+                    } else {
+                        session.set_model(model, effort).await
+                    }
+                }
+                .await
             {
                 tracing::error!(%id, %rollback, "could not restore the previous live model");
+                session.shutdown().await;
             }
             return Err(err);
+        }
+        if let (Some((_, mut current)), Some(next)) = (switched, next) {
+            *current = next;
         }
         publish(
             &self.bus,
@@ -3060,30 +3482,39 @@ fn unavailable_model_error(error: &str) -> bool {
     PHRASES.iter().any(|phrase| lower.contains(phrase))
 }
 
+#[cfg(test)]
+pub(crate) async fn test_turn_result(bus: &EventBus, agent: &Agent, success: bool) {
+    let target = SessionModel::new(agent, None, true);
+    let reason = if success {
+        StopReason::EndTurn
+    } else {
+        StopReason::Error
+    };
+    learn_model_result(bus, Some(&target), reason, Some("unsupported model")).await;
+}
+
 async fn learn_model_result(
     bus: &EventBus,
-    agent: Option<&Agent>,
+    target: Option<&SessionModel>,
     reason: StopReason,
     error: Option<&str>,
 ) {
-    let Some(agent) = agent else {
+    // Remote nodes own discovery and rejection state. A legacy node does
+    // not provide a scoped ledger, so never project its results locally.
+    let Some(target) = target.filter(|t| !t.remote) else {
         return;
     };
-    let Some(model) = agent.model.as_deref().filter(|m| !m.is_empty()) else {
+    let Some(model) = target.id.as_deref().filter(|m| !m.is_empty()) else {
         return;
     };
-    let account = agent
-        .config
-        .get("account")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
+    let account = target.login.as_deref().unwrap_or("");
     let result = if reason == StopReason::EndTurn {
         bus.store()
-            .clear_unavailable_model(&agent.plugin, account, model)
+            .clear_unavailable_model(&target.plugin, account, model)
             .await
     } else if reason == StopReason::Error && error.is_some_and(unavailable_model_error) {
         bus.store()
-            .record_unavailable_model(&agent.plugin, account, model, error.unwrap())
+            .record_unavailable_model(&target.plugin, account, model, error.unwrap())
             .await
     } else {
         return;
@@ -3102,6 +3533,7 @@ async fn forward_events(
     mut control: mpsc::UnboundedReceiver<Control>,
     unit: Arc<AgentUnit>,
     mut running: Option<MessageId>,
+    mut turn_model: Option<SessionModel>,
     live: LiveMap,
     generation: u64,
     mut rules: StreamRules,
@@ -3111,7 +3543,6 @@ async fn forward_events(
     let mut out = Coalescer::default();
     let mut tick = tokio::time::interval(FLUSH_INTERVAL);
     let mut events_open = true;
-    let mut turn_agent = bus.store().get_agent(&AgentKey::Id(id)).await.ok();
     let mut turn_error: Option<String> = None;
     loop {
         tokio::select! {
@@ -3127,7 +3558,7 @@ async fn forward_events(
                     let reason = if matches!(&event.kind, SessionEventKind::Exited { cause: Some(crossagents_core::ExitCause::Killed), .. }) { StopReason::Cancelled } else { StopReason::Error };
                     if handle_session_event(&bus, id, event, &mut out, &live, generation, running.is_some(), &mut rules, &notices).await {
                         if let Some(message_id) = running.take() {
-                            learn_model_result(&bus, turn_agent.as_ref(), reason, turn_error.as_deref()).await;
+                            learn_model_result(&bus, turn_model.take().as_ref(), reason, turn_error.as_deref()).await;
                             publish(&bus, EventKind::AgentTurnCompleted { id, message_id, stop_reason: reason }).await;
                         }
                         return;
@@ -3151,7 +3582,7 @@ async fn forward_events(
                         let reason = if matches!(&event.kind, SessionEventKind::Exited { cause: Some(crossagents_core::ExitCause::Killed), .. }) { StopReason::Cancelled } else { StopReason::Error };
                         if handle_session_event(&bus, id, event, &mut out, &live, generation, running.is_some(), &mut rules, &notices).await {
                             if let Some(message_id) = running.take() {
-                                learn_model_result(&bus, turn_agent.as_ref(), reason, turn_error.as_deref()).await;
+                                learn_model_result(&bus, turn_model.take().as_ref(), reason, turn_error.as_deref()).await;
                                 publish(&bus, EventKind::AgentTurnCompleted { id, message_id, stop_reason: reason }).await;
                             }
                             return;
@@ -3163,14 +3594,16 @@ async fn forward_events(
                 out.flush(&bus, id).await;
                 match ctl {
                     Some(Control::TurnStarted(message_id, commit)) => {
-                        if !live.lock().await.get(&id).is_some_and(|l| l.generation == generation) {return;}
+                        let Some(session) = live.lock().await.get(&id).filter(|l| l.generation == generation).cloned() else { return };
+                        let mut model = session.model.lock().await;
                         if let Err(e) = bus.publish(EventKind::AgentTurnStarted { id, message_id }).await {
                             let _ = commit.send(Err(format!("dispatch rejected before execution: {e}")));
                             continue;
                         }
-                        let _ = commit.send(Ok(()));
+                        turn_model = Some(model.start_turn(message_id));
                         running = Some(message_id);
-                        turn_agent = bus.store().get_agent(&AgentKey::Id(id)).await.ok();
+                        let _ = commit.send(Ok(()));
+                        drop(model);
                         rules.turn_started();
                         set_status(&bus, id, AgentStatus::Running).await;
 
@@ -3190,7 +3623,7 @@ async fn forward_events(
                                 StopReason::Error
                             }
                         };
-                        learn_model_result(&bus, turn_agent.as_ref(), stop_reason, turn_error.as_deref()).await;
+                        learn_model_result(&bus, turn_model.take().as_ref(), stop_reason, turn_error.as_deref()).await;
                         turn_error = None;
                         // Read-only turns have nothing to show.
                         if let Some(diff) = diff.filter(|d| !d.is_empty()) {
@@ -3795,13 +4228,14 @@ mod tests {
             "model": "deepseek-v4.1-flash-sg", "role": "worker", "cwd": ".", "config": {"account": "site"},
             "status": "idle", "created_at": chrono::Utc::now()
         })).unwrap();
-        learn_model_result(&bus, Some(&agent), StopReason::Error, Some(INCIDENT)).await;
+        let model = SessionModel::new(&agent, None, true);
+        learn_model_result(&bus, Some(&model), StopReason::Error, Some(INCIDENT)).await;
         let reason = crossagents_orchestrator::approval::unusable_for(store.as_ref(), &agent, None)
             .await
             .unwrap()
             .unwrap();
         assert!(reason.contains("service info not found"));
-        learn_model_result(&bus, Some(&agent), StopReason::EndTurn, None).await;
+        learn_model_result(&bus, Some(&model), StopReason::EndTurn, None).await;
         assert!(
             crossagents_orchestrator::approval::unusable_for(store.as_ref(), &agent, None)
                 .await
@@ -4554,6 +4988,7 @@ mod tests {
                 None,
                 None,
                 false,
+                SessionModel::new(agent, None, true),
             )
             .await;
         inbox.push(
@@ -4947,7 +5382,11 @@ mod tests {
         let (_, session) = busy_agent(&store, &runtime, &agent).await;
         let id = agent.id;
         let generation = runtime.live.lock().await[&id].generation;
+        // TurnStarted acknowledges dispatch before persisting Running. Wait
+        // for its callback to finish before comparing the stale exit’s effect.
+        drop(runtime.unit(id).await.callbacks.lock().await);
         let before = store.get_agent(&AgentKey::Id(id)).await.unwrap().status;
+        assert_eq!(before, AgentStatus::Running);
         assert!(
             !handle_session_event(
                 &runtime.bus,
@@ -5264,6 +5703,7 @@ mod tests {
                 inbox: Arc::new(Inbox::default()),
                 control,
                 attachments: None,
+                model: Mutex::new(SessionModel::new(&agent, None, true)),
                 steer: false,
             }),
         );

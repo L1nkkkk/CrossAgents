@@ -78,30 +78,42 @@ type Statuses = Arc<std::sync::Mutex<HashMap<String, (Instant, AccountStatus)>>>
 struct ModelReads {
     next: u64,
     entries: HashMap<String, ModelRead>,
+    publications: HashMap<String, u64>,
 }
+
+// Only a successful discovery sends Ok, including an authoritative empty list.
+// Display fallbacks stay in ModelRead and never clear recorded rejections.
+type ModelCompletion = watch::Receiver<Result<Vec<ModelInfo>, &'static str>>;
 
 struct ModelRead {
     plugin: String,
     identity: ModelIdentity,
     ticket: u64,
-    started: DateTime<Utc>,
+    probe_started: Option<DateTime<Utc>>,
     at: Instant,
-    loading: Option<watch::Receiver<Vec<ModelInfo>>>,
+    known: bool,
+    signed_out: bool,
+    loading: Option<ModelCompletion>,
     models: Vec<ModelInfo>,
 }
+
+type LoginStamp = Result<Option<(std::time::SystemTime, u64)>, ()>;
 
 #[derive(PartialEq, Eq)]
 struct ModelIdentity {
     account: String,
-    login: Option<(std::time::SystemTime, u64)>,
+    login: LoginStamp,
 }
 
-fn login_stamp(
-    account: &Account,
-    provider: &dyn AccountProvider,
-) -> Option<(std::time::SystemTime, u64)> {
-    let metadata = provider.model_login_file(account)?.metadata().ok()?;
-    Some((metadata.modified().ok()?, metadata.len()))
+impl ModelIdentity {
+    /// A temporary read error can retain evidence, never replace it.
+    fn can_reuse(&self, old: &Self) -> bool {
+        self.account == old.account && (self.login.is_err() || self.login == old.login)
+    }
+}
+
+fn login_stamp(account: &Account, provider: &dyn AccountProvider) -> LoginStamp {
+    provider.model_login_stamp(account).map_err(|_| ())
 }
 
 fn model_identity(account: &Account, provider: &dyn AccountProvider) -> ModelIdentity {
@@ -326,6 +338,8 @@ impl Accounts {
             let at_risk = self.risk_reason(&account.id);
             let egress_block = self.egress_block(&account.id);
             Ok::<_, CoreError>(crossagents_api_types::AccountQuota {
+                model_revision: None,
+                models_known: None,
                 account,
                 status,
                 models,
@@ -564,18 +578,50 @@ impl Accounts {
     /// Replaces the dynamic external account providers (from approved `plugin.toml` adapters).
     /// Providers present here shadow built-ins with the same name; cached statuses and model
     /// reads are invalidated so subsequent requests observe the new adapters immediately.
-    pub fn set_external_providers(
+    pub fn set_external_providers(&self, providers: BTreeMap<String, Arc<dyn AccountProvider>>) {
+        let names: Vec<_> = self
+            .external
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .keys()
+            .chain(providers.keys())
+            .cloned()
+            .collect();
+        self.reload_external_providers(providers, &names);
+    }
+
+    /// A registry reload also reconstructs adapters whose approved configuration
+    /// has not changed. Keep those instances and their login evidence intact.
+    pub(crate) fn reload_external_providers(
         &self,
-        providers: BTreeMap<String, Arc<dyn AccountProvider>>,
+        mut providers: BTreeMap<String, Arc<dyn AccountProvider>>,
+        changed: &[String],
     ) {
+        let mut external = self.external.write().unwrap_or_else(|p| p.into_inner());
+        let replaced: HashSet<_> = changed
+            .iter()
+            .filter(|name| external.contains_key(*name) || providers.contains_key(*name))
+            .cloned()
+            .collect();
+        if replaced.is_empty() {
+            return;
+        }
         self.provider_epoch
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        *self
-            .external
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = providers;
+        for name in &replaced {
+            if let Some(provider) = providers.remove(name) {
+                external.insert(name.clone(), provider);
+            } else {
+                external.remove(name);
+            }
+        }
+        self.model_reads
+            .lock()
+            .unwrap()
+            .entries
+            .retain(|_, read| !replaced.contains(&read.plugin));
+        drop(external);
         self.statuses.lock().unwrap().clear();
-        self.model_reads.lock().unwrap().entries.clear();
         self.default_models.lock().unwrap().clear();
         self.refreshing.lock().unwrap().clear();
         self.refresh_attempts.lock().unwrap().clear();
@@ -796,7 +842,7 @@ impl Accounts {
         changed.then_some(id)
     }
 
-    fn store(&self) -> &Arc<dyn Store> {
+    pub(crate) fn store(&self) -> &Arc<dyn Store> {
         self.bus.store()
     }
 
@@ -997,7 +1043,16 @@ impl Accounts {
             .provider_epoch
             .load(std::sync::atomic::Ordering::SeqCst);
         let provider = self.provider(&account.provider)?;
-        let cached = self.statuses.lock().unwrap().get(id).cloned();
+        // A local credential change takes precedence over the quota TTL.
+        // Leave the old observation in place for record_status's risk check.
+        let local = self.model_login_state(&account, provider.as_ref());
+        let cached = self
+            .statuses
+            .lock()
+            .unwrap()
+            .get(id)
+            .cloned()
+            .filter(|(_, s)| local.is_none_or(|login| !s.login_unknown && s.logged_in == login));
         let mut status = match cached {
             Some((read_at, status)) => {
                 if read_at.elapsed() >= STATUS_TTL {
@@ -1022,6 +1077,13 @@ impl Accounts {
                 }
             }
         };
+        if local == Some(false) && (status.logged_in || status.login_unknown) {
+            // A failed quota probe may retain an older successful login.
+            return Ok(AccountStatus {
+                note: Some("account is signed out".into()),
+                ..Default::default()
+            });
+        }
         let observed = self.observed.lock().unwrap().get(id).cloned();
         if let Some(observation) = observed
             && status.as_of.is_none_or(|as_of| observation.at > as_of)
@@ -1321,14 +1383,24 @@ impl Accounts {
     /// Carries the account's egress policy too, in [`EGRESS_ENV`]: drivers take it from the
     /// session's environment rather than reading configuration themselves.
     pub async fn agent_env(&self, agent: &Agent) -> Result<Vec<(String, String)>, CoreError> {
+        Ok(self.agent_env_with_login(agent).await?.0)
+    }
+
+    /// Record the very login that supplied the environment. Resolving an
+    /// implicit login again later can pick a different account.
+    pub(crate) async fn agent_env_with_login(
+        &self,
+        agent: &Agent,
+    ) -> Result<(Vec<(String, String)>, Option<String>), CoreError> {
+        let mut login = account_of(agent);
         let agent_proxy = agent
             .config
             .get("proxy")
             .and_then(|v| v.as_str())
             .filter(|s| !s.trim().is_empty());
-        let mut env = match account_of(agent) {
+        let mut env = match login.as_deref() {
             Some(id) => {
-                let account = self.store().get_account(&id).await?;
+                let account = self.store().get_account(id).await?;
                 let strict = self
                     .get_provider(&agent.plugin)
                     .is_some_and(|p| p.requires_strict_binding())
@@ -1352,6 +1424,7 @@ impl Accounts {
             }
             None => match self.implicit_account(&agent.plugin).await {
                 Some((account, false)) => {
+                    login = Some(account.id.clone());
                     let mut env = self.provider(&account.provider)?.agent_env(&account).await;
                     if agent_proxy.is_none()
                         && let Some(proxy) = account.proxy.as_deref()
@@ -1371,6 +1444,7 @@ impl Accounts {
                         .unwrap_or_default();
                     let mut egress = None;
                     if let Some((account, true)) = default_or_none {
+                        login = Some(account.id.clone());
                         if agent_proxy.is_none()
                             && let Some(proxy) = account.proxy.as_deref()
                         {
@@ -1399,7 +1473,7 @@ impl Accounts {
         if let Some(proxy) = agent_proxy {
             apply_proxy_pairs(&mut env, proxy);
         }
-        Ok(env)
+        Ok((env, login))
     }
 
     /// Checks that `agent` may use the account it names.
@@ -1762,7 +1836,9 @@ impl Accounts {
                 let _ = process.child.wait().await;
             }
             let mut logins = logins.lock().await;
-            model_reads.lock().unwrap().entries.remove(&id);
+            if result.is_ok() {
+                model_reads.lock().unwrap().entries.remove(&id);
+            }
             let _ = bus
                 .publish(EventKind::AccountLoginFinished {
                     id: id.clone(),
@@ -1949,7 +2025,8 @@ impl Accounts {
 
     async fn on_event(&self, event: &Event) {
         match &event.kind {
-            EventKind::AccountLoginFinished { id, .. } | EventKind::AccountRemoved { id } => {
+            EventKind::AccountLoginFinished { id, ok: true, .. }
+            | EventKind::AccountRemoved { id } => {
                 self.model_reads.lock().unwrap().entries.remove(id);
             }
             EventKind::AgentRateLimits { id, limits } => {
@@ -1974,8 +2051,13 @@ impl Accounts {
                 let Ok(accounts) = self.store().list_accounts().await else {
                     return;
                 };
+                // Actual adapter replacements have already dropped old evidence.
+                // A CLI re-probe only supersedes reads still in flight.
+                self.publish_model_change(name, || {});
                 for account in accounts.into_iter().filter(|a| a.provider == *name) {
-                    self.model_reads.lock().unwrap().entries.remove(&account.id);
+                    if self.is_at_risk(&account.id) || self.egress_block(&account.id).is_some() {
+                        continue;
+                    }
                     provider.forget_status(&account);
                     self.refresh_status(account, provider.clone());
                 }
@@ -1989,6 +2071,7 @@ impl Accounts {
 /// the risk reason as the note a person sees.
 fn paused_status(reason: String) -> AccountStatus {
     AccountStatus {
+        login_unknown: false,
         logged_in: false,
         auth_mode: None,
         email: None,
@@ -2070,6 +2153,15 @@ fn record_status(
 ) {
     let mut statuses = statuses.lock().unwrap();
     let previous = statuses.get(id).map(|(_, status)| status.clone());
+    // Failure to read a login is neither a sign-out nor evidence that a
+    // previously signed-out login can run again.
+    let mut fresh = fresh;
+    if fresh.login_unknown
+        && let Some(old) = &previous
+    {
+        fresh.logged_in = old.logged_in;
+        fresh.login_unknown = old.login_unknown;
+    }
     let signal = previous.as_ref().and_then(|old| {
         crossagents_orchestrator::risk::classify_login(old.logged_in, fresh.logged_in)
     });
@@ -2193,11 +2285,7 @@ fn fingerprint_item(from: AgentId, text: String, question: bool) -> crossagents_
 }
 
 pub fn account_of(agent: &Agent) -> Option<String> {
-    agent
-        .config
-        .get("account")
-        .and_then(|v| v.as_str())
-        .map(str::to_owned)
+    crossagents_core::driver::model_account(agent).map(str::to_owned)
 }
 
 fn apply_proxy_pairs(env: &mut Vec<(String, String)>, proxy: &str) {
@@ -2378,6 +2466,7 @@ mod tests {
 
     fn status(logged_in: bool, used: Option<f64>, note: Option<&str>) -> AccountStatus {
         AccountStatus {
+            login_unknown: false,
             logged_in,
             auth_mode: None,
             email: None,
@@ -2827,6 +2916,7 @@ mod login_tests {
         }
         async fn status(&self, _account: &Account) -> AccountStatus {
             AccountStatus {
+                login_unknown: false,
                 logged_in: self.logged_in,
                 auth_mode: None,
                 email: None,
@@ -2848,6 +2938,8 @@ mod login_tests {
         async fn models(&self, _account: &Account) -> Vec<ModelInfo> {
             if self.url == "models-test" {
                 vec![ModelInfo {
+                    image: None,
+                    aliases: None,
                     id: "restored".into(),
                     name: "restored".into(),
                     description: None,
@@ -3099,6 +3191,8 @@ mod login_tests {
             self.gate.acquire().await.unwrap().forget();
             let id = account.label.clone();
             vec![ModelInfo {
+                image: None,
+                aliases: None,
                 id: id.clone(),
                 name: id,
                 description: None,
@@ -3137,6 +3231,19 @@ mod login_tests {
         assert_eq!(initial[0].efforts, Some(vec!["low".into()]));
         assert_eq!(accounts.offered_models("codex").await, ["only-a"]);
         let _ = events.recv().await.unwrap();
+        // Re-reading the disk is not a fresh model/list response.
+        bus.store()
+            .record_unavailable_model("codex", &account.id, "only-a", "unsupported model")
+            .await
+            .unwrap();
+        assert_eq!(accounts.models(&account.id).await.unwrap(), initial);
+        assert!(
+            bus.store()
+                .unavailable_model("codex", &account.id, "only-a")
+                .await
+                .unwrap()
+                .is_some()
+        );
         std::fs::remove_file(catalog).unwrap();
         // An empty answer for the same login is still inconclusive.
         assert_eq!(accounts.models(&account.id).await.unwrap(), initial);
@@ -3296,7 +3403,7 @@ mod login_tests {
             )])
         );
         assert_eq!(provider.reads.load(Ordering::SeqCst), 2);
-        // Plugin install/uninstall/refresh and successful login discard the account list.
+        // A probe keeps known restrictions. A new login discards the account list.
         for kind in [
             EventKind::PluginChanged {
                 name: "cursor".into(),
@@ -3307,9 +3414,15 @@ mod login_tests {
                 message: None,
             },
         ] {
+            let keeps_evidence = matches!(kind, EventKind::PluginChanged { .. });
             let event = bus.publish(kind).await.unwrap();
             accounts.on_event(&event).await;
-            assert!(accounts.offered_models("cursor").await.is_empty());
+            let offered = accounts.offered_models("cursor").await;
+            if keeps_evidence {
+                assert_eq!(offered, ["new-account-model"]);
+            } else {
+                assert!(offered.is_empty());
+            }
             provider.gate.add_permits(1);
             wait_for(|| {
                 accounts
@@ -3334,6 +3447,124 @@ mod login_tests {
     }
 
     #[tokio::test]
+    async fn model_switch_forces_discovery_past_a_racing_picker() {
+        use crossagents_api_types::ModelRefresh;
+        use crossagents_core::AccountModels;
+
+        struct Logout {
+            picker: GatedModels,
+            forced: AtomicUsize,
+        }
+
+        #[async_trait::async_trait]
+        impl AccountProvider for Logout {
+            fn name(&self) -> &str {
+                "cursor"
+            }
+            fn default_home(&self) -> Option<PathBuf> {
+                None
+            }
+            async fn status(&self, _: &Account) -> AccountStatus {
+                unreachable!()
+            }
+            async fn sessions(&self, _: &Account) -> Result<Vec<SessionUsage>, CoreError> {
+                unreachable!()
+            }
+            async fn models(&self, account: &Account) -> Vec<ModelInfo> {
+                self.picker.models(account).await
+            }
+            async fn refresh_models(&self, _: &Account) -> AccountModels {
+                self.forced.fetch_add(1, Ordering::SeqCst);
+                AccountModels {
+                    logged_in: Some(false),
+                    ..Default::default()
+                }
+            }
+            async fn login_command(&self, _: &Account) -> LoginCommand {
+                unreachable!()
+            }
+            async fn agent_env(&self, _: &Account) -> Vec<(String, String)> {
+                unreachable!()
+            }
+        }
+
+        let provider = Arc::new(Logout {
+            picker: GatedModels {
+                name: "cursor",
+                home: None,
+                status_gate: None,
+                reads: AtomicUsize::new(0),
+                gate: tokio::sync::Semaphore::new(0),
+            },
+            forced: AtomicUsize::new(0),
+        });
+        let (accounts, _, _dir, account) = accounts_with_any(provider.clone()).await;
+        let previous = accounts.publish_model_change("cursor", || {});
+        let generation = accounts.publish_model_change("cursor", || {});
+        accounts.catalog_accounts("cursor").await.unwrap();
+        wait_for(|| provider.picker.reads.load(Ordering::SeqCst) == 1).await;
+        let mut stale = accounts.model_reads.lock().unwrap().entries[&account.id]
+            .loading
+            .clone()
+            .unwrap();
+        let status = Arc::new(std::sync::Mutex::new((ModelRefresh::Pending, None)));
+        accounts
+            .refresh_published_models("cursor", generation, status.clone(), None)
+            .await;
+        wait_for(|| status.lock().unwrap().0 != ModelRefresh::Pending).await;
+        assert_eq!(status.lock().unwrap().0, ModelRefresh::Failed);
+        assert!(
+            status
+                .lock()
+                .unwrap()
+                .1
+                .as_deref()
+                .unwrap()
+                .contains("signed out")
+        );
+        assert!(accounts.model_block(&account).is_some());
+        // An older publication may itself still be waiting to enumerate.
+        let old = Arc::new(std::sync::Mutex::new((ModelRefresh::Pending, None)));
+        accounts
+            .refresh_published_models("cursor", previous, old.clone(), None)
+            .await;
+        assert_eq!(old.lock().unwrap().0, ModelRefresh::Failed);
+        provider.picker.gate.add_permits(1);
+        assert!(stale.changed().await.is_err());
+        assert_eq!(provider.forced.load(Ordering::SeqCst), 1);
+        assert!(accounts.model_block(&account).is_some());
+        assert!(accounts.evidence(&account).0.is_empty());
+    }
+
+    #[tokio::test]
+    async fn model_switch_rechecks_a_completed_nonempty_ticket_after_cli_discovery() {
+        use crossagents_api_types::ModelRefresh;
+        let provider = Arc::new(GatedModels {
+            name: "cursor",
+            home: None,
+            status_gate: None,
+            reads: AtomicUsize::new(0),
+            gate: tokio::sync::Semaphore::new(1),
+        });
+        let (accounts, _, _dir, account) = accounts_with_any(provider).await;
+        let status = Arc::new(std::sync::Mutex::new((ModelRefresh::Pending, None)));
+        let (release, gate) = tokio::sync::oneshot::channel();
+        let cli = Box::pin(async move { gate.await.is_ok() });
+        let generation = accounts.publish_model_change("cursor", || {});
+        accounts
+            .refresh_published_models("cursor", generation, status.clone(), Some(cli))
+            .await;
+        wait_for(|| accounts.evidence(&account).1).await;
+        assert_eq!(accounts.evidence(&account).0[0].id, "work");
+        accounts.publish_model_change("cursor", || {});
+        release.send(()).unwrap();
+        wait_for(|| status.lock().unwrap().0 != ModelRefresh::Pending).await;
+        let result = status.lock().unwrap();
+        assert_eq!(result.0, ModelRefresh::Failed);
+        assert!(result.1.as_deref().unwrap().contains("superseded"));
+    }
+
+    #[tokio::test]
     async fn model_switch_revokes_late_reads_without_erasing_the_login_or_probing_paused_accounts()
     {
         use crossagents_api_types::ModelRefresh;
@@ -3355,10 +3586,10 @@ mod login_tests {
         wait_for(|| provider.reads.load(Ordering::SeqCst) == 2).await;
 
         let mut events = bus.subscribe();
-        accounts.publish_model_change("cursor", || {});
+        let generation = accounts.publish_model_change("cursor", || {});
         let status = Arc::new(std::sync::Mutex::new((ModelRefresh::Pending, None)));
         accounts
-            .refresh_published_models("cursor", status.clone())
+            .refresh_published_models("cursor", generation, status.clone(), None)
             .await;
         wait_for(|| provider.reads.load(Ordering::SeqCst) == 3).await;
         let event = tokio::time::timeout(Duration::from_secs(2), events.recv())
@@ -3380,9 +3611,11 @@ mod login_tests {
         provider.gate.add_permits(1);
         wait_for(|| status.lock().unwrap().0 == ModelRefresh::Ready).await;
         accounts.mark_at_risk(&account.id, "paused").await;
-        accounts.publish_model_change("cursor", || {});
+        let generation = accounts.publish_model_change("cursor", || {});
+        let cli: crossagents_core::driver::ModelDiscovery =
+            Box::pin(async { panic!("paused account must not run CLI discovery") });
         accounts
-            .refresh_published_models("cursor", status.clone())
+            .refresh_published_models("cursor", generation, status.clone(), Some(cli))
             .await;
         assert_eq!(status.lock().unwrap().0, ModelRefresh::Failed);
         assert_eq!(accounts.models(&account.id).await.unwrap(), initial);
@@ -3862,6 +4095,7 @@ mod login_tests {
         }
         async fn status(&self, _account: &Account) -> AccountStatus {
             AccountStatus {
+                login_unknown: false,
                 logged_in: self.0.load(Ordering::SeqCst),
                 auth_mode: None,
                 email: None,

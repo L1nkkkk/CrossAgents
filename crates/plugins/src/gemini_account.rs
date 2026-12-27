@@ -10,8 +10,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use chrono::Utc;
 
@@ -25,8 +24,6 @@ use crossagents_drivers::locate::Cli;
 use crossagents_drivers::process::{apply_proxy_env, hide_console, resolve_program};
 use serde_json::Value;
 
-/// The CLI is asked at most this often.
-const LIVE_TTL: Duration = Duration::from_secs(60);
 /// `--list-models` that takes longer is treated as failed: the description's list stands in.
 const CLI_TIMEOUT: Duration = Duration::from_secs(20);
 /// Where the CLI keeps its files inside a home.
@@ -48,7 +45,6 @@ pub struct GeminiAccounts {
     login: Option<Vec<String>>,
     /// The description's model list, for when the CLI cannot be asked.
     models: Vec<String>,
-    live: Mutex<Option<(Instant, AccountStatus)>>,
 }
 
 impl Default for GeminiAccounts {
@@ -63,7 +59,6 @@ impl GeminiAccounts {
             cli: CliLookup::Fixed(cli),
             login,
             models,
-            live: Mutex::default(),
         }
     }
 
@@ -74,7 +69,6 @@ impl GeminiAccounts {
             cli: CliLookup::Live(crate::builtin::cli("gemini")),
             login,
             models: Vec::new(),
-            live: Mutex::default(),
         }
     }
 
@@ -105,12 +99,19 @@ impl GeminiAccounts {
     }
 
     /// What the CLI wrote down about this account's sign-in, read without starting it.
-    fn standing(&self, account: &Account) -> (bool, Option<String>, Option<String>) {
+    fn standing(&self, account: &Account) -> (Option<bool>, Option<String>, Option<String>) {
         let dir = self.config_dir(account);
-        let read = |name: &str| {
-            std::fs::read_to_string(dir.join(name))
-                .ok()
-                .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        let mut uncertain = false;
+        let mut read = |name: &str| {
+            match std::fs::read_to_string(dir.join(name)) {
+                Ok(text) => match serde_json::from_str::<Value>(&text) {
+                    Ok(value) if value.is_object() => return Some(value),
+                    _ => uncertain = true,
+                },
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => (),
+                Err(_) => uncertain = true,
+            }
+            None
         };
         let mut logged_in = false;
         let mut auth_mode = None;
@@ -137,7 +138,10 @@ impl GeminiAccounts {
                 }
             }
         }
-        let email = read("google_accounts.json")
+        let logged_in = (logged_in || !uncertain).then_some(logged_in);
+        let email = std::fs::read_to_string(dir.join("google_accounts.json"))
+            .ok()
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
             .and_then(|accounts| accounts["active"].as_str().map(str::to_owned))
             .filter(|email| !email.trim().is_empty());
         (logged_in, auth_mode, email)
@@ -214,18 +218,19 @@ impl AccountProvider for GeminiAccounts {
         Some(PathBuf::from(home))
     }
 
+    fn local_login(&self, account: &Account) -> Option<bool> {
+        self.standing(account).0
+    }
+
     async fn status(&self, account: &Account) -> AccountStatus {
         let installed = self.command().is_some();
-        if let Some((at, status)) = self.live.lock().unwrap().as_ref()
-            && at.elapsed() < LIVE_TTL
-            && !(status.note.as_deref() == Some(NOT_INSTALLED) && installed)
-        {
-            return status.clone();
-        }
+        // The Hub caches status per account. Read only this home's files.
         let (logged_in, auth_mode, email) = self.standing(account);
         let note = if !installed {
             Some(NOT_INSTALLED.to_owned())
-        } else if !logged_in {
+        } else if logged_in.is_none() {
+            Some("无法读取 Gemini 登录信息".into())
+        } else if logged_in == Some(false) {
             Some(
                 "还没有登录：点「登录」会在浏览器里打开 Google 授权页；自动登录不成功时，也可以在终端运行 gemini 登录一次"
                     .to_owned(),
@@ -233,8 +238,9 @@ impl AccountProvider for GeminiAccounts {
         } else {
             None
         };
-        let status = AccountStatus {
-            logged_in,
+        AccountStatus {
+            login_unknown: logged_in.is_none(),
+            logged_in: logged_in.unwrap_or(false),
             auth_mode,
             email: email.as_deref().map(mask_email),
             plan: None,
@@ -247,9 +253,7 @@ impl AccountProvider for GeminiAccounts {
             source: None,
             as_of: None,
             note,
-        };
-        *self.live.lock().unwrap() = Some((Instant::now(), status.clone()));
-        status
+        }
     }
 
     /// The CLI's per-project session files (`<home>/.gemini/tmp/<project>/chats/`): each
@@ -278,18 +282,24 @@ impl AccountProvider for GeminiAccounts {
     }
 
     async fn models(&self, account: &Account) -> Vec<ModelInfo> {
+        self.discover_models(account).await.models
+    }
+
+    async fn discover_models(&self, account: &Account) -> crossagents_core::AccountModels {
+        use crossagents_core::AccountModels;
+        let started = chrono::Utc::now();
         let listed = self
             .output(account, &["--list-models"])
             .await
             .map(|text| parse_models(&text))
             .unwrap_or_default();
-        let ids = if listed.is_empty() {
-            self.models.clone()
-        } else {
-            listed
-        };
-        ids.into_iter()
+        let known = !listed.is_empty();
+        let ids = if !known { self.models.clone() } else { listed };
+        let models = ids
+            .into_iter()
             .map(|id| ModelInfo {
+                image: None,
+                aliases: None,
                 name: id.clone(),
                 id,
                 description: None,
@@ -297,7 +307,8 @@ impl AccountProvider for GeminiAccounts {
                 credit_multiplier: None,
                 efforts: None,
             })
-            .collect()
+            .collect();
+        AccountModels::new(models, known).probed_at(started)
     }
 
     /// `<crossagents> gemini-login --command <gemini>`: the ACP handshake that makes the CLI
@@ -330,10 +341,6 @@ impl AccountProvider for GeminiAccounts {
             serves: None,
             opens_browser: true,
         }
-    }
-
-    fn forget_status(&self, _account: &Account) {
-        *self.live.lock().unwrap() = None;
     }
 
     async fn agent_env(&self, account: &Account) -> Vec<(String, String)> {

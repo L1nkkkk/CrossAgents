@@ -296,6 +296,9 @@ impl Runtime {
         let Some(session_id) = self.store().last_session_id(agent.id).await? else {
             return Ok(false);
         };
+        let mut spec_agent = agent.clone();
+        let model = SessionModel::adopt(&mut spec_agent, &session_id);
+        let agent = &spec_agent;
         // The same environment as at its start: it names the process to take over.
         let env = match &self.setup {
             Some(setup) => setup.environment(agent).await?,
@@ -339,6 +342,7 @@ impl Runtime {
             diff_dir,
             running,
             resolved.driver.capabilities().steer,
+            model,
         )
         .await;
         let status = if running.is_some() {

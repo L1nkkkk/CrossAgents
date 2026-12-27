@@ -486,7 +486,7 @@ impl PluginTrust {
     ) -> (Vec<String>, Vec<String>) {
         let (trusted, mut warnings, release) = self.assemble(official);
         let mut changed = registry.reload(&self.config_plugins, &trusted);
-        sync_external_accounts(registry, accounts);
+        accounts.reload_external_providers(external_providers(registry), &changed);
         *self.codex_release.lock().unwrap_or_else(|p| p.into_inner()) = release;
         let updates = self.models.reload(self, registry, &trusted, &mut warnings);
         for name in updates {
@@ -667,6 +667,12 @@ impl PluginTrust {
 /// Builds [`ExternalAccountProvider`] instances from every active plugin configuration in
 /// `registry` and updates `accounts`.
 pub fn sync_external_accounts(registry: &PluginRegistry, accounts: &Accounts) {
+    accounts.set_external_providers(external_providers(registry));
+}
+
+fn external_providers(
+    registry: &PluginRegistry,
+) -> BTreeMap<String, Arc<dyn crossagents_core::AccountProvider>> {
     let mut external: BTreeMap<String, Arc<dyn crossagents_core::AccountProvider>> =
         BTreeMap::new();
     for (name, cfg) in registry.configs() {
@@ -674,7 +680,7 @@ pub fn sync_external_accounts(registry: &PluginRegistry, accounts: &Accounts) {
             external.insert(name, Arc::new(provider));
         }
     }
-    accounts.set_external_providers(external);
+    external
 }
 
 struct Snapshot {

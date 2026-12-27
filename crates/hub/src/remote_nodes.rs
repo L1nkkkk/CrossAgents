@@ -1438,6 +1438,8 @@ fn snapshot_to_plugin_info(
         Vec::new()
     };
     PluginInfo {
+        model_revision: None,
+        model_details: None,
         name: p.name,
         models,
         all_models,

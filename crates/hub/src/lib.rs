@@ -268,8 +268,10 @@ pub(crate) async fn start_with_sources(
         store.clone(),
     ));
     remote_nodes.hydrate_snapshots().await;
+    let model_choice = Arc::new(models::ModelChoice::load(paths.models()));
     let runtime = Arc::new(
         Runtime::new(bus.clone(), plugins)
+            .with_model_catalog(accounts.clone(), model_choice.clone())
             .with_remote_nodes(remote_nodes.clone())
             .with_cli_runs(cli_runs.clone())
             .with_setup(setup.clone())
@@ -282,11 +284,12 @@ pub(crate) async fn start_with_sources(
     // reports it once it answers and never waits for a subprocess (docs/DESIGN.md §9.3).
     // Asking again later (an install, `POST /v1/plugins/refresh`) goes through `Refresher`,
     // which also says `plugin.changed` when a probe ends.
-    for driver in runtime.plugins().defaults() {
-        tokio::spawn(async move { driver.probe_cli().await });
+    if config.probe_defaults {
+        for driver in runtime.plugins().defaults() {
+            tokio::spawn(async move { driver.probe_cli().await });
+        }
     }
     let refresher = Arc::new(refresh::Refresher::new());
-    let model_choice = Arc::new(models::ModelChoice::load(paths.models()));
     // Agents from before names were for people get a name and (chats) a title.
     if let Err(err) = identity::fix_up(
         store.as_ref(),

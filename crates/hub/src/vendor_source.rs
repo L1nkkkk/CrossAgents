@@ -561,6 +561,15 @@ impl VendorSources {
         source_id: Option<&str>,
         trust: &PluginTrust,
     ) -> Result<VendorSourcesResponse, CoreError> {
+        self.sync_accounts(source_id, trust, None).await
+    }
+
+    pub(crate) async fn sync_accounts(
+        &self,
+        source_id: Option<&str>,
+        trust: &PluginTrust,
+        accounts: Option<(&std::sync::Arc<Accounts>, &PluginRegistry)>,
+    ) -> Result<VendorSourcesResponse, CoreError> {
         let sync_id = Uuid::new_v4();
         let targets: Vec<SourceConfig> = {
             let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
@@ -584,14 +593,27 @@ impl VendorSources {
             targets
         };
 
+        let mut refresh = Vec::new();
         for src in targets {
             let outcome = self.fetch_source_index(&src).await;
             let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
             if state.finish_sync(&src.id, sync_id, outcome) {
                 let _ = self.save_cache(&state.cache, &state.sources);
+                if src.official
+                    && src.id == OFFICIAL_SOURCE_ID
+                    && let Some((accounts, registry)) = accounts
+                    && let Some(catalog) = state.cache.get(&src.id).and_then(|c| c.current.as_ref())
+                    && catalog.signature_verified
+                {
+                    refresh = trust
+                        .models
+                        .refresh_accounts(accounts, registry, &catalog.models);
+                }
             }
         }
-
+        for job in refresh {
+            let _ = job.await;
+        }
         Ok(self.snapshot(trust))
     }
 

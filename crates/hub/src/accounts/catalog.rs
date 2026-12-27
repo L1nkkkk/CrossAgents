@@ -3,11 +3,15 @@ use super::*;
 
 // Serialize receipt registration with Accounts::on_event. The bus may wake
 // subscribers before publish() returns the assigned sequence number.
-async fn notify_models(bus: &EventBus, notices: &Mutex<HashSet<u64>>, name: String) {
+async fn notify_models(
+    bus: &EventBus,
+    notices: &Mutex<HashSet<u64>>,
+    name: String,
+) -> Result<(), CoreError> {
     let mut notices = notices.lock().await;
-    if let Ok(event) = bus.publish(EventKind::PluginChanged { name }).await {
-        notices.insert(event.seq);
-    }
+    let event = bus.publish(EventKind::PluginChanged { name }).await?;
+    notices.insert(event.seq);
+    Ok(())
 }
 
 impl ModelReads {
@@ -17,13 +21,14 @@ impl ModelReads {
         &mut self,
         account: &Account,
         provider: &dyn AccountProvider,
-        login: Option<(std::time::SystemTime, u64)>,
+        login: LoginStamp,
         bus: &Arc<EventBus>,
     ) {
-        if self
-            .entries
-            .get(&account.id)
-            .is_some_and(|r| r.identity.login != login)
+        if login.is_ok()
+            && self
+                .entries
+                .get(&account.id)
+                .is_some_and(|r| r.identity.login != login)
         {
             self.entries.remove(&account.id);
             provider.forget_status(account);
@@ -36,25 +41,43 @@ impl ModelReads {
     }
 }
 
+#[derive(Clone, Copy)]
+enum ReadMode {
+    Cached,
+    Explicit,
+    Publication(u64),
+}
+
 impl Accounts {
+    /// Picker edits change visibility only. Do not signal adapter replacement.
+    pub(crate) async fn notify_picker_change(&self, name: String) -> Result<(), CoreError> {
+        notify_models(&self.bus, &self.model_notices, name).await
+    }
+
     /// Invalidate pending work in the same critical section as publication.
     /// Retain discovery evidence for this login until a fresh read completes.
-    pub(crate) fn publish_model_change(&self, plugin: &str, publish: impl FnOnce()) {
+    pub(crate) fn publish_model_change(&self, plugin: &str, publish: impl FnOnce()) -> u64 {
         let mut reads = self.model_reads.lock().unwrap();
+        reads.next += 1;
+        let generation = reads.next;
+        reads.publications.insert(plugin.to_owned(), generation);
         for read in reads.entries.values_mut().filter(|r| r.plugin == plugin) {
             read.ticket = 0;
             read.loading = None;
             read.at = Instant::now() - STATUS_TTL;
         }
         publish();
+        generation
     }
 
     /// Only re-read existing logins via the normal risk/egress checked path.
     /// The completion handle belongs to this publication alone.
     pub(crate) async fn refresh_published_models(
-        &self,
+        self: &Arc<Self>,
         plugin: &str,
+        generation: u64,
         refresh: crate::vendor_source::models::Refresh,
+        cli: Option<crossagents_core::driver::ModelDiscovery>,
     ) {
         use crossagents_api_types::ModelRefresh;
         let mut pending = Vec::new();
@@ -67,9 +90,16 @@ impl Accounts {
                         failure = Some("Account provider unavailable");
                         continue;
                     };
-                    match self.read_models(account, provider, true).1 {
-                        Some(rx) => pending.push(rx),
-                        None => failure = Some("Risk or egress policy blocked account discovery"),
+                    let (_, loading, ticket) = self.read_models(
+                        account.clone(),
+                        provider.clone(),
+                        ReadMode::Publication(generation),
+                    );
+                    match loading {
+                        Some(rx) => pending.push((account, provider, ticket, rx)),
+                        None => {
+                            failure = Some("Login unavailable or policy blocked account discovery")
+                        }
                     }
                 }
             }
@@ -77,23 +107,59 @@ impl Accounts {
         let bus = self.bus.clone();
         let notices = self.model_notices.clone();
         let name = plugin.to_owned();
-        let waiting = !pending.is_empty();
+        // A default CLI may use a registered login (e.g. agy uses the
+        // machine keyring). Never bypass a pause via the driver's own probe.
+        let cli = cli.filter(|_| failure.is_none());
+        let waiting = cli.is_some() || !pending.is_empty();
         if waiting {
-            notify_models(&bus, &notices, name.clone()).await;
+            let _ = notify_models(&bus, &notices, name.clone()).await;
         }
+        let accounts = self.clone();
         let finish = async move {
-            for mut rx in pending {
+            if let Some(cli) = cli
+                && !cli.await
+            {
+                failure = Some("CLI model discovery failed or was superseded");
+            }
+            for (account, provider, ticket, rx) in &mut pending {
                 if rx.changed().await.is_err() {
-                    failure = Some("Model discovery timed out or was superseded");
-                } else if rx.borrow().is_empty() {
-                    failure = Some("No model evidence returned for an account");
+                    failure = Some("Account discovery was superseded");
+                    continue;
+                }
+                let result = rx.borrow().clone();
+                match result {
+                    Err(reason) => failure = Some(reason),
+                    Ok(models) => {
+                        if accounts
+                            .clear_rediscovered(account, provider.as_ref(), *ticket, &models)
+                            .await
+                            .is_err()
+                        {
+                            failure = Some("Could not update model availability");
+                        }
+                    }
                 }
             }
-            *refresh.lock().unwrap_or_else(|p| p.into_inner()) = match failure {
-                Some(reason) => (ModelRefresh::Failed, Some(reason.to_owned())),
-                None => (ModelRefresh::Ready, None),
-            };
-            notify_models(&bus, &notices, name).await;
+            // An earlier login may have been superseded while another was
+            // still running. Validate every ticket together at publication.
+            {
+                let reads = accounts.model_reads.lock().unwrap();
+                if reads.publications.get(&name) != Some(&generation)
+                    || pending.iter().any(|(account, provider, ticket, _)| {
+                        reads.entries.get(&account.id).is_none_or(|r| {
+                            r.ticket != *ticket
+                                || r.identity.login != login_stamp(account, provider.as_ref())
+                        })
+                    })
+                {
+                    failure = Some("Account discovery was superseded");
+                }
+                *refresh.lock().unwrap_or_else(|p| p.into_inner()) = match failure {
+                    Some(reason) => (ModelRefresh::Failed, Some(reason.to_owned())),
+                    None => (ModelRefresh::Ready, None),
+                };
+            }
+            let _ = notify_models(&bus, &notices, name).await;
         };
         if waiting {
             tokio::spawn(finish);
@@ -108,28 +174,46 @@ impl Accounts {
         &self,
         mut account: Account,
         provider: Arc<dyn AccountProvider>,
-        refresh: bool,
-    ) -> (Vec<ModelInfo>, Option<watch::Receiver<Vec<ModelInfo>>>, u64) {
+        mode: ReadMode,
+    ) -> (Vec<ModelInfo>, Option<ModelCompletion>, u64) {
         let identity = model_identity(&account, provider.as_ref());
-        let blocked = self.is_at_risk(&account.id) || self.egress_block(&account.id).is_some();
+        let blocked = identity.login.is_err()
+            || self.is_at_risk(&account.id)
+            || self.egress_block(&account.id).is_some();
+        let local = provider.local_login(&account);
         let mut reads = self.model_reads.lock().unwrap();
+        // Enumeration can run after a newer publication. Check the generation
+        // while holding the same lock that installs the ticket.
+        if let ReadMode::Publication(generation) = mode
+            && reads.publications.get(&account.provider) != Some(&generation)
+        {
+            return (Vec::new(), None, 0);
+        }
         reads.invalidate_login(&account, provider.as_ref(), identity.login, &self.bus);
         let mut previous = Vec::new();
+        let mut known = false;
+        let mut signed_out = local == Some(false);
         if let Some(read) = reads.entries.get(&account.id)
-            && read.identity == identity
+            && identity.can_reuse(&read.identity)
         {
             previous = read.models.clone();
+            known = read.known;
+            signed_out = local.map_or(read.signed_out, |login| !login);
             if blocked {
                 return (previous, None, 0);
             }
-            if read.loading.is_some() || (!refresh && read.at.elapsed() < STATUS_TTL) {
+            // Only the publication task calls refresh_models. A picker that
+            // raced ahead of enumeration may still be serving a provider TTL.
+            if (read.loading.is_some() && !matches!(mode, ReadMode::Publication(_)))
+                || (matches!(mode, ReadMode::Cached) && read.at.elapsed() < STATUS_TTL)
+            {
                 return (previous, read.loading.clone(), read.ticket);
             }
         }
         if blocked {
             return (previous, None, 0);
         }
-        let (tx, rx) = watch::channel(Vec::new());
+        let (tx, rx) = watch::channel(Err("Account discovery pending"));
         reads.next += 1;
         let ticket = reads.next;
         reads.entries.insert(
@@ -138,8 +222,10 @@ impl Accounts {
                 plugin: account.provider.clone(),
                 identity,
                 ticket,
-                started: Utc::now(),
+                probe_started: None,
                 at: Instant::now(),
+                known,
+                signed_out,
                 loading: Some(rx.clone()),
                 models: previous.clone(),
             },
@@ -148,10 +234,27 @@ impl Accounts {
 
         account.egress = Some(self.egress_for(&account));
         let cache = self.model_reads.clone();
+        let statuses = self.statuses.clone();
         let bus = self.bus.clone();
         tokio::spawn(async move {
-            let result =
-                tokio::time::timeout(Duration::from_secs(30), provider.models(&account)).await;
+            // A publication queued on the runtime may already have been
+            // superseded. Do not evict a newer provider cache in that case.
+            if cache
+                .lock()
+                .unwrap()
+                .entries
+                .get(&account.id)
+                .is_none_or(|r| r.ticket != ticket)
+            {
+                return;
+            }
+            let result = tokio::time::timeout(Duration::from_secs(30), async {
+                match mode {
+                    ReadMode::Publication(_) => provider.refresh_models(&account).await,
+                    _ => provider.discover_models(&account).await,
+                }
+            })
+            .await;
             let login = login_stamp(&account, provider.as_ref());
             let changed = {
                 let mut reads = cache.lock().unwrap();
@@ -169,15 +272,69 @@ impl Accounts {
                 };
                 read.loading = None;
                 read.at = Instant::now();
-                let Ok(models) = result else { return };
-                // A legacy empty Vec carries no evidence of a reliable removal.
-                // Keep this login's prior restrictions until it answers again.
-                if models.is_empty() && login.is_some() && !read.models.is_empty() {
+                let Ok(crossagents_core::AccountModels {
+                    mut models,
+                    known,
+                    logged_in,
+                    probe_started,
+                }) = result
+                else {
+                    let _ = tx.send(Err("Account model discovery timed out"));
+                    return;
+                };
+                if login.is_err() {
+                    let _ = tx.send(Err("Could not verify the account login"));
                     return;
                 }
-                let changed = read.models != models;
-                read.models = models.clone();
-                let _ = tx.send(models);
+                // A sign-in challenge is evidence even though no picker was
+                // returned. A timeout cannot undo it. Only the winning ticket
+                // may invalidate a contradictory cached quota.
+                let login_changed = if let Some(logged_in) = logged_in {
+                    let was_signed_out = read.signed_out;
+                    read.signed_out = !logged_in;
+                    if logged_in {
+                        let mut statuses = statuses.lock().unwrap();
+                        if statuses.get(&account.id).is_some_and(|(_, s)| !s.logged_in) {
+                            statuses.remove(&account.id);
+                        }
+                    }
+                    was_signed_out != read.signed_out
+                } else {
+                    false
+                };
+                // Only verified packages may supply aliases. An account adapter
+                // can describe its own models, never redirect a request.
+                for model in &mut models {
+                    model.aliases = None;
+                }
+                // Report the outcome of this ticket independently of the data
+                // we retain for display. An unknown result never widens access.
+                // Local credential checks (e.g. Gemini) independently gate
+                // selection. A public CLI list can still refresh successfully.
+                let rejected = logged_in == Some(false) || (read.signed_out && local.is_none());
+                let changed = if rejected {
+                    read.models.clear();
+                    read.known = false;
+                    login_changed
+                } else if !known && (read.known || models.is_empty()) {
+                    login_changed
+                } else {
+                    let changed = login_changed || read.models != models || read.known != known;
+                    read.known = known;
+                    read.models = models.clone();
+                    changed
+                };
+                if !read.signed_out {
+                    read.probe_started = probe_started;
+                }
+                let outcome = if rejected {
+                    Err("Account is signed out")
+                } else if known {
+                    Ok(models)
+                } else {
+                    Err("Account discovery returned no authoritative model list")
+                };
+                let _ = tx.send(outcome);
                 changed
             };
             if changed {
@@ -196,7 +353,7 @@ impl Accounts {
         reads
             .entries
             .get(&account.id)
-            .filter(|r| r.identity == identity)
+            .filter(|r| identity.can_reuse(&r.identity))
             .map(|r| r.models.clone())
             .unwrap_or_default()
     }
@@ -204,35 +361,134 @@ impl Accounts {
     pub async fn models(&self, id: &str) -> Result<Vec<ModelInfo>, CoreError> {
         let account = self.store().get_account(id).await?;
         let provider = self.provider(&account.provider)?;
-        let (previous, pending, ticket) = self.read_models(account.clone(), provider.clone(), true);
+        let (previous, pending, ticket) =
+            self.read_models(account.clone(), provider.clone(), ReadMode::Explicit);
         let Some(mut pending) = pending else {
             return Ok(previous);
         };
-        if pending.changed().await.is_ok() {
-            let models = pending.borrow().clone();
-            let current = || {
-                let login = login_stamp(&account, provider.as_ref());
-                self.model_reads
-                    .lock()
-                    .unwrap()
-                    .entries
-                    .get(id)
-                    .filter(|r| r.ticket == ticket && r.identity.login == login)
-                    .map(|r| r.started)
-            };
-            if !models.is_empty()
-                && let Some(started) = current()
-            {
-                let ids = models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>();
-                self.store()
-                    .clear_discovered_models(&account.provider, id, &ids, started, &|| {
-                        current().is_some()
-                    })
-                    .await?;
-            }
+        let result = if pending.changed().await.is_ok() {
+            pending.borrow().clone().ok()
+        } else {
+            None
+        };
+        if let Some(models) = result {
+            self.clear_rediscovered(&account, provider.as_ref(), ticket, &models)
+                .await?;
         }
         // A closed channel can also mean the login changed during discovery.
         Ok(self.cached_models(&account, provider.as_ref()))
+    }
+
+    /// A new Hub ticket can wrap a much older CLI probe. Only its original
+    /// start time can order the result against a persisted model refusal.
+    async fn clear_rediscovered(
+        &self,
+        account: &Account,
+        provider: &dyn AccountProvider,
+        ticket: u64,
+        models: &[ModelInfo],
+    ) -> Result<(), CoreError> {
+        let id = &account.id;
+        let current = || {
+            let login = login_stamp(account, provider);
+            self.model_reads
+                .lock()
+                .unwrap()
+                .entries
+                .get(id)
+                .filter(|r| r.ticket == ticket && r.identity.login == login && r.known)
+                .and_then(|r| r.probe_started)
+        };
+        if !models.is_empty()
+            && let Some(started) = current()
+        {
+            let ids = models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>();
+            self.store()
+                .clear_discovered_models(&account.provider, id, &ids, started, &|| {
+                    current().is_some()
+                })
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Read rows and their provenance under the same login ticket. Never mix
+    /// metadata from a second request with the first request’s model IDs.
+    pub(crate) fn evidence(&self, account: &Account) -> (Vec<ModelInfo>, bool) {
+        let Some(provider) = self.get_provider(&account.provider) else {
+            return (Vec::new(), false);
+        };
+        let identity = model_identity(account, provider.as_ref());
+        let mut reads = self.model_reads.lock().unwrap();
+        reads.invalidate_login(account, provider.as_ref(), identity.login, &self.bus);
+        reads
+            .entries
+            .get(&account.id)
+            .filter(|read| identity.can_reuse(&read.identity))
+            .map(|read| (read.models.clone(), read.known))
+            .unwrap_or_default()
+    }
+
+    pub(crate) async fn catalog_accounts(&self, plugin: &str) -> Result<Vec<Account>, CoreError> {
+        let Some(provider) = self.get_provider(plugin) else {
+            return Ok(Vec::new());
+        };
+        let accounts: Vec<_> = self
+            .store()
+            .list_accounts()
+            .await?
+            .into_iter()
+            .filter(|a| a.provider == plugin)
+            .collect();
+        for account in &accounts {
+            self.read_models(account.clone(), provider.clone(), ReadMode::Cached);
+        }
+        Ok(accounts)
+    }
+
+    /// For the source notice only. Never expose login IDs or adapter metadata
+    /// in the notice, and do not initiate discovery when listing sources.
+    pub(crate) fn discovered_ids(&self, plugin: &str) -> HashSet<String> {
+        self.model_reads
+            .lock()
+            .unwrap()
+            .entries
+            .values()
+            .filter(|read| read.plugin == plugin && read.known)
+            .flat_map(|read| read.models.iter().map(|m| m.id.clone()))
+            .collect()
+    }
+
+    pub(super) fn model_login_state(
+        &self,
+        account: &Account,
+        provider: &dyn AccountProvider,
+    ) -> Option<bool> {
+        provider.local_login(account).or_else(|| {
+            self.model_reads
+                .lock()
+                .unwrap()
+                .entries
+                .get(&account.id)
+                .filter(|read| read.signed_out && read.plugin == account.provider)
+                .map(|_| false)
+        })
+    }
+
+    pub(crate) fn model_block(&self, account: &Account) -> Option<String> {
+        let id = &account.id;
+        self.risk_reason(id)
+            .or_else(|| self.egress_block(id))
+            .or_else(|| {
+                let logged_in = self
+                    .get_provider(&account.provider)
+                    .and_then(|provider| self.model_login_state(account, provider.as_ref()))
+                    .or_else(|| {
+                        let status = self.cached_status(id)?;
+                        (!status.login_unknown).then_some(status.logged_in)
+                    });
+                (logged_in == Some(false)).then(|| "account is signed out".to_owned())
+            })
     }
 
     /// The model ids the plugin's logins report, each once, in first-seen order.
@@ -246,7 +502,7 @@ impl Accounts {
         let mut models = Vec::new();
         let mut seen = HashSet::new();
         for account in accounts.into_iter().filter(|a| a.provider == plugin) {
-            let (cached, _, _) = self.read_models(account, provider.clone(), false);
+            let (cached, _, _) = self.read_models(account, provider.clone(), ReadMode::Cached);
             for model in cached {
                 if seen.insert(model.id.clone()) {
                     models.push(model.id);
@@ -261,23 +517,46 @@ impl Accounts {
         &self,
         agent: &Agent,
     ) -> Result<Option<Vec<ModelInfo>>, CoreError> {
+        let Some((account, pending)) = self.begin_model_login(agent).await? else {
+            return Ok(None);
+        };
+        if let Some(mut pending) = pending {
+            let _ = tokio::time::timeout(Duration::from_secs(3), pending.changed()).await;
+        }
+        Ok(Some(self.evidence(&account).0))
+    }
+
+    pub(crate) async fn model_login(&self, agent: &Agent) -> Result<Option<Account>, CoreError> {
+        let Some((account, pending)) = self.begin_model_login(agent).await? else {
+            return Ok(None);
+        };
+        // The picker can display partial results after three seconds. A cold
+        // selection must wait for the bounded probe itself, or it can admit
+        // an account just before the CLI confirms logout or an empty picker.
+        if let Some(mut pending) = pending
+            && pending.changed().await.is_err()
+        {
+            return Err(CoreError::Conflict(
+                "Account discovery was superseded".into(),
+            ));
+        }
+        Ok(Some(account))
+    }
+
+    async fn begin_model_login(
+        &self,
+        agent: &Agent,
+    ) -> Result<Option<(Account, Option<ModelCompletion>)>, CoreError> {
         let Some(id) = self.account_for(agent).await else {
             return Ok(None);
         };
         let account = self.store().get_account(&id).await?;
         check_account_provider(&agent.plugin, &account)?;
         let Some(provider) = self.get_provider(&agent.plugin) else {
-            return Ok(Some(Vec::new()));
+            return Ok(Some((account, None)));
         };
-        let (mut models, pending, _) = self.read_models(account.clone(), provider.clone(), false);
-        if models.is_empty()
-            && let Some(mut pending) = pending
-            && let Ok(Ok(())) =
-                tokio::time::timeout(Duration::from_secs(3), pending.changed()).await
-        {
-            models = self.cached_models(&account, provider.as_ref());
-        }
-        Ok(Some(models))
+        let (models, pending, _) = self.read_models(account.clone(), provider, ReadMode::Cached);
+        Ok(Some((account, pending.filter(|_| models.is_empty()))))
     }
 
     /// Per-model reasoning effort levels reported by `plugin`'s cached account model lists.

@@ -28,6 +28,8 @@ impl ModelFacts {
     pub fn id(id: impl Into<String>) -> Self {
         Self {
             info: ModelInfo {
+                image: None,
+                aliases: None,
                 id: id.into(),
                 name: String::new(),
                 description: None,

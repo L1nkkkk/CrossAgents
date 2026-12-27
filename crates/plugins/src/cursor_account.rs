@@ -23,8 +23,9 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use crate::account_probe::{Probe, ProbeCache};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -51,8 +52,6 @@ const MAX_CYCLE_SECONDS: u64 = 366 * 24 * 60 * 60;
 const NOT_INSTALLED: &str =
     "the Cursor CLI is not installed (irm 'https://cursor.com/install?win32=true' | iex)";
 
-/// A status read, with when and the models listed alongside.
-type LiveEntry = (Instant, AccountStatus, Vec<ModelInfo>);
 
 enum CliLookup {
     /// Look up the CLI on demand so an install while the hub runs is picked up.
@@ -64,14 +63,14 @@ enum CliLookup {
 pub struct CursorAccounts {
     /// How to run the CLI.
     command: CliLookup,
-    live: Mutex<HashMap<PathBuf, LiveEntry>>,
+    live: ProbeCache,
 }
 
 impl Default for CursorAccounts {
     fn default() -> Self {
         Self {
             command: CliLookup::Live(crate::builtin::cli("cursor")),
-            live: Mutex::default(),
+            live: ProbeCache::default(),
         }
     }
 }
@@ -80,7 +79,7 @@ impl CursorAccounts {
     pub fn new(command: Option<Vec<String>>) -> Self {
         Self {
             command: CliLookup::Fixed(command),
-            live: Mutex::default(),
+            live: ProbeCache::default(),
         }
     }
 
@@ -152,6 +151,14 @@ impl CursorAccounts {
         Ok(String::from_utf8_lossy(&output.stdout).into_owned())
     }
 
+    async fn snapshot(&self, account: &Account) -> Probe {
+        let mut slot = self.live.slot(account).await;
+        if let Some(cached) = slot.recent(LIVE_TTL) {
+            return cached;
+        }
+        slot.store(Utc::now(), self.read_status(account).await)
+    }
+
     async fn read_status(&self, account: &Account) -> (AccountStatus, Vec<ModelInfo>) {
         let mut status = blank_status();
         let answer = match self.output(account, &["status", "--format", "json"]).await {
@@ -184,20 +191,12 @@ impl CursorAccounts {
         (status, models)
     }
 
-    /// The models the login may use, as the CLI lists them; the description's list when
-    /// that fails (a login the CLI cannot ask, a CLI that does not know the command).
+    // Keep the static fallback out of the login cache.
     async fn read_models(&self, account: &Account) -> Vec<ModelInfo> {
-        match self.output(account, &["models"]).await {
-            Ok(text) => {
-                let models = models_of(&text);
-                if models.is_empty() {
-                    fallback_models()
-                } else {
-                    models
-                }
-            }
-            Err(_) => fallback_models(),
-        }
+        self.output(account, &["models"])
+            .await
+            .map(|text| models_of(&text))
+            .unwrap_or_default()
     }
 
     /// The CLI's login file for this account, under the same variables that move the login
@@ -282,6 +281,7 @@ impl CursorAccounts {
 
 fn blank_status() -> AccountStatus {
     AccountStatus {
+        login_unknown: true,
         logged_in: false,
         auth_mode: None,
         email: None,
@@ -301,6 +301,7 @@ fn blank_status() -> AccountStatus {
 /// Login state and the account's identity from `agent status --format json`. The file holds
 /// tokens next to these fields; none of them is read here.
 fn read_status_json(status: &mut AccountStatus, value: &Value) {
+    status.login_unknown = !value.get("isAuthenticated").is_some_and(Value::is_boolean);
     status.logged_in = value
         .get("isAuthenticated")
         .and_then(Value::as_bool)
@@ -497,6 +498,8 @@ fn models_of(text: &str) -> Vec<ModelInfo> {
             continue;
         }
         models.push(ModelInfo {
+            image: None,
+            aliases: None,
             id: id.to_owned(),
             name: if name.is_empty() { id } else { name }.to_owned(),
             description: None,
@@ -516,6 +519,8 @@ fn fallback_models() -> Vec<ModelInfo> {
                 .models
                 .iter()
                 .map(|id| ModelInfo {
+                    image: None,
+                    aliases: None,
                     id: id.clone(),
                     name: id.clone(),
                     description: None,
@@ -616,17 +621,7 @@ impl AccountProvider for CursorAccounts {
     }
 
     async fn status(&self, account: &Account) -> AccountStatus {
-        if let Some((at, status, _)) = self.live.lock().unwrap().get(&account.home)
-            && at.elapsed() < LIVE_TTL
-        {
-            return status.clone();
-        }
-        let (status, models) = self.read_status(account).await;
-        self.live.lock().unwrap().insert(
-            account.home.clone(),
-            (Instant::now(), status.clone(), models),
-        );
-        status
+        self.snapshot(account).await.status
     }
 
     /// Cursor keeps conversations, not token counts: the CLI reports none locally and its
@@ -642,16 +637,15 @@ impl AccountProvider for CursorAccounts {
     /// The models the CLI listed when the status was last read; the description's list
     /// when it could not.
     async fn models(&self, account: &Account) -> Vec<ModelInfo> {
-        if !self.live.lock().unwrap().contains_key(&account.home) {
-            self.status(account).await;
+        self.discover_models(account).await.models
+    }
+
+    async fn discover_models(&self, account: &Account) -> crossagents_core::AccountModels {
+        let mut result = self.snapshot(account).await.discovery();
+        if !result.known && result.logged_in != Some(false) {
+            result.models = fallback_models();
         }
-        self.live
-            .lock()
-            .unwrap()
-            .get(&account.home)
-            .map(|(_, _, models)| models.clone())
-            .filter(|models| !models.is_empty())
-            .unwrap_or_else(fallback_models)
+        result
     }
 
     /// `agent login`, told not to open the browser: it prints the page on stdout and waits
@@ -687,7 +681,7 @@ impl AccountProvider for CursorAccounts {
     }
 
     fn forget_status(&self, account: &Account) {
-        self.live.lock().unwrap().remove(&account.home);
+        self.live.forget(account);
     }
 
     async fn agent_env(&self, account: &Account) -> Vec<(String, String)> {

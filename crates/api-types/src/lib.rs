@@ -176,7 +176,15 @@ pub const API_VERSION: &str = "v2";
 /// GUI hides what a hub does not list, and a hub built before this field sends no list at all,
 /// which the GUI reads as "an older hub" (`apps/gui/src/lib/features.ts`). Names are stable ids;
 /// adding one is not an API break (docs/API-AUTH.md §5), removing one is.
-pub const FEATURES: [&str; 6] = ["git", "lessons", "work", "apply", "devices", "link"];
+pub const FEATURES: [&str; 7] = [
+    "git",
+    "lessons",
+    "work",
+    "apply",
+    "devices",
+    "link",
+    "vendor_models_v1",
+];
 
 /// Checks rerun in the person's directory after applying merged files.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -930,6 +938,12 @@ pub struct TranscriptUsage {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct PluginInfo {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub model_revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub model_details: Option<Vec<crossagents_core::ModelInfo>>,
     pub name: String,
     /// The models offered: [`Self::all_models`] narrowed to those picked on the settings
     /// page (all of them when none are).
@@ -3303,6 +3317,12 @@ pub struct ImportSessionRequest {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct AccountQuota {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub model_revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub models_known: Option<bool>,
     pub account: crossagents_core::Account,
     pub status: crossagents_core::AccountStatus,
     pub models: Vec<crossagents_core::ModelInfo>,
@@ -4787,7 +4807,15 @@ mod tests {
         );
         assert_eq!(
             json["features"],
-            serde_json::json!(["git", "lessons", "work", "apply", "devices", "link"])
+            serde_json::json!([
+                "git",
+                "lessons",
+                "work",
+                "apply",
+                "devices",
+                "link",
+                "vendor_models_v1"
+            ])
         );
         // An older hub's `/v1/info`, without the field, still parses (that is the whole point).
         let old: HubInfo = serde_json::from_value(serde_json::json!({

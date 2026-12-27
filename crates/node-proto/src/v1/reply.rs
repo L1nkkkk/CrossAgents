@@ -8,6 +8,10 @@ pub enum WireReply {
     Attachment { cached: bool },
     /// Nothing to report (`interrupt`, `shutdown`, `probe_cli`, ...).
     Unit,
+    /// The real default model, queried without changing the session.
+    Model {
+        id: String,
+    },
     /// A session was opened, resumed, adopted or forked.
     Session { session: SessionInfo },
     /// `adopt` found no process to take over.

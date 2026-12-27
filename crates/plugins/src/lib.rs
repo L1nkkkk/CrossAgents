@@ -20,6 +20,7 @@
 //!
 //! An agent can pick another driver than its plugin's default through its own `driver` field.
 
+mod account_probe;
 pub mod antigravity_account;
 pub mod builtin;
 pub mod claude_account;

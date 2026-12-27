@@ -63,11 +63,17 @@ pub enum Op {
     /// `DriverSession::set_model`.
     SetModel {
         session: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        exact: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        restore: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         effort: Option<String>,
     },
+    /// Built-in node only. Older remote nodes keep using SetModel with "".
+    DefaultModel { session: String },
     /// `DriverSession::compact`.
     Compact { session: String },
     /// `DriverSession::shutdown`.
@@ -117,6 +123,7 @@ impl Op {
             | Self::Fork { session, .. }
             | Self::Rollback { session, .. }
             | Self::SetModel { session, .. }
+            | Self::DefaultModel { session }
             | Self::Compact { session }
             | Self::Shutdown { session } => Some(session),
             Self::Unknown

@@ -141,6 +141,7 @@ pub struct AntigravityDriver {
     name: String,
     cli: Cli,
     models: Vec<String>,
+    discovery: crate::DiscoveryGate,
     /// What `agy models` answered, once it has.
     listed: Arc<Mutex<Vec<String>>>,
 }
@@ -151,6 +152,7 @@ impl AntigravityDriver {
             name: name.into(),
             cli,
             models,
+            discovery: Default::default(),
             listed: Arc::new(Mutex::new(Vec::new())),
         }
     }
@@ -186,13 +188,9 @@ impl AntigravityDriver {
 
     /// Asks the CLI which models the signed-in account may use. Best effort: the
     /// description's list stands in until it answers (and it needs a sign-in to answer).
-    async fn list_models(&self) {
-        let Some(command) = self.cli.command() else {
-            return;
-        };
-        let Some((program, extra)) = command.split_first() else {
-            return;
-        };
+    async fn list_models(cli: Cli) -> Option<Vec<String>> {
+        let command = cli.command()?;
+        let (program, extra) = command.split_first()?;
         let output = if cfg!(windows) {
             let mut args: Vec<String> = extra.to_vec();
             args.push("models".into());
@@ -209,19 +207,21 @@ impl AntigravityDriver {
             .await
             else {
                 tracing::debug!("agy models failed to start");
-                return;
+                return None;
             };
             drop(launched.stdin);
             let mut buf = Vec::new();
-            let read = tokio::time::timeout(
-                MODEL_LIST_TIMEOUT,
-                tokio::io::AsyncReadExt::read_to_end(&mut launched.stdout, &mut buf),
-            )
+            let read = tokio::time::timeout(MODEL_LIST_TIMEOUT, async {
+                tokio::io::AsyncReadExt::read_to_end(&mut launched.stdout, &mut buf)
+                    .await
+                    .ok()?;
+                launched.process.wait().await?.code
+            })
             .await;
-            launched.process.start_kill();
-            if read.is_err() {
-                tracing::debug!("agy models did not answer");
-                return;
+            if !matches!(read, Ok(Some(0))) {
+                launched.process.start_kill();
+                tracing::debug!("agy models failed or timed out");
+                return None;
             }
             buf
         } else {
@@ -237,14 +237,15 @@ impl AntigravityDriver {
             let Ok(Ok(output)) = tokio::time::timeout(MODEL_LIST_TIMEOUT, child.output()).await
             else {
                 tracing::debug!("agy models did not answer");
-                return;
+                return None;
             };
+            if !output.status.success() {
+                return None;
+            }
             output.stdout
         };
         let models = wire::parse_models(&String::from_utf8_lossy(&output));
-        if !models.is_empty() {
-            *self.listed.lock().expect("model list") = models;
-        }
+        (!models.is_empty()).then_some(models)
     }
 }
 
@@ -271,6 +272,17 @@ impl Driver for AntigravityDriver {
             move_cwd: false,
             ..Capabilities::default()
         }
+    }
+
+    fn discovered_models(&self) -> Vec<crossagents_core::ModelInfo> {
+        let ids = self.listed.lock().expect("model list").clone();
+        ids.into_iter()
+            .map(|id| crossagents_core::ModelInfo {
+                efforts: self.model_efforts(&id),
+                id,
+                ..Default::default()
+            })
+            .collect()
     }
 
     fn models(&self) -> Vec<String> {
@@ -326,8 +338,18 @@ impl Driver for AntigravityDriver {
 
     /// Asked at hub startup, in the background: the version, then the model list.
     async fn probe_cli(&self) {
+        let read = self.refresh_model_discovery();
         let _ = self.cli.version().await;
-        self.list_models().await;
+        if let Some(read) = read {
+            let _ = read.await;
+        }
+    }
+
+    fn refresh_model_discovery(&self) -> Option<crossagents_core::driver::ModelDiscovery> {
+        self.installed().then(|| {
+            self.discovery
+                .read(&self.listed, Self::list_models(self.cli.clone()))
+        })
     }
 
     fn refresh_cli(&self) {
@@ -549,10 +571,10 @@ pub struct AntigravitySession {
     command: Vec<String>,
     cwd: PathBuf,
     env: Vec<(String, String)>,
-    model: Mutex<Option<String>>,
+    // Bind the actual flags at open/explicit switch, never on a later turn.
+    selection: Mutex<(Option<String>, Option<String>)>,
     /// The concrete model the CLI reported in `init` (or its transcript when `init` omits it).
     resolved_model: Mutex<Option<String>>,
-    effort: Mutex<Option<String>>,
     /// Shared catalog from `agy models`, used to avoid passing unsupported `--effort`.
     listed: Arc<Mutex<Vec<String>>>,
     permission: PermissionPolicy,
@@ -611,6 +633,11 @@ impl AntigravitySession {
             .map(str::trim)
             .filter(|e| !e.is_empty())
             .map(str::to_owned);
+        let selection = resolve_model_effort(
+            spec.agent.model.as_deref(),
+            initial_effort.as_deref(),
+            &listed.lock().expect("model list"),
+        );
         Self {
             id,
             conversation: Mutex::new(resume),
@@ -618,9 +645,8 @@ impl AntigravitySession {
             command,
             cwd: spec.agent.cwd,
             env: spec.env,
-            model: Mutex::new(spec.agent.model.filter(|m| !m.is_empty())),
+            selection: Mutex::new(selection),
             resolved_model: Mutex::new(None),
-            effort: Mutex::new(initial_effort),
             listed,
             permission: spec.permission,
             // Opening instructions are prepended to the first user message; a resumed
@@ -706,10 +732,7 @@ impl AntigravitySession {
     /// Model and effort flags after resolving conflicts with effort-suffixed slugs and
     /// per-model support.
     fn effective_model_and_effort(&self) -> (Option<String>, Option<String>) {
-        let model = self.model.lock().expect("model").clone();
-        let effort = self.effort.lock().expect("effort").clone();
-        let listed = self.listed.lock().expect("model list");
-        resolve_model_effort(model.as_deref(), effort.as_deref(), &listed)
+        self.selection.lock().expect("selection").clone()
     }
 
     /// The arguments a process is started with; the conversation id makes a restarted
@@ -906,7 +929,7 @@ impl AntigravitySession {
         if let Some(size) = context_window_for(resolved.as_deref()) {
             return size;
         }
-        let configured = self.model.lock().expect("model").clone();
+        let configured = self.effective_model_and_effort().0;
         if let Some(size) = context_window_for(configured.as_deref()) {
             return size;
         }
@@ -1372,13 +1395,13 @@ impl DriverSession for AntigravitySession {
     }
 
     async fn set_model(&self, model: Option<&str>, effort: Option<&str>) -> Result<(), CoreError> {
-        if let Some(model) = model {
-            *self.model.lock().expect("model") =
-                Some(model.to_owned()).filter(|m: &String| !m.is_empty());
-        }
-        if let Some(effort) = effort {
-            *self.effort.lock().expect("effort") =
-                Some(effort.to_owned()).filter(|e: &String| !e.is_empty());
+        {
+            let mut selection = self.selection.lock().expect("selection");
+            *selection = resolve_model_effort(
+                model.or(selection.0.as_deref()),
+                effort.or(selection.1.as_deref()),
+                &self.listed.lock().expect("model list"),
+            );
         }
         // The flags are read when the process starts, so the next turn starts a new one.
         // Between turns nothing runs; the conversation is resumed by id.

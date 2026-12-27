@@ -22,6 +22,37 @@ use crate::attachment::AttachmentSupport;
 use crate::error::CoreError;
 use crate::model::{Agent, validate_slug};
 
+/// Hub-owned agent metadata for a real ID chosen from a verified catalog.
+/// Retains the model's image limit for adoption without consulting a newer catalog.
+pub const VERIFIED_MODEL: &str = "_vendor_model_v1";
+
+/// A managed model chosen explicitly on an implicitly bound session keeps
+/// its login across launches. Merely starting that session never pins it.
+pub fn selected_model_account(agent: &Agent) -> Option<&str> {
+    let marker = &agent.config[VERIFIED_MODEL];
+    if marker["session_only"] != true && marker["id"].as_str() == Some(agent.model.as_deref()?) {
+        marker["selected_account"].as_str()
+    } else {
+        None
+    }
+}
+
+/// The configured account, or the local login confirmed by a model choice.
+/// Read it before copying an ID or clearing the source session's metadata.
+pub fn model_account(agent: &Agent) -> Option<&str> {
+    agent.config["account"].as_str().or_else(|| {
+        if agent
+            .node
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|node| !node.is_empty() && !node.eq_ignore_ascii_case("local"))
+        {
+            return None;
+        }
+        selected_model_account(agent)
+    })
+}
+
 /// Which driver runs a Profile (`driver = "..."` in its configuration).
 ///
 /// Open slug-backed identifier (`"codex-native"`, `"acp-generic"`, `"driver-rpc"`, or any custom
@@ -769,6 +800,26 @@ pub trait DriverSession: Send + Sync {
         Err(unsupported("set_model"))
     }
 
+    /// Resolve the default on this session's login without changing the next turn.
+    async fn default_model(&self) -> Result<String, CoreError> {
+        Err(unsupported("default_model"))
+    }
+
+    /// A validated real ID. ACP must match the exact protocol option here.
+    async fn set_model_exact(
+        &self,
+        model: Option<&str>,
+        effort: Option<&str>,
+    ) -> Result<(), CoreError> {
+        self.set_model(model, effort).await
+    }
+
+    /// Undo the last successful exact switch using the live protocol values,
+    /// including defaults that were never present in the persisted settings.
+    async fn restore_model_exact(&self) -> Result<(), CoreError> {
+        Err(unsupported("restore_model_exact"))
+    }
+
     /// Summarizes the history to free context.
     async fn compact(&self) -> Result<(), CoreError> {
         Err(unsupported("compact"))
@@ -790,6 +841,10 @@ pub trait DriverSession: Send + Sync {
     }
 }
 
+/// A bounded CLI-only discovery read. Its ticket is reserved synchronously
+/// when publishing the catalog, before the future can be scheduled.
+pub type ModelDiscovery = std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>>;
+
 /// One Profile's way of running sessions (docs/DESIGN.md §9).
 #[async_trait]
 pub trait Driver: Send + Sync {
@@ -799,6 +854,15 @@ pub trait Driver: Send + Sync {
     fn capabilities(&self) -> Capabilities;
     /// Models this Profile knows about, for display and validation hints.
     fn models(&self) -> Vec<String>;
+    /// Actual discovery for the driver’s default login, excluding static fallback lists.
+    fn discovered_models(&self) -> Vec<crate::ModelInfo> {
+        Vec::new()
+    }
+    /// Only for drivers that own their discovery (no account provider).
+    fn refresh_model_discovery(&self) -> Option<ModelDiscovery> {
+        None
+    }
+
     /// The reasoning effort levels `model` takes, lowest first, when the CLI reports them per
     /// model (`with-cli model list` does); `Some` with no levels for a model that takes none.
     /// `None` when the CLI does not say, and the profile's own `efforts` then apply. Asking
@@ -844,6 +908,15 @@ pub trait Driver: Send + Sync {
     /// ("the command succeeded, but nothing was found: it looked in ...").
     fn cli_places(&self) -> Vec<String> {
         Vec::new()
+    }
+    /// Resolve the local launch default before resuming a stopped thread.
+    async fn launch_default_model(
+        &self,
+        _command: Option<Vec<String>>,
+        _env: &[(String, String)],
+        _cwd: &std::path::Path,
+    ) -> Result<String, CoreError> {
+        Err(unsupported("launch_default_model"))
     }
     /// Opens a new session.
     async fn open(&self, spec: SessionSpec) -> Result<Box<dyn DriverSession>, CoreError>;

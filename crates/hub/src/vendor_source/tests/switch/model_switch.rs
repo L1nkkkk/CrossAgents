@@ -1,3 +1,5 @@
+mod runtime;
+
 use super::*;
 use crossagents_api_types::{ModelOverlayStatus, ModelRefresh};
 
@@ -6,6 +8,33 @@ const B: &str = include_str!("../../../../../plugins/src/model_overlay/fixtures/
 const INDEX: &str = include_str!("../../../../../plugins/src/model_overlay/fixtures/index.json");
 const INSTALL: &str = "/v1/vendor-sources/install";
 const LIST: &str = "/v1/vendor-sources";
+
+impl Fixture {
+    fn config(&self) -> crate::HubConfig {
+        let mut config = crate::HubConfig::new(crate::Paths::new(self.home.path()), 0);
+        config.probe_defaults = false;
+        // GET /v1/plugins can still ask for versions lazily. An explicit
+        // absolute path keeps that lookup off PATH even for unrelated CLIs.
+        for (name, _) in crossagents_plugins::builtin::all() {
+            config.plugins.insert(
+                name.clone(),
+                crossagents_plugins::PluginConfig {
+                    native_command: vec![
+                        self.home.path().join("no-real-cli").display().to_string(),
+                    ],
+                    ..Default::default()
+                },
+            );
+        }
+        config
+    }
+
+    async fn model_hub(&self) -> crate::RunningHub {
+        crate::start_with_sources(self.config(), self.sources())
+            .await
+            .unwrap()
+    }
+}
 
 fn index(version: &str, payload: &str) -> Value {
     let mut value: Value = serde_json::from_str(INDEX).unwrap();
@@ -102,7 +131,7 @@ fn active(fixture: &Fixture) -> PathBuf {
 #[tokio::test]
 async fn signed_models_are_isolated_and_rollback_offline_preserves_the_floor() {
     let fixture = Fixture::start().await;
-    let hub = fixture.hub().await;
+    let hub = fixture.model_hub().await;
     let plugins = hub.runtime.plugins();
     let driver = plugins.local_driver("codex", None).unwrap();
     let a = update(&fixture, &hub, "1.0.0", A).await;
@@ -165,7 +194,7 @@ async fn signed_models_are_isolated_and_rollback_offline_preserves_the_floor() {
 
     hub.shutdown();
     hub.wait().await.unwrap();
-    let hub = fixture.hub().await;
+    let hub = fixture.model_hub().await;
     let offline: VendorSourcesResponse = get_json(&hub, LIST).await;
     let current = row(&offline);
     assert_eq!(current.status.current, version("2.0.0"));
@@ -179,7 +208,7 @@ async fn signed_models_are_isolated_and_rollback_offline_preserves_the_floor() {
     hub.shutdown();
     hub.wait().await.unwrap();
 
-    let hub = fixture.hub().await;
+    let hub = fixture.model_hub().await;
     assert_eq!(
         row(&get_json(&hub, LIST).await).status.current,
         version("1.0.0")
@@ -208,7 +237,9 @@ async fn signed_models_are_isolated_and_rollback_offline_preserves_the_floor() {
 async fn model_preflight_binds_official_signature_slot_and_sync_generation() {
     let fixture = Fixture::start().await;
     offer(&fixture.feed, index("1.0.0", A), A);
-    let custom = fixture.hub_with(fixture.legacy_sources()).await;
+    let custom = crate::start_with_sources(fixture.config(), fixture.legacy_sources())
+        .await
+        .unwrap();
     let external = synced(&custom).await;
     assert!(external.model_overlays_v1.unwrap().is_empty());
     assert_eq!(
@@ -224,7 +255,7 @@ async fn model_preflight_binds_official_signature_slot_and_sync_generation() {
     custom.shutdown();
     custom.wait().await.unwrap();
 
-    let hub = fixture.hub().await;
+    let hub = fixture.model_hub().await;
     let initial = synced(&hub).await;
     let token = row(&initial).status.install_token.as_ref().unwrap();
     for other in [
@@ -313,7 +344,7 @@ async fn model_preflight_binds_official_signature_slot_and_sync_generation() {
 #[tokio::test]
 async fn corrupt_candidate_or_target_never_switches_and_damaged_activity_recovers_offline() {
     let fixture = Fixture::start().await;
-    let hub = fixture.hub().await;
+    let hub = fixture.model_hub().await;
     update(&fixture, &hub, "1.0.0", A).await;
     let a = active(&fixture).join("payload/models.json");
     let state = root(&fixture).join("state.json");
@@ -346,7 +377,7 @@ async fn corrupt_candidate_or_target_never_switches_and_damaged_activity_recover
     hub.wait().await.unwrap();
 
     fs::write(active_b.join("payload/extra"), "unexpected").unwrap();
-    let hub = fixture.hub().await;
+    let hub = fixture.model_hub().await;
     let recovered: VendorSourcesResponse = get_json(&hub, LIST).await;
     let status = row(&recovered);
     assert!(status.notice.as_ref().unwrap().contains("damaged"));
@@ -375,7 +406,7 @@ async fn corrupt_candidate_or_target_never_switches_and_damaged_activity_recover
 #[tokio::test]
 async fn sync_rejects_ordinary_urls_that_resolve_to_managed_paths() {
     let fixture = Fixture::start().await;
-    let hub = fixture.hub().await;
+    let hub = fixture.model_hub().await;
     offer(&fixture.feed, index("1.0.0", A), A);
     synced(&hub).await;
     for url in [
@@ -409,7 +440,7 @@ async fn sync_rejects_ordinary_urls_that_resolve_to_managed_paths() {
 #[tokio::test]
 async fn damaged_active_skips_a_previous_alias_that_now_conflicts_with_local_ids() {
     let fixture = Fixture::start().await;
-    let hub = fixture.hub().await;
+    let hub = fixture.model_hub().await;
     let first = r#"{"schema":1,"name":"codex","models":[{"id":"a","aliases":["fast"]}]}"#;
     update(&fixture, &hub, "1.0.0", first).await;
     update(&fixture, &hub, "2.0.0", B).await;
@@ -417,14 +448,8 @@ async fn damaged_active_skips_a_previous_alias_that_now_conflicts_with_local_ids
     hub.shutdown();
     hub.wait().await.unwrap();
     fs::write(&damaged, "broken").unwrap();
-    let mut config = crate::HubConfig::new(crate::Paths::new(fixture.home.path()), 0);
-    config.plugins.insert(
-        "codex".into(),
-        crossagents_plugins::PluginConfig {
-            models: vec!["fast".into()],
-            ..Default::default()
-        },
-    );
+    let mut config = fixture.config();
+    config.plugins.get_mut("codex").unwrap().models = vec!["fast".into()];
     let hub = crate::start_with_sources(config, fixture.sources())
         .await
         .unwrap();
@@ -577,7 +602,7 @@ async fn failed_pointer_commit_keeps_models_driver_and_trust_unchanged() {
 #[tokio::test]
 async fn model_switch_keeps_efforts_and_another_vendors_selection_independent() {
     let fixture = Fixture::start().await;
-    let hub = fixture.hub().await;
+    let hub = fixture.model_hub().await;
     let raw = index("1.0.0", A);
     offer(&fixture.feed, raw.clone(), FIRST);
     let catalog = synced(&hub).await;
@@ -631,14 +656,8 @@ async fn model_switch_keeps_efforts_and_another_vendors_selection_independent() 
 #[tokio::test]
 async fn local_ids_cannot_become_aliases_and_changes_include_both_alias_targets() {
     let fixture = Fixture::start().await;
-    let mut config = crate::HubConfig::new(crate::Paths::new(fixture.home.path()), 0);
-    config.plugins.insert(
-        "codex".into(),
-        crossagents_plugins::PluginConfig {
-            models: vec!["demo-fast".to_owned()],
-            ..Default::default()
-        },
-    );
+    let mut config = fixture.config();
+    config.plugins.get_mut("codex").unwrap().models = vec!["demo-fast".to_owned()];
     let hub = crate::start_with_sources(config, fixture.sources())
         .await
         .unwrap();

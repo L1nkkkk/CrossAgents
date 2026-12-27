@@ -208,6 +208,44 @@ impl Publications {
             .insert(name.to_owned(), next);
     }
 
+    /// A successful sync invalidates discovery tickets, never the active
+    /// publication or its rollback revision. Called under the source lock.
+    pub(super) fn refresh_accounts(
+        &self,
+        accounts: &Arc<Accounts>,
+        registry: &PluginRegistry,
+        candidates: &[ModelOverlayEntry],
+    ) -> Vec<tokio::task::JoinHandle<()>> {
+        let mut jobs = Vec::new();
+        for (name, _) in builtin::all() {
+            let Some(slot) = self.get(name) else { continue };
+            if slot.data().is_none() && !candidates.iter().any(|e| e.name() == name) {
+                continue;
+            }
+            let refresh = Arc::new(Mutex::new((ModelRefresh::Pending, None)));
+            let generation = accounts.publish_model_change(name, || {
+                let mut published = self.0.lock().unwrap_or_else(|p| p.into_inner());
+                if let Some(current) = published.get_mut(name)
+                    && Arc::ptr_eq(&current.snapshot, &slot.snapshot)
+                {
+                    current.refresh = refresh.clone();
+                }
+            });
+            let cli = registry
+                .local_driver(name, None)
+                .ok()
+                .and_then(|driver| driver.refresh_model_discovery());
+            let name = name.clone();
+            let accounts = accounts.clone();
+            jobs.push(tokio::spawn(async move {
+                accounts
+                    .refresh_published_models(&name, generation, refresh, cli)
+                    .await;
+            }));
+        }
+        jobs
+    }
+
     /// Startup and explicit reload only. Recovery never promotes an unreferenced
     /// directory or treats an unsigned disk cache entry as an install candidate.
     pub(crate) fn reload(
@@ -464,7 +502,7 @@ impl Switch<'_> {
         live: SwitchState,
         next: SwitchState,
         action: VendorSwitchAction,
-    ) -> Result<(VendorSwitchOutcome, Refresh)> {
+    ) -> Result<(VendorSwitchOutcome, Refresh, u64)> {
         let data = next
             .active
             .as_ref()
@@ -488,7 +526,7 @@ impl Switch<'_> {
             self.store.verify(r)?;
         }
         self.store.commit(&live, &next)?;
-        self.accounts.publish_model_change(self.name, || {
+        let generation = self.accounts.publish_model_change(self.name, || {
             self.trust.models.set(self.name, self.registry, published);
         });
         if let Some(catalog) = state
@@ -499,7 +537,7 @@ impl Switch<'_> {
             catalog.consumed.insert(self.name.to_owned());
         }
         self.store.prune_retired(&live, &next);
-        Ok((outcome, refresh))
+        Ok((outcome, refresh, generation))
     }
 
     fn install(
@@ -507,7 +545,7 @@ impl Switch<'_> {
         state: &mut State,
         token: Option<&str>,
         stage: &Path,
-    ) -> Result<(VendorSwitchOutcome, Refresh)> {
+    ) -> Result<(VendorSwitchOutcome, Refresh, u64)> {
         let (plan, published, live) = self.plan(state, token)?;
         let prepared = self.store.store(&live, stage, &plan.entry, &plan.proof)?;
         let next = SwitchState {
@@ -529,7 +567,7 @@ impl Switch<'_> {
         &self,
         state: &mut State,
         revision: &str,
-    ) -> Result<(VendorSwitchOutcome, Refresh)> {
+    ) -> Result<(VendorSwitchOutcome, Refresh, u64)> {
         let (published, live) = self.current()?;
         ensure!(
             revision == published.snapshot.revision,
@@ -610,15 +648,27 @@ impl VendorSources {
     async fn switch_models(
         &self,
         switch: &Switch<'_>,
-        commit: impl FnOnce(&mut State) -> Result<(VendorSwitchOutcome, Refresh)>,
+        commit: impl FnOnce(&mut State) -> Result<(VendorSwitchOutcome, Refresh, u64)>,
     ) -> Result<VendorSourcesResponse, CoreError> {
-        let (mut result, operation, refresh) = {
+        let (mut result, operation, refresh, generation, cli) = {
             let _lock = switch.trust.lock_mutations();
-            let (operation, refresh) = {
+            let (operation, refresh, generation, cli) = {
                 let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-                commit(&mut state).map_err(conflict)?
+                let (operation, refresh, generation) = commit(&mut state).map_err(conflict)?;
+                let cli = switch
+                    .registry
+                    .local_driver(switch.name, None)
+                    .ok()
+                    .and_then(|driver| driver.refresh_model_discovery());
+                (operation, refresh, generation, cli)
             };
-            (self.snapshot_locked(switch.trust), operation, refresh)
+            (
+                self.snapshot_locked(switch.trust),
+                operation,
+                refresh,
+                generation,
+                cli,
+            )
         };
         // The commit is durable. Dropping the request may detach this task but
         // must never cancel enumeration, the first notice or the final refresh.
@@ -626,7 +676,9 @@ impl VendorSources {
         let name = switch.name.to_owned();
         let status = refresh.clone();
         let _ = tokio::spawn(async move {
-            accounts.refresh_published_models(&name, status).await;
+            accounts
+                .refresh_published_models(&name, generation, status, cli)
+                .await;
         })
         .await;
         if let Some(row) = result
