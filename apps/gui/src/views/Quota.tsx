@@ -91,15 +91,25 @@ export function QuotaSection() {
   // Accounts whose sign-in is running on the hub, tracked from before their row exists: the
   // add form starts a login for an account the list only picks up a moment later, and the row
   // must not offer to start a second one (the hub answers `already running`).
-  const [signingIn, setSigningIn] = useState<string[]>([]);
+  const [pendingLogins, setPendingLogins] = useState(new Map<string, string | null>());
+  const signingIn = [...pendingLogins.keys()];
   useEffect(
     () =>
       onHubEvent((e) => {
-        if (e.type === "account.login_pending") {
-          setSigningIn((ids) => (ids.includes(e.data.id) ? ids : [...ids, e.data.id]));
-        } else if (e.type === "account.login_finished") {
-          setSigningIn((ids) => ids.filter((id) => id !== e.data.id));
-        }
+        if (e.type !== "account.login_pending" && e.type !== "account.login_finished") return;
+        setPendingLogins((previous) => {
+          const next = new Map(previous);
+          const { id } = e.data;
+          if (e.type === "account.login_finished") {
+            next.delete(id);
+          } else {
+            // The POST already carries an immediate link. Only show one that arrived later,
+            // even if the add form has closed or the account row is collapsed.
+            const url = e.data.url;
+            next.set(id, previous.has(id) && url?.startsWith("https://") ? url : null);
+          }
+          return next;
+        });
       }),
     [],
   );
@@ -149,6 +159,11 @@ export function QuotaSection() {
         {!adding && <button className="primary" onClick={() => setAdding(true)}>添加账号</button>}
       </div>
       <ErrorBox error={quota.error} />
+      {[...pendingLogins].map(([id, url]) => url && (
+        <div key={id} className="notice">
+          账号 {id} 的登录页已就绪。<a href={url} target="_blank" rel="noreferrer">打开登录页</a>
+        </div>
+      ))}
       {adding && (
         <AddAccount
           providers={quota.data?.providers ?? []}

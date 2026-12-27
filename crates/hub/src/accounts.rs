@@ -1599,8 +1599,17 @@ impl Accounts {
     }
 
     /// Starts the provider's login tool for this account and returns the page to open.
-    /// The outcome arrives later as `account.login_finished`.
+    /// A late link arrives in a second `account.login_pending` before `account.login_finished`.
     pub async fn login(&self, id: &str, local: bool) -> Result<LoginStarted, CoreError> {
+        self.login_with_url_wait(id, local, LOGIN_URL_WAIT).await
+    }
+
+    async fn login_with_url_wait(
+        &self,
+        id: &str,
+        local: bool,
+        url_wait: Duration,
+    ) -> Result<LoginStarted, CoreError> {
         let account = self.store().get_account(id).await?;
         let provider = self.provider(&account.provider)?;
         if let Some(host) = provider.local_login_host() {
@@ -1672,8 +1681,8 @@ impl Accounts {
 
         let mut url = None;
         let mut tail = Vec::new();
-        let deadline = tokio::time::Instant::now() + LOGIN_URL_WAIT;
-        while url.is_none() {
+        let deadline = tokio::time::Instant::now() + url_wait;
+        while url.is_none() && tokio::time::Instant::now() < deadline {
             match tokio::time::timeout_at(deadline, lines_rx.recv()).await {
                 Ok(Some(line)) => {
                     url = find_url(&line);
@@ -1695,6 +1704,7 @@ impl Accounts {
         let provider = self.provider(&account.provider)?;
         let logins = self.logins.clone();
         let statuses = self.statuses.clone();
+        let mut url_sent = url.is_some();
         tokio::spawn(async move {
             let mut rest = Vec::new();
             let limit = tokio::time::sleep(LOGIN_LIMIT);
@@ -1702,7 +1712,21 @@ impl Accounts {
             let timed_out = loop {
                 tokio::select! {
                     line = lines_rx.recv() => match line {
-                        Some(line) => rest.push(line),
+                        Some(line) => {
+                            // The first run may need to download the CLI before it prints a link.
+                            if !url_sent && let Some(late) = find_url(&line) {
+                                let active = logins.lock().await;
+                                if !active.get(&id_owned).is_some_and(|login| login.child.id() == pid) {
+                                    return;
+                                }
+                                let _ = bus.publish(EventKind::AccountLoginPending {
+                                    id: id_owned.clone(),
+                                    url: Some(late),
+                                }).await;
+                                url_sent = true;
+                            }
+                            rest.push(line);
+                        }
                         None => break false,
                     },
                     () = &mut limit => break true,
@@ -4041,6 +4065,31 @@ mod login_tests {
         assert_eq!(started.url.as_deref(), Some(url));
         assert!(started.manual.is_none());
         assert!(started.command.contains("cmd.exe") || started.command.contains("sh"));
+        assert_eq!(
+            wait_for_login(&mut events).await,
+            (Some(url.to_owned()), Some(true))
+        );
+    }
+
+    #[tokio::test]
+    async fn link_printed_after_the_wait_is_still_published() {
+        let url = "https://auth.example.test/oauth/authorize?x=1";
+        let (accounts, bus, _dir, account) = accounts_with(PrintLogin {
+            logged_in: true,
+            url,
+        })
+        .await;
+        let mut events = bus.subscribe();
+        // Force the background reader to handle all output, without a real delay.
+        let started = accounts
+            .login_with_url_wait(&account.id, true, Duration::ZERO)
+            .await
+            .unwrap();
+        assert!(started.url.is_none());
+        assert!(matches!(
+            events.recv().await.unwrap().kind,
+            EventKind::AccountLoginPending { id, url: None } if id == account.id
+        ));
         assert_eq!(
             wait_for_login(&mut events).await,
             (Some(url.to_owned()), Some(true))

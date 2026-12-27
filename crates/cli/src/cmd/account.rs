@@ -215,15 +215,23 @@ pub async fn login(client: &Client, id: &str) -> Result<bool> {
     }
     let mut events = std::pin::pin!(events);
     let wait = tokio::time::timeout(Duration::from_secs(15 * 60), async {
+        let mut shown = started.url.clone();
         while let Some(event) = events.next().await {
-            if let EventKind::AccountLoginFinished {
-                id: done,
-                ok,
-                message,
-            } = event?.kind
-                && done == id
-            {
-                return Ok::<_, anyhow::Error>((ok, message));
+            match event?.kind {
+                // The tool may print its link only after the hub stopped waiting for it.
+                EventKind::AccountLoginPending {
+                    id: pending,
+                    url: Some(url),
+                } if pending == id && shown.as_ref() != Some(&url) => {
+                    println!("open this page to log in:\n  {url}");
+                    shown = Some(url);
+                }
+                EventKind::AccountLoginFinished {
+                    id: done,
+                    ok,
+                    message,
+                } if done == id => return Ok::<_, anyhow::Error>((ok, message)),
+                _ => {}
             }
         }
         bail!("event stream ended")
