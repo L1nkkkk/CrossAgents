@@ -124,6 +124,15 @@ pub trait DeliveryStore: Send + Sync {
 
 #[async_trait]
 pub trait Store: DeliveryStore {
+    /// Explicit denials for this login, fetched together for catalog filtering.
+    async fn unavailable_models(
+        &self,
+        _plugin: &str,
+        _account: &str,
+    ) -> Result<Vec<String>, CoreError> {
+        Ok(Vec::new())
+    }
+
     /// Latest failure proving this account cannot use this model.
     async fn unavailable_model(
         &self,
@@ -152,6 +161,20 @@ pub trait Store: DeliveryStore {
     ) -> Result<(), CoreError> {
         let _ = (plugin, account, model);
         Err(CoreError::Unsupported("unavailable models".into()))
+    }
+
+    /// Clear only failures predating this discovery. Check the ticket while
+    /// the conditional writes are still reversible and other writers excluded.
+    async fn clear_discovered_models(
+        &self,
+        plugin: &str,
+        account: &str,
+        models: &[&str],
+        started: DateTime<Utc>,
+        current: &(dyn Fn() -> bool + Sync),
+    ) -> Result<(), CoreError> {
+        let _ = (plugin, account, models, started, current);
+        Err(CoreError::Unsupported("guarded model discovery".into()))
     }
 
     /// Fails with [`CoreError::Conflict`] if the name is taken.
@@ -252,6 +275,21 @@ pub trait Store: DeliveryStore {
     async fn list_claims(&self, run: Option<RunId>) -> Result<Vec<AgentClaim>, CoreError> {
         let _ = run;
         Ok(Vec::new())
+    }
+
+    /// Bind the actual model limits to a session after open succeeds. Keep
+    /// unrelated config, saved model and user choices intact.
+    async fn record_session_model(
+        &self,
+        id: AgentId,
+        marker: &serde_json::Value,
+    ) -> Result<(), CoreError> {
+        let mut config = self.get_agent(&AgentKey::Id(id)).await?.config;
+        if !config.is_object() {
+            config = serde_json::json!({});
+        }
+        config[crate::driver::VERIFIED_MODEL] = marker.clone();
+        self.update_agent_config(id, &config).await
     }
 
     /// Replaces the agent's plugin-private config (e.g. its reasoning `effort`).

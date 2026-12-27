@@ -16,6 +16,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::accounts::Accounts;
 
+mod effective;
+pub(crate) use effective::Catalog;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 enum PluginModelRule {

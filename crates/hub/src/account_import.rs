@@ -211,6 +211,7 @@ mod tests {
         }
         async fn status(&self, _account: &Account) -> AccountStatus {
             AccountStatus {
+                login_unknown: false,
                 logged_in: false,
                 auth_mode: None,
                 email: None,

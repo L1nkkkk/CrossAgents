@@ -259,7 +259,8 @@ pub struct QoderNativeDriver {
     /// Models explicitly pinned by configuration: skip replacing with `--list-models`.
     pinned: bool,
     /// Model ids discovered from `qodercli --list-models` during [`Driver::probe_cli`].
-    discovered_models: Mutex<Option<Vec<String>>>,
+    discovered_models: Arc<Mutex<Vec<String>>>,
+    discovery: crate::DiscoveryGate,
     /// What to say when a session is asked of a CLI this machine does not have.
     missing: Option<String>,
 }
@@ -285,7 +286,8 @@ impl QoderNativeDriver {
             cli,
             region,
             pinned: false,
-            discovered_models: Mutex::new(None),
+            discovered_models: Arc::default(),
+            discovery: Default::default(),
             missing,
         }
     }
@@ -334,15 +336,27 @@ impl Driver for QoderNativeDriver {
         self.inner.capabilities()
     }
 
+    fn discovered_models(&self) -> Vec<crossagents_core::ModelInfo> {
+        let ids = self
+            .discovered_models
+            .lock()
+            .expect("discovered_models lock")
+            .clone();
+        ids.into_iter()
+            .map(|id| crossagents_core::ModelInfo {
+                efforts: self.model_efforts(&id),
+                id,
+                ..Default::default()
+            })
+            .collect()
+    }
+
     fn models(&self) -> Vec<String> {
-        if !self.pinned
-            && let Some(models) = self
-                .discovered_models
-                .lock()
-                .expect("discovered_models lock")
-                .as_ref()
-            && !models.is_empty()
-        {
+        let models = self
+            .discovered_models
+            .lock()
+            .expect("discovered_models lock");
+        if !self.pinned && !models.is_empty() {
             return models.clone();
         }
         self.inner.models()
@@ -379,31 +393,32 @@ impl Driver for QoderNativeDriver {
 
     /// Asked at hub startup, in the background: `/v1/plugins` never waits for it.
     async fn probe_cli(&self) {
-        let Some(command) = self.command() else {
+        if self.command().is_none() {
             return;
-        };
+        }
+        let read = self.refresh_model_discovery();
         self.inner.probe_cli().await;
+        if let Some(read) = read {
+            let _ = read.await;
+        }
+    }
+
+    fn refresh_model_discovery(&self) -> Option<crossagents_core::driver::ModelDiscovery> {
         if self.pinned {
-            return;
+            return None;
         }
-        if let Ok(models) = list_models_for(self.region, &command, &[]).await
-            && !models.is_empty()
-        {
-            let ids = models.into_iter().map(|(id, _)| id).collect();
-            *self
-                .discovered_models
-                .lock()
-                .expect("discovered_models lock") = Some(ids);
-        }
+        let command = self.command()?;
+        let region = self.region;
+        Some(self.discovery.read(&self.discovered_models, async move {
+            let models = list_models_for(region, &command, &[]).await.ok()?;
+            (!models.is_empty()).then(|| models.into_iter().map(|(id, _)| id).collect())
+        }))
     }
 
     /// Forward every default-implemented method so takeover, refresh, and lookup reports work.
     fn refresh_cli(&self) {
+        // Keep the last reliable list until the refreshed CLI answers.
         self.inner.refresh_cli();
-        *self
-            .discovered_models
-            .lock()
-            .expect("discovered_models lock") = None;
     }
 
     fn cli_places(&self) -> Vec<String> {

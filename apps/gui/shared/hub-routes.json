@@ -43,7 +43,7 @@
   {"method":"POST","path":"^/v1/plugins/[^/]+/models$","level":"write"},
   {"method":"POST","path":"^/v1/plugins/[^/]+/(install|upgrade|self-check|approve|revoke|auto-trust)$","level":"admin"},
   {"method":"GET","path":"^/v1/vendor-sources$","level":"read"},
-  {"method":"POST","path":"^/v1/vendor-sources/(sync|install|uninstall|sources)$","level":"admin"},
+  {"method":"POST","path":"^/v1/vendor-sources/(sync|install|rollback|uninstall|sources)$","level":"admin"},
   {"method":"DELETE","path":"^/v1/vendor-sources/sources/[^/]+$","level":"admin"},
   {"method":"GET","path":"^/v1/hub/update$","level":"read"},
   {"method":"POST","path":"^/v1/hub/update/(check|apply)$","level":"admin"},

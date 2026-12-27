@@ -3,7 +3,7 @@
 /**
  * A model the account may use.
  */
-export type ModelInfo = { id: string, name: string, description: string | null, context_window: number | null, 
+export type ModelInfo = { image?: boolean, aliases?: Array<string>, id: string, name: string, description: string | null, context_window: number | null,
 /**
  * What a call costs relative to the vendor's base rate, for vendors that bill in
  * credits (CodeBuddy's "x0.69 credits").

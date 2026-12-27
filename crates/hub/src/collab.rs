@@ -105,17 +105,20 @@ pub struct CollabSetup {
 impl CollabSetup {
     /// The account's environment, plus what the project declares for an agent in a run
     /// worktree; the account's wins (docs/tasks/TOOLCHAIN.md §3.2).
-    async fn agent_env(&self, agent: &Agent) -> Result<Vec<(String, String)>, CoreError> {
+    async fn agent_env(
+        &self,
+        agent: &Agent,
+    ) -> Result<(Vec<(String, String)>, Option<String>), CoreError> {
         if crate::runtime::is_remote_agent(agent) {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), None));
         }
-        let account = self.accounts.agent_env(agent).await?;
+        let (account, login) = self.accounts.agent_env_with_login(agent).await?;
         let mut env = with_project_env(
             account,
             worktree_env(&self.worktrees, &agent.cwd, self.shims.as_deref()),
         );
         self.accounts.validate_agent_env(agent, &mut env).await?;
-        Ok(env)
+        Ok((env, login))
     }
 }
 
@@ -158,16 +161,13 @@ impl SessionSetup for CollabSetup {
     }
 
     async fn environment(&self, agent: &Agent) -> Result<Vec<(String, String)>, CoreError> {
-        self.agent_env(agent).await
+        Ok(self.agent_env(agent).await?.0)
     }
 
     async fn prepare(&self, agent: &Agent, mcp_supported: bool) -> Result<SessionExtras, CoreError> {
         let remote = crate::runtime::is_remote_agent(agent);
-        let agent_env = if remote {
-            // Remote nodes run their own local CLIs, logins, proxies and filesystem.
-            Vec::new()
-        } else {
-            let agent_env = self.agent_env(agent).await?;
+        let (mut agent_env, login) = self.agent_env(agent).await?;
+        if !remote {
             // An existing agent does not open a session on a CLI below its description's floor
             // either: the same gate `POST /v1/agents` puts on new ones, for agents made before it
             // (docs/research/multica.md §2.9). A CLI that has not answered its version starts as
@@ -186,8 +186,7 @@ impl SessionSetup for CollabSetup {
                 crossagents_drivers::process::check_proxy(&agent_env, None, policy).await?;
             }
             self.accounts.check_fingerprint(agent, &agent_env).await?;
-            agent_env
-        };
+        }
         let (permission, permissions) = self.permissions(agent).await;
         let has_mcp = mcp_supported && !self.mcp_command.is_empty();
         let (lessons, groups) = match self.orchestrator.get() {
@@ -229,6 +228,7 @@ impl SessionSetup for CollabSetup {
                 },
                 instructions: Some(instructions),
                 env: agent_env,
+                login,
                 permission,
                 permissions,
             });
@@ -246,7 +246,6 @@ impl SessionSetup for CollabSetup {
         // Also expose the scoped `/v1/me` session credentials to local agent shells so CLIs
         // without per-session MCP (e.g. `antigravity-native`) can launch hub-managed background
         // jobs via `crossagents exec --bg -- <cmd>`.
-        let mut agent_env = agent_env;
         if !remote {
             if !agent_env
                 .iter()
@@ -278,6 +277,7 @@ impl SessionSetup for CollabSetup {
             mcp_servers,
             instructions: Some(instructions),
             env: agent_env,
+            login,
             permission,
             permissions,
         })
@@ -423,6 +423,7 @@ impl AgentHost for HubHost {
             }
             template.config["account"] = account.into();
         }
+        self.runtime.validate_saved_model(&mut template).await?;
         // It remembers where it came from: the root template, and no task yet (the
         // orchestrator, which knows it, writes that).
         let mut config = template.config.clone();
@@ -477,6 +478,14 @@ impl AgentHost for HubHost {
                 self.runtime.plugins().names().join(", ")
             )));
         }
+        let mut agent = agent;
+        // Recruit targets have already been resolved for the policy check.
+        // A copied lead or inherited model is also a saved ID.
+        if agent.config.get("spawned_by_run").is_some() || agent.recruiter().is_some() {
+            self.runtime.validate_saved_model(&mut agent).await?;
+        } else {
+            self.runtime.select_new_model(&mut agent).await?;
+        }
         let chats = self.home.join("chats");
         let (name, name_source) = crate::identity::free_name_in(
             self.bus.store().as_ref(),
@@ -502,6 +511,60 @@ impl AgentHost for HubHost {
             })
             .await?;
         Ok(agent)
+    }
+
+    async fn recruit_model(
+        &self,
+        like: &Agent,
+        plugin: &str,
+        requested: &str,
+        available: &[String],
+        allow_alias: bool,
+    ) -> Result<Option<String>, CoreError> {
+        let overlay = (!crate::runtime::is_remote_agent(like))
+            .then(|| self.runtime.plugins().model_snapshot(plugin))
+            .flatten()
+            .and_then(|snapshot| snapshot.data.clone());
+        let Some(overlay) = overlay else {
+            return Ok(available
+                .iter()
+                .find(|m| m.eq_ignore_ascii_case(requested))
+                .cloned());
+        };
+        let listed = available.iter().any(|id| id == requested);
+        if !allow_alias && !listed {
+            return Ok(None);
+        }
+        // Prefer a different vendor only for a different vendor's model.
+        // A known ID or alias on this login must surface its denial.
+        let account =
+            crossagents_core::driver::model_account(like).filter(|_| plugin == like.plugin);
+        let scoped = account.is_some()
+            && (listed
+                || overlay
+                    .models()
+                    .iter()
+                    .any(|m| m.id == requested || m.aliases.iter().any(|a| a == requested)));
+        if available.is_empty() && !scoped {
+            return Ok(None);
+        }
+        let mut target = like.clone();
+        if plugin != like.plugin {
+            target.config = serde_json::json!({});
+            target.plugin = plugin.to_owned();
+            target.driver = None;
+        } else if let Some(config) = target.config.as_object_mut() {
+            if let Some(account) = account {
+                config.insert("account".into(), account.into());
+            }
+            config.remove("effort");
+        }
+        target.model = Some(requested.to_owned());
+        match self.runtime.select_new_model(&mut target).await {
+            Ok(()) => Ok(target.model.filter(|m| available.contains(m))),
+            Err(CoreError::Conflict(_)) if !scoped => Ok(None),
+            Err(err) => Err(err),
+        }
     }
 
     async fn available_models_on(
@@ -535,6 +598,45 @@ impl AgentHost for HubHost {
         };
         if !driver.installed() {
             return Ok(Vec::new());
+        }
+        if let Some(snapshot) = self
+            .runtime
+            .plugins()
+            .model_snapshot(plugin)
+            .filter(|s| s.data.is_some())
+        {
+            if self.accounts.manages(plugin)
+                && !self
+                    .bus
+                    .store()
+                    .list_accounts()
+                    .await?
+                    .iter()
+                    .any(|a| a.provider == plugin)
+            {
+                return Ok(Vec::new());
+            }
+            let version = driver
+                .cli_status()
+                .await
+                .and_then(|status| status.located?.version);
+            if self
+                .runtime
+                .plugins()
+                .config(plugin)
+                .is_some_and(|cfg| cfg.too_old(version.as_deref()))
+            {
+                return Ok(Vec::new());
+            }
+            let (_, offered) = crate::models::Catalog {
+                driver: driver.as_ref(),
+                accounts: &self.accounts,
+                snapshot: &snapshot,
+                choice: &self.models,
+            }
+            .aggregate()
+            .await?;
+            return Ok(offered);
         }
         // A plugin without accounts (an ACP agent) runs whatever it lists.
         if !self.accounts.manages(plugin) {
@@ -588,6 +690,36 @@ impl AgentHost for HubHost {
 
     fn denied_name_words(&self) -> Vec<String> {
         crate::identity::denied_words(self.runtime.plugins())
+    }
+
+    async fn validate_template(&self, id: AgentId) -> Result<(), CoreError> {
+        self.runtime.validate_template(id).await
+    }
+
+    async fn validate_reopen(&self, agent: &Agent) -> Result<(), CoreError> {
+        self.runtime.validate_saved_model(&mut agent.clone()).await
+    }
+
+    fn model_revision(&self, agent: &Agent) -> Option<String> {
+        self.runtime.model_revision(agent)
+    }
+
+    async fn set_resolved_model(
+        &self,
+        agent: AgentId,
+        model: String,
+        revision: Option<String>,
+    ) -> Result<Agent, CoreError> {
+        self.runtime
+            .set_model_checked(
+                &AgentKey::Id(agent),
+                crate::runtime::ModelChange::Resolved {
+                    id: model,
+                    revision,
+                },
+                None,
+            )
+            .await
     }
 
     async fn set_model(&self, agent: AgentId, model: Option<String>) -> Result<Agent, CoreError> {

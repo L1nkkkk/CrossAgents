@@ -202,16 +202,18 @@ impl AntigravityAccounts {
 
     /// Whether the CLI is signed in, and what it lists. Signed out is the CLI saying so:
     /// `agy models` answers `Please sign in to view available models.`
-    async fn probe(&self, account: &Account) -> (bool, Vec<ModelInfo>, Option<String>) {
+    async fn probe(&self, account: &Account) -> (Option<bool>, Vec<ModelInfo>, Option<String>) {
         let (stdout, stderr) = match self.run(account, &["models"]).await {
             Ok(answer) => answer,
-            Err(err) => return (false, Vec::new(), Some(err)),
+            Err(err) => return (None, Vec::new(), Some(err)),
         };
         let text = format!("{stdout}\n{stderr}");
         let signed_out = text.to_ascii_lowercase().contains("sign in");
         let models: Vec<ModelInfo> = parse_models(&stdout)
             .into_iter()
             .map(|id| ModelInfo {
+                image: None,
+                aliases: None,
                 context_window: crossagents_drivers::antigravity_native::context_window_for(Some(
                     &id,
                 )),
@@ -236,7 +238,11 @@ impl AntigravityAccounts {
                 .is_empty()
                 .then(|| format!("Antigravity did not return a model list: {}", text.trim()))
         });
-        (!signed_out && !models.is_empty(), models, note)
+        (
+            (signed_out || !models.is_empty()).then_some(!signed_out),
+            models,
+            note,
+        )
     }
 
     async fn report(&self, account: &Account, command: &str) -> Result<Value, String> {
@@ -320,8 +326,10 @@ impl AccountProvider for AntigravityAccounts {
         {
             return status.clone();
         }
-        let (logged_in, _, note) = self.probe(account).await;
+        let (login, _, note) = self.probe(account).await;
+        let logged_in = login == Some(true);
         let mut status = AccountStatus {
+            login_unknown: login.is_none(),
             logged_in,
             auth_mode: logged_in.then(|| "google".to_owned()),
             // The credential is in the keyring and the CLI never prints the address.
@@ -365,6 +373,11 @@ impl AccountProvider for AntigravityAccounts {
     }
 
     async fn models(&self, account: &Account) -> Vec<ModelInfo> {
+        self.discover_models(account).await.models
+    }
+
+    async fn discover_models(&self, account: &Account) -> crossagents_core::AccountModels {
+        use crossagents_core::AccountModels;
         // Model discovery never runs headless /usage or /credits reports. Concurrent
         // pickers share a query, scoped to the account and its proxy configuration.
         let mut cache = self.model_cache.lock().await;
@@ -373,18 +386,47 @@ impl AccountProvider for AntigravityAccounts {
             && *cached_key == key
             && at.elapsed() < LIVE_TTL
         {
-            return models.clone();
+            return AccountModels::new(models.clone(), true);
         }
-        let (_, models, _) = self.probe(account).await;
-        if !models.is_empty() {
+        let started = Utc::now();
+        let (logged_in, models, _) = self.probe(account).await;
+        if let Some(login) = logged_in
+            && key == self.cache_key(account)
+        {
+            // agy uses one machine keyring. Quota and model requests can carry
+            // different egress settings, so evict a contradictory status even
+            // across those keys. Never reuse its contents for another key.
+            let mut live = self.live.lock().unwrap();
+            if live
+                .as_ref()
+                .is_some_and(|(_, _, status)| status.login_unknown || status.logged_in != login)
+            {
+                *live = None;
+            }
+        }
+        if logged_in == Some(false) {
+            *cache = None;
+            return AccountModels {
+                logged_in,
+                ..Default::default()
+            };
+        }
+        if logged_in == Some(true) {
             *cache = Some((Instant::now(), key, models.clone()));
-            return models;
+            return AccountModels {
+                models,
+                known: true,
+                logged_in,
+                probe_started: Some(started),
+            };
         }
-        // The description's list stands in when the CLI listed nothing (signed out).
+        // Only inconclusive failures can show the description's fallback.
         let models = self
             .models
             .iter()
             .map(|id| ModelInfo {
+                image: None,
+                aliases: None,
                 name: id.clone(),
                 id: id.clone(),
                 description: None,
@@ -393,8 +435,7 @@ impl AccountProvider for AntigravityAccounts {
                 efforts: None,
             })
             .collect::<Vec<_>>();
-        *cache = Some((Instant::now(), key, models.clone()));
-        models
+        AccountModels::new(models, false)
     }
 
     /// `<crossagents> agy-login --command <agy> --port <n>`: the helper serves the page the
@@ -665,6 +706,7 @@ else process.exit(1);
         let accounts = AntigravityAccounts::new(Some(cli), None, Vec::new());
         let status = accounts.status(&account(home.path())).await;
         assert!(!status.logged_in);
+        assert!(!status.login_unknown);
         assert!(status.auth_mode.is_none());
         assert_eq!(status.note.as_deref(), Some(SIGN_IN_NOTE));
         assert!(accounts.models(&account(home.path())).await.is_empty());
@@ -754,6 +796,7 @@ else process.exit(1);
         let home = tempfile::tempdir().unwrap();
         let status = accounts.status(&account(home.path())).await;
         assert!(!status.logged_in);
+        assert!(status.login_unknown);
         assert_eq!(status.note.as_deref(), Some("Error: network unavailable"));
     }
 
@@ -912,6 +955,7 @@ console.log('gemini-3.8-flash-high');
     #[test]
     fn parses_real_printmode_command_data_envelope() {
         let mut status = AccountStatus {
+            login_unknown: false,
             logged_in: true,
             auth_mode: Some("google".into()),
             email: None,

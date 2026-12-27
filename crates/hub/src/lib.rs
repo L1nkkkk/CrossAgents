@@ -126,6 +126,14 @@ impl RunningHub {
 /// Starts the hub: takes the single-instance lock, opens the store, binds the API and
 /// writes `hub.json`. Returns once the hub is accepting connections.
 pub async fn start(config: HubConfig) -> Result<RunningHub> {
+    let vendor_sources = vendor_source::VendorSources::load(config.paths.home.clone());
+    start_with_sources(config, vendor_sources).await
+}
+
+pub(crate) async fn start_with_sources(
+    config: HubConfig,
+    vendor_sources: vendor_source::VendorSources,
+) -> Result<RunningHub> {
     let paths = config.paths.clone();
     std::fs::create_dir_all(&paths.home)
         .with_context(|| format!("cannot create {}", paths.home.display()))?;
@@ -187,15 +195,22 @@ pub async fn start(config: HubConfig) -> Result<RunningHub> {
             vendor.to_owned(),
         ])
     };
-    let plugin_trust = Arc::new(plugin_trust::PluginTrust::load(
+    let plugin_trust = Arc::new(plugin_trust::PluginTrust::with_official(
         paths.home.clone(),
         config.plugins.clone(),
+        vendor_sources.official_store(),
     ));
-    let (trusted_dir_plugins, plugin_warnings) = plugin_trust.scan();
+    let (trusted_dir_plugins, mut plugin_warnings) = plugin_trust.initial_scan();
+    let plugins = PluginRegistry::from_sources(&config.plugins, &trusted_dir_plugins);
+    plugin_trust.models.reload(
+        &plugin_trust,
+        &plugins,
+        &trusted_dir_plugins,
+        &mut plugin_warnings,
+    );
     for warning in &plugin_warnings {
         tracing::warn!("skipping plugin: {warning}");
     }
-    let plugins = PluginRegistry::from_sources(&config.plugins, &trusted_dir_plugins);
     let mut vendor_overrides = std::collections::BTreeMap::new();
     if let Some(url) = &config.codex_usage_url {
         vendor_overrides.insert("codex.usage_url".to_owned(), url.clone());
@@ -253,8 +268,10 @@ pub async fn start(config: HubConfig) -> Result<RunningHub> {
         store.clone(),
     ));
     remote_nodes.hydrate_snapshots().await;
+    let model_choice = Arc::new(models::ModelChoice::load(paths.models()));
     let runtime = Arc::new(
         Runtime::new(bus.clone(), plugins)
+            .with_model_catalog(accounts.clone(), model_choice.clone())
             .with_remote_nodes(remote_nodes.clone())
             .with_cli_runs(cli_runs.clone())
             .with_setup(setup.clone())
@@ -267,11 +284,12 @@ pub async fn start(config: HubConfig) -> Result<RunningHub> {
     // reports it once it answers and never waits for a subprocess (docs/DESIGN.md §9.3).
     // Asking again later (an install, `POST /v1/plugins/refresh`) goes through `Refresher`,
     // which also says `plugin.changed` when a probe ends.
-    for driver in runtime.plugins().defaults() {
-        tokio::spawn(async move { driver.probe_cli().await });
+    if config.probe_defaults {
+        for driver in runtime.plugins().defaults() {
+            tokio::spawn(async move { driver.probe_cli().await });
+        }
     }
     let refresher = Arc::new(refresh::Refresher::new());
-    let model_choice = Arc::new(models::ModelChoice::load(paths.models()));
     // Agents from before names were for people get a name and (chats) a title.
     if let Err(err) = identity::fix_up(
         store.as_ref(),
@@ -487,7 +505,7 @@ pub async fn start(config: HubConfig) -> Result<RunningHub> {
         installer: Arc::new(install::Installer::new()),
         refresher,
         plugin_trust,
-        vendor_sources: Arc::new(vendor_source::VendorSources::load(paths.home.clone())),
+        vendor_sources: Arc::new(vendor_sources),
         hub_updater: Arc::new(hub_update::HubUpdater::new(
             paths.home.clone(),
             bus.clone(),

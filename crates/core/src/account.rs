@@ -206,6 +206,11 @@ pub struct Credits {
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(default)]
 pub struct AccountStatus {
+    /// Internal provenance for probes that failed before learning login state.
+    /// A provider reporting logged_in=false otherwise confirms sign-out.
+    #[serde(skip)]
+    #[cfg_attr(feature = "ts", ts(skip))]
+    pub login_unknown: bool,
     pub logged_in: bool,
     /// e.g. `chatgpt` or `api_key`.
     pub auth_mode: Option<String>,
@@ -304,9 +309,15 @@ pub struct RequestUsage {
 }
 
 /// A model the account may use.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct ModelInfo {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub image: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub aliases: Option<Vec<String>>,
     pub id: String,
     #[serde(default)]
     pub name: String,
@@ -447,6 +458,33 @@ pub struct QuotaPolicy {
     pub group_name_families: &'static [&'static str],
 }
 
+/// A model query may establish login state even when it cannot list models.
+/// In particular, a signed-out response is distinct from a successful empty list.
+#[derive(Default)]
+pub struct AccountModels {
+    pub models: Vec<ModelInfo>,
+    pub known: bool,
+    pub logged_in: Option<bool>,
+    /// Start of the actual authoritative picker query, never the time its
+    /// cache was read. Disk or fallback data cannot lift a recorded refusal.
+    pub probe_started: Option<DateTime<Utc>>,
+}
+
+impl AccountModels {
+    pub fn new(models: Vec<ModelInfo>, known: bool) -> Self {
+        Self {
+            models,
+            known,
+            ..Self::default()
+        }
+    }
+
+    pub fn probed_at(mut self, started: DateTime<Utc>) -> Self {
+        self.probe_started = self.known.then_some(started);
+        self
+    }
+}
+
 /// One vendor's accounts (docs/tasks/M5.md §3).
 #[async_trait]
 pub trait AccountProvider: Send + Sync {
@@ -535,8 +573,49 @@ pub trait AccountProvider: Send + Sync {
     async fn usage_sessions(&self, account: &Account) -> Result<Vec<SessionUsage>, CoreError> {
         self.sessions(account).await
     }
+    /// A login file whose replacement invalidates model discovery even when
+    /// the Account is unchanged. Consumers inspect metadata only.
+    fn model_login_file(&self, account: &Account) -> Option<PathBuf> {
+        self.import_source()
+            .map(|source| account.home.join(source.file))
+    }
+    /// Absence invalidates the previous login. An I/O error is inconclusive.
+    fn model_login_stamp(
+        &self,
+        account: &Account,
+    ) -> std::io::Result<Option<(std::time::SystemTime, u64)>> {
+        let Some(file) = self.model_login_file(account) else {
+            return Ok(None);
+        };
+        match file.metadata() {
+            Ok(m) => Ok(Some((m.modified()?, m.len()))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+    /// When sign-in can be checked locally, scope it to this home even
+    /// before the first quota read or after credentials have changed.
+    fn local_login(&self, _account: &Account) -> Option<bool> {
+        None
+    }
     /// Models this account may use, best first. Empty if unknown.
     async fn models(&self, account: &Account) -> Vec<ModelInfo>;
+
+    /// Models plus whether this is an authoritative login response. An
+    /// unreported list and a static fallback never authorize or deny a model.
+    async fn discover_models(&self, account: &Account) -> AccountModels {
+        // Providers with caches must override this and retain the original
+        // probe time (or leave it unknown).
+        let started = Utc::now();
+        let models = self.models(account).await;
+        let known = !models.is_empty();
+        AccountModels::new(models, known).probed_at(started)
+    }
+    /// Re-probe after a catalog publication, preserving this login's evidence.
+    async fn refresh_models(&self, account: &Account) -> AccountModels {
+        self.forget_status(account);
+        self.discover_models(account).await
+    }
     /// The command that logs this account in (interactive, usually opens a browser).
     async fn login_command(&self, account: &Account) -> LoginCommand;
     /// If set, the hub opens this exact HTTPS host on the execution machine. The login

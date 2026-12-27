@@ -7,7 +7,9 @@ use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, SystemTime};
+
+use crate::account_probe::{Probe, ProbeCache};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -27,14 +29,12 @@ const LIVE_TTL: Duration = Duration::from_secs(300);
 const RETRY_TTL: Duration = Duration::from_secs(60);
 
 type ScanEntry = (SystemTime, u64, Option<SessionUsage>);
-/// A status read, with when and the models listed alongside.
-type LiveEntry = (Instant, AccountStatus, Vec<ModelInfo>);
 
 pub struct ClaudeAccounts {
     /// The Claude Code program name or path, resolved on demand where the description says
     /// to look for it.
     program: String,
-    live: Mutex<HashMap<PathBuf, LiveEntry>>,
+    live: ProbeCache,
     scanned: Mutex<HashMap<PathBuf, ScanEntry>>,
 }
 
@@ -48,7 +48,7 @@ impl ClaudeAccounts {
     pub fn new(program: impl Into<String>) -> Self {
         Self {
             program: program.into(),
-            live: Mutex::default(),
+            live: ProbeCache::default(),
             scanned: Mutex::default(),
         }
     }
@@ -74,8 +74,34 @@ impl ClaudeAccounts {
         )]
     }
 
+    async fn snapshot(&self, account: &Account) -> Probe {
+        let mut slot = self.live.slot(account).await;
+        let ttl = if slot.previous().is_some_and(|p| has_quota(&p.status)) {
+            LIVE_TTL
+        } else {
+            RETRY_TTL
+        };
+        if let Some(cached) = slot.recent(ttl) {
+            return cached;
+        }
+        let started = Utc::now();
+        let (mut status, models) = self.read_status(account).await;
+        // Keep the last quota on refusal, without turning its old picker
+        // into evidence from this read.
+        if status.logged_in && !has_quota(&status)
+            && let Some(last) = slot.previous().filter(|p| has_quota(&p.status))
+        {
+            status = AccountStatus {
+                note: status.note.map(|n| format!("{n}; showing the last reading")),
+                ..last.status.clone()
+            };
+        }
+        slot.store(started, (status, models))
+    }
+
     async fn read_status(&self, account: &Account) -> (AccountStatus, Vec<ModelInfo>) {
         let mut status = AccountStatus {
+            login_unknown: true,
             logged_in: false,
             auth_mode: None,
             email: None,
@@ -97,6 +123,7 @@ impl ClaudeAccounts {
             return (status, Vec::new());
         };
         let text = |key: &str| auth.get(key).and_then(Value::as_str);
+        status.login_unknown = !auth.get("loggedIn").is_some_and(Value::is_boolean);
         status.logged_in = auth.get("loggedIn").and_then(Value::as_bool) == Some(true);
         status.auth_mode = text("authMethod")
             .filter(|m| *m != "none")
@@ -143,6 +170,8 @@ fn models_of(init: &Value) -> Vec<ModelInfo> {
         .filter_map(|m| {
             let id = m.get("value")?.as_str()?.to_owned();
             Some(ModelInfo {
+                image: None,
+                aliases: None,
                 name: m
                     .get("displayName")
                     .and_then(Value::as_str)
@@ -350,38 +379,7 @@ impl AccountProvider for ClaudeAccounts {
     }
 
     async fn status(&self, account: &Account) -> AccountStatus {
-        if let Some((at, status, _)) = self.live.lock().unwrap().get(&account.home)
-            && at.elapsed()
-                < if has_quota(status) {
-                    LIVE_TTL
-                } else {
-                    RETRY_TTL
-                }
-        {
-            return status.clone();
-        }
-        let (mut status, mut models) = self.read_status(account).await;
-        let mut live = self.live.lock().unwrap();
-        // A refused read keeps the last quota seen, with its time, rather than blanking it.
-        if status.logged_in
-            && !has_quota(&status)
-            && let Some((_, last, last_models)) = live.get(&account.home)
-            && has_quota(last)
-        {
-            let note = status.note.take();
-            status = AccountStatus {
-                note: note.map(|n| format!("{n}; showing the last reading")),
-                ..last.clone()
-            };
-            if models.is_empty() {
-                models = last_models.clone();
-            }
-        }
-        live.insert(
-            account.home.clone(),
-            (Instant::now(), status.clone(), models),
-        );
-        status
+        self.snapshot(account).await.status
     }
 
     async fn sessions(&self, account: &Account) -> Result<Vec<SessionUsage>, CoreError> {
@@ -424,15 +422,11 @@ impl AccountProvider for ClaudeAccounts {
 
     /// The models Claude Code listed when the status was last read.
     async fn models(&self, account: &Account) -> Vec<ModelInfo> {
-        if !self.live.lock().unwrap().contains_key(&account.home) {
-            self.status(account).await;
-        }
-        self.live
-            .lock()
-            .unwrap()
-            .get(&account.home)
-            .map(|(_, _, models)| models.clone())
-            .unwrap_or_default()
+        self.discover_models(account).await.models
+    }
+
+    async fn discover_models(&self, account: &Account) -> crossagents_core::AccountModels {
+        self.snapshot(account).await.discovery()
     }
 
     async fn login_command(&self, account: &Account) -> LoginCommand {
@@ -453,7 +447,7 @@ impl AccountProvider for ClaudeAccounts {
     }
 
     fn forget_status(&self, account: &Account) {
-        self.live.lock().unwrap().remove(&account.home);
+        self.live.forget(account);
     }
 
     async fn agent_env(&self, account: &Account) -> Vec<(String, String)> {

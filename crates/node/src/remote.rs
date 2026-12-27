@@ -52,6 +52,10 @@ pub trait DriverInfo: Send + Sync {
     fn kind(&self) -> DriverKind;
     fn capabilities(&self) -> Capabilities;
     fn models(&self) -> Vec<String>;
+    /// Actual discovery for the driver’s default login, excluding static fallback lists.
+    fn discovered_models(&self) -> Vec<crossagents_core::ModelInfo> {
+        Vec::new()
+    }
     fn model_efforts(&self, _model: &str) -> Option<Vec<String>> {
         None
     }
@@ -100,6 +104,10 @@ impl DriverInfo for LocalDriverInfo {
 
     fn models(&self) -> Vec<String> {
         self.driver.models()
+    }
+
+    fn discovered_models(&self) -> Vec<crossagents_core::ModelInfo> {
+        self.driver.discovered_models()
     }
 
     fn model_efforts(&self, model: &str) -> Option<Vec<String>> {
@@ -972,6 +980,10 @@ impl Driver for RemoteDriver {
         self.info.models()
     }
 
+    fn discovered_models(&self) -> Vec<crossagents_core::ModelInfo> {
+        self.info.discovered_models()
+    }
+
     fn model_efforts(&self, model: &str) -> Option<Vec<String>> {
         self.info.model_efforts(model)
     }
@@ -1301,6 +1313,48 @@ impl DriverSession for RemoteSession {
 
     async fn set_model(&self, model: Option<&str>, effort: Option<&str>) -> Result<(), CoreError> {
         self.call(Op::SetModel {
+            restore: false,
+            exact: false,
+            session: self.session(),
+            model: model.map(str::to_owned),
+            effort: effort.map(str::to_owned),
+        })
+        .await
+        .map(|_| ())
+    }
+
+    async fn default_model(&self) -> Result<String, CoreError> {
+        match self
+            .call(Op::DefaultModel {
+                session: self.session(),
+            })
+            .await?
+        {
+            WireReply::Model { id } => Ok(id),
+            other => Err(unexpected("a default model", &other)),
+        }
+    }
+
+    async fn restore_model_exact(&self) -> Result<(), CoreError> {
+        self.call(Op::SetModel {
+            exact: true,
+            restore: true,
+            session: self.session(),
+            model: None,
+            effort: None,
+        })
+        .await
+        .map(|_| ())
+    }
+
+    async fn set_model_exact(
+        &self,
+        model: Option<&str>,
+        effort: Option<&str>,
+    ) -> Result<(), CoreError> {
+        self.call(Op::SetModel {
+            restore: false,
+            exact: true,
             session: self.session(),
             model: model.map(str::to_owned),
             effort: effort.map(str::to_owned),

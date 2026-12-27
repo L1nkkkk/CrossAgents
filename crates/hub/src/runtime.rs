@@ -7,9 +7,11 @@ use dispatch::run_turns;
 mod node_restart;
 mod notices;
 mod recovery;
+mod session_model;
 use notices::NoticeState;
 #[cfg(test)]
 use notices::compose_notices;
+use session_model::{CodexDefault, SessionModel};
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -73,6 +75,8 @@ pub trait SessionSetup: Send + Sync {
 
 #[derive(Default, Clone)]
 pub struct SessionExtras {
+    /// Login that supplied this session's environment, including implicit logins.
+    pub login: Option<String>,
     pub mcp_servers: Vec<McpServerSpec>,
     pub instructions: Option<String>,
     /// Extra environment for the agent process (e.g. its account's home).
@@ -88,11 +92,55 @@ struct Live {
     session: Arc<dyn DriverSession>,
     inbox: Arc<Inbox>,
     control: mpsc::UnboundedSender<Control>,
-    /// What the session's agent declared it takes as files (ACP `promptCapabilities`);
-    /// `None` when only its driver's static answer is known.
+    /// Negotiated transport limits, falling back to the driver's declaration.
     attachments: Option<AttachmentSupport>,
+    /// Last committed next-turn permission for transcript reads. The model
+    /// lock also serializes delivery with ACP controls waiting for a prompt.
+    committed_image: AtomicBool,
+    model: Mutex<SessionModel>,
     /// The driver can hand a message to the running turn (`DriverSession::steer`).
     steer: bool,
+    /// Codex targets steers by turn ID and can share a process across threads.
+    codex: bool,
+    /// A hosted thread may be silent when the next hub takes over.
+    codex_turn_file: Option<PathBuf>,
+}
+
+impl Live {
+    fn attachments_for(&self, image: bool) -> Option<AttachmentSupport> {
+        let mut support = self.attachments?;
+        support.image &= image;
+        Some(support)
+    }
+
+    async fn attachment_support(&self, steer: bool) -> Option<AttachmentSupport> {
+        let model = self.model.lock().await;
+        let running = if steer && self.steer && self.codex {
+            *self.inbox.running.lock().unwrap()
+        } else {
+            None
+        };
+        self.attachments_for(model.image_for(running))
+    }
+
+    async fn check_images(
+        &self,
+        files: &[crossagents_core::Attachment],
+        steer: bool,
+    ) -> Result<(), CoreError> {
+        if let Some(file) = files.iter().find(|file| file.is_image())
+            && !self
+                .attachment_support(steer)
+                .await
+                .is_some_and(|s| s.image)
+        {
+            return Err(CoreError::Conflict(format!(
+                "{}：目标轮次不支持图片，请重新选择模型",
+                file.name
+            )));
+        }
+        Ok(())
+    }
 }
 
 /// What became of a message handed to an agent.
@@ -279,7 +327,12 @@ struct Inbox {
     /// A turn is running.
     // The next turn must not start until the prior interrupt RPC has returned.
     interrupt: Mutex<()>,
+    /// An image steer and dequeue must agree on the running message.
+    image_steer: Mutex<()>,
     cancelled: AtomicBool,
+    /// From dequeue until the driver acknowledges start (or the prompt fails).
+    /// The hub's earlier TurnStarted commit alone does not bind the driver model.
+    dispatching: AtomicBool,
     busy: AtomicBool,
     closed: AtomicBool,
     notify: Notify,
@@ -357,10 +410,12 @@ impl Inbox {
         };
         waiting.remove(index);
         self.from_person.lock().unwrap().remove(&id);
+        self.notify.notify_one();
         true
     }
 
     fn finish_turn(&self) {
+        self.dispatching.store(false, Ordering::Release);
         if let Some(id) = self.running.lock().unwrap().take() {
             self.from_person.lock().unwrap().remove(&id);
         }
@@ -421,13 +476,17 @@ impl Inbox {
 
     /// Pops the next message and marks a turn running, under the queue's lock: a closing
     /// [`Self::close_if_idle`] sees the message still queued, or the turn running, never
-    /// neither. `None` when closed or nothing is waiting.
-    fn pop_turn(&self) -> Option<(MessageId, Prompt)> {
+    /// neither. Leave an incompatible recovered image in place until the
+    /// user changes the model or withdraws the original message.
+    fn pop_turn(&self, images: bool) -> Option<(MessageId, Prompt)> {
         let mut waiting = self.waiting.lock().unwrap();
-        if self.closed.load(Ordering::SeqCst) {
+        if self.closed.load(Ordering::SeqCst)
+            || (!images && waiting.front()?.1.attachments.iter().any(|a| a.is_image()))
+        {
             return None;
         }
         let message = waiting.pop_front()?;
+        self.dispatching.store(true, Ordering::Release);
         self.cancelled.store(false, Ordering::Release);
         self.busy.store(true, Ordering::SeqCst);
         *self.running.lock().unwrap() = Some(message.0);
@@ -489,6 +548,21 @@ struct AgentUnit {
 
 type LiveMap = Arc<Mutex<HashMap<AgentId, Arc<Live>>>>;
 
+pub(crate) enum ModelChange {
+    Requested(Option<String>),
+    Resolved {
+        id: String,
+        revision: Option<String>,
+    },
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum ModelInput {
+    Requested,
+    Saved,
+    Resolved,
+}
+
 /// The agent config key that says its next session starts fresh ([`Runtime::renew`]). Unlike
 /// [`crossagents_core::CONTEXT_LOST`] it is not a warning: starting a round is not a loss.
 const NEW_SESSION: &str = "new_session";
@@ -498,6 +572,10 @@ pub struct Runtime {
     bus: Arc<EventBus>,
     plugins: PluginRegistry,
     setup: Option<Arc<dyn SessionSetup>>,
+    catalog: Option<(
+        Arc<crate::accounts::Accounts>,
+        Arc<crate::models::ModelChoice>,
+    )>,
     /// The CrossAgents home, for what a session reads from it as it starts (an extension's
     /// stream rules). `None` when the runtime was built without one: then only the
     /// project's own rules are read.
@@ -528,12 +606,7 @@ pub struct Runtime {
 }
 
 /// Whether `agent` executes on a remote node rather than the hub's built-in local node.
-pub fn is_remote_agent(agent: &Agent) -> bool {
-    matches!(
-        agent.node.as_deref().map(str::trim),
-        Some(n) if !n.is_empty() && !n.eq_ignore_ascii_case(crate::builtin_node::LOCAL)
-    )
-}
+pub use crossagents_orchestrator::approval::is_remote_agent;
 
 /// Messages to an agent's event forwarder, kept in order with the session's own events.
 enum Control {
@@ -586,6 +659,7 @@ impl Runtime {
             bus,
             plugins,
             setup: None,
+            catalog: None,
             home: None,
             live: LiveMap::default(),
             units: Arc::new(Mutex::default()),
@@ -860,54 +934,68 @@ impl Runtime {
         {
             capabilities.move_cwd = move_cwd;
         }
-        let declared = self
-            .live
-            .lock()
-            .await
-            .get(&agent.id)
-            .and_then(|live| live.attachments);
-        if let Some(declared) = declared {
-            capabilities.attachments = Some(declared);
+        let live = self.live.lock().await.get(&agent.id).cloned();
+        if let Some(live) = live {
+            capabilities.attachments =
+                live.attachments_for(live.committed_image.load(Ordering::Acquire));
+        } else if let Some(support) = &mut capabilities.attachments {
+            // A read must never open a session to negotiate transport (ACP).
+            // A stale saved choice cannot confer image permission either.
+            support.image &= self.preview_images(agent).await.unwrap_or(false);
         }
         Some(capabilities)
     }
 
-    /// What the agent takes as files now: its live session's declaration, else its
-    /// driver's static answer. `None`: not known until the agent starts. Upstreams refuse
-    /// the kinds it does not take instead of passing a reference the agent cannot use.
-    /// Starting an agent whose answer is still unknown (an ACP agent) is what a message
-    /// with files would do anyway.
+    async fn preview_images(&self, agent: &Agent) -> Result<bool, CoreError> {
+        let mut pending = agent.clone();
+        let effort = effort_of(agent);
+        if self.bind_codex_reset(&mut pending).await? {
+            return self
+                .select_codex_default(&mut pending, effort.as_deref(), CodexDefault::Saved, None)
+                .await;
+        }
+        Ok(self
+            .select_model(&mut pending, effort.as_deref(), ModelInput::Saved)
+            .await?
+            .unwrap_or(true))
+    }
+
+    /// Support for an ordinary send, negotiating ACP if necessary.
     pub async fn attachment_support(
         &self,
         agent: &Agent,
     ) -> Result<Option<AttachmentSupport>, CoreError> {
-        // Agents outside the hub read the files themselves, by path.
+        self.upload_support(agent, false).await
+    }
+
+    pub(crate) async fn upload_support(
+        &self,
+        agent: &Agent,
+        steer: bool,
+    ) -> Result<Option<AttachmentSupport>, CoreError> {
         if agent.plugin == EXTERNAL_PLUGIN {
             return Ok(Some(AttachmentSupport::ALL));
         }
-        let declared = self
-            .live
-            .lock()
-            .await
-            .get(&agent.id)
-            .and_then(|live| live.attachments);
-        if declared.is_some() {
-            return Ok(declared);
+        let live = self.live.lock().await.get(&agent.id).cloned();
+        if let Some(live) = live {
+            return Ok(live.attachment_support(steer).await);
         }
         let Ok(resolved) = self.resolve_driver(agent).await else {
             return Ok(None);
         };
-        if let Some(support) = resolved.driver.capabilities().attachments {
-            return Ok(Some(support));
+        if let Some(mut declared) = resolved.driver.capabilities().attachments {
+            let mut pending = agent.clone();
+            declared.image &= self
+                .select_launch_model(&mut pending, effort_of(agent).as_deref())
+                .await?
+                .unwrap_or(true);
+            return Ok(Some(declared));
         }
-        // An ACP agent declares its kinds at `initialize`, once its session starts.
         self.start(&AgentKey::Id(agent.id)).await?;
-        Ok(self
-            .live
-            .lock()
-            .await
-            .get(&agent.id)
-            .and_then(|live| live.attachments))
+        let Some(live) = self.live.lock().await.get(&agent.id).cloned() else {
+            return Ok(None);
+        };
+        Ok(live.attachment_support(steer).await)
     }
 
     /// Starts the agent's session if it is not running. Idempotent.
@@ -951,7 +1039,7 @@ impl Runtime {
     /// session that cannot be resumed is an error instead of a new one: the agent was moved
     /// to work with its conversation (docs/tasks/S1.md §3.1).
     async fn open(&self, agent: &Agent, carry: bool) -> Result<(), CoreError> {
-        let agent = agent.clone();
+        let mut agent = agent.clone();
         // Guardrail: never silently degrade an explicit account binding on an older remote node
         // that does not advertise local account resolution & egress enforcement.
         if let Some(node) = agent
@@ -1001,8 +1089,23 @@ impl Runtime {
             Err(err) => return Err(err),
         };
 
-        if let Some(allowed) = self.model_levels(&agent, resolved.driver.as_ref()).await?
-            && let Some(effort) = effort_of(&agent)
+        let effort = effort_of(&agent);
+        let model_image = self
+            .select_launch_model(&mut agent, effort.as_deref())
+            .await?;
+        // An old session can outlive a cleared launch preference. Never give
+        // its marker to a new default session, even on a resumed thread.
+        let old_marker = agent.config[crossagents_core::driver::VERIFIED_MODEL].is_object();
+        if model_image.is_none() && old_marker {
+            agent
+                .config
+                .as_object_mut()
+                .unwrap()
+                .remove(crossagents_core::driver::VERIFIED_MODEL);
+        }
+        if model_image.is_none()
+            && let Some(allowed) = self.model_levels(&agent, resolved.driver.as_ref()).await?
+            && let Some(effort) = effort
             && !allowed.iter().any(|a| a.eq_ignore_ascii_case(&effort))
         {
             return Err(CoreError::Unsupported(format!(
@@ -1110,6 +1213,18 @@ impl Runtime {
             }
         };
 
+        // The restrictions at OPEN belong to this session, not to the older
+        // selection or to whatever catalog is current when a new hub adopts it.
+        let model = SessionModel::new(&agent, extras.login, model_image.unwrap_or(true));
+        if !model.remote && (old_marker || model.login != crate::accounts::account_of(&agent)) {
+            let marker = model.marker(&agent, session.session_id());
+            if let Err(err) = self.store().record_session_model(agent.id, &marker).await {
+                session.shutdown().await;
+                set_status(&self.bus, agent.id, AgentStatus::Error).await;
+                return Err(err);
+            }
+        }
+
         // Only now that the new session is up: a start that failed says it again next time.
         // Both marks are cleared once the new session is up. A renewed session (a round the lead
         // chose to start) is not a loss of context: its handoff is in the kickoff, so no warning.
@@ -1145,7 +1260,9 @@ impl Runtime {
             },
             diff_dir,
             None,
-            resolved.driver.capabilities().steer,
+            resolved.driver.kind(),
+            resolved.driver.capabilities(),
+            model,
         )
         .await;
         set_status(&self.bus, agent.id, AgentStatus::Idle).await;
@@ -1174,11 +1291,17 @@ impl Runtime {
                 agent.name
             )));
         }
+        // A move resumes in a new process. Validate before tearing down
+        // the original session. In-place reuse keeps the original binding.
+        if carry && (agent.cwd != dir || !self.is_live(agent.id).await) {
+            self.validate_saved_model(&mut agent.clone()).await?;
+        }
         let live = {
             let mut live = self.live.lock().await;
             match live.get(&agent.id) {
                 Some(l) => match l.inbox.busy_with(&agent.name) {
                     Some(why) => return Err(CoreError::Busy(why)),
+                    None if carry && agent.cwd == dir => return Ok(agent),
                     None => live.remove(&agent.id),
                 },
                 None => None,
@@ -1517,7 +1640,9 @@ impl Runtime {
         channels: Channels,
         diff_dir: Option<PathBuf>,
         adopted: Option<MessageId>,
-        steer: bool,
+        kind: crossagents_core::DriverKind,
+        capabilities: Capabilities,
+        mut model: SessionModel,
     ) -> Arc<Inbox> {
         let Channels {
             events,
@@ -1525,22 +1650,40 @@ impl Runtime {
             control_rx,
             generation,
         } = channels;
-        // A renewed session takes over the queue its predecessor closed, with what waits in it.
+        // Move messages, never reopen the predecessor's queue. Its dispatcher
+        // and late drops must not consume or close the new session's inbox.
         let carried = self.carried.lock().await.remove(&id);
-        let inbox = match carried {
-            Some(inbox) => {
-                inbox.closed.store(false, Ordering::SeqCst);
-                inbox
-            }
-            None => Arc::new(Inbox::default()),
+        let inbox = Arc::new(Inbox::default());
+        if let Some(carried) = carried {
+            let _admit = carried.admit.lock().await;
+            inbox.take_from(&carried);
+        }
+        let adopted_model = adopted.map(|id| model.start_turn(id));
+        if adopted.is_some() {
+            *inbox.running.lock().unwrap() = adopted;
+            inbox.busy.store(true, Ordering::SeqCst);
+        }
+        let mut attachments = session.attachment_support().or(capabilities.attachments);
+        if let (Some(support), Some(driver)) = (&mut attachments, capabilities.attachments) {
+            support.image &= driver.image;
+        }
+        let codex = kind == crossagents_core::DriverKind::CODEX_NATIVE;
+        let codex_turn_file = if codex && !model.remote && session.outlives_hub() {
+            self.codex_turn_file(id)
+        } else {
+            None
         };
         let live = Arc::new(Live {
             generation,
-            session: session.clone(),
+            session,
             inbox: inbox.clone(),
-            control: control_tx.clone(),
-            attachments: session.attachment_support(),
-            steer,
+            control: control_tx,
+            attachments,
+            committed_image: AtomicBool::new(model.image),
+            model: Mutex::new(model),
+            steer: capabilities.steer,
+            codex,
+            codex_turn_file,
         });
         // The stream rules of the agent's workspace, read as its session starts.
         let (rules, witness) = match self.store().get_agent(&AgentKey::Id(id)).await {
@@ -1552,7 +1695,7 @@ impl Runtime {
         };
         let unit = self.unit(id).await;
         let _install = unit.callbacks.lock().await;
-        self.live.lock().await.insert(id, live);
+        self.live.lock().await.insert(id, live.clone());
         tokio::spawn(forward_events(
             self.bus.clone(),
             id,
@@ -1560,25 +1703,21 @@ impl Runtime {
             control_rx,
             unit.clone(),
             adopted,
+            adopted_model,
             self.live.clone(),
             generation,
             rules,
             self.notice_state.clone(),
             witness,
         ));
-        if adopted.is_some() {
-            *inbox.running.lock().unwrap() = adopted;
-            inbox.busy.store(true, Ordering::SeqCst);
-        }
         tokio::spawn(run_turns(
             id,
-            session,
+            Arc::downgrade(&live),
             inbox.clone(),
-            control_tx,
             diff_dir,
             adopted,
             self.notice_state.clone(),
-            self.store().clone(),
+            self.bus.clone(),
         ));
         inbox
     }
@@ -1715,8 +1854,20 @@ impl Runtime {
                 .await
                 .map_err(Into::into);
         };
+        // An image steer must not cross into another turn while awaiting the
+        // write. Allow ordinary sends and interrupts throughout the RPC.
+        // A stream-json user message can instead open a later turn. Keep its
+        // images in our queue so the next model cannot change underneath it.
+        let image = envelope.attachments.iter().any(|a| a.is_image());
+        let can_steer = live.steer && (!image || live.codex);
+        let steering = if can_steer && image {
+            Some(live.inbox.image_steer.lock().await)
+        } else {
+            None
+        };
         let running = live.inbox.is_running();
-        if !running || !live.steer {
+        if !running || !can_steer {
+            drop(steering);
             // Nothing to steer into: the message is the next turn. The reason says which
             // of the two it was.
             let reason = if running {
@@ -1729,6 +1880,7 @@ impl Runtime {
                 .await
                 .map_err(Into::into);
         }
+        live.check_images(&envelope.attachments, true).await?;
         // What changed since the last message (model, effort, name) goes with the steered
         // text, but the bubble shows what the person wrote, not the notes. The notes are
         // only consumed if the message really goes in: a queued copy below gets them from
@@ -1771,6 +1923,7 @@ impl Runtime {
         )
         .await
         .unwrap_or_else(|_| Err(CoreError::OutcomeUnknown("steer response timed out".into())));
+        drop(steering);
         if !self
             .live
             .lock()
@@ -2108,6 +2261,9 @@ impl Runtime {
                 "session replaced during admission".into(),
             ));
         }
+        if let Some(current) = &live {
+            current.check_images(&attachments, false).await?;
+        }
         let interrupted = live.as_ref().and_then(|l| *l.inbox.running.lock().unwrap());
         let carried = if _human_gate.is_some() {
             self.absorb_pending_locked(agent.id, live.as_ref().map(|l| &*l.inbox))
@@ -2408,6 +2564,158 @@ impl Runtime {
         .map_err(|err| CoreError::Agent(format!("compaction stopped: {err}")))?
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_model_catalog(
+        &self,
+    ) -> (
+        Arc<crate::accounts::Accounts>,
+        Arc<crate::models::ModelChoice>,
+    ) {
+        self.catalog.clone().unwrap()
+    }
+
+    pub(crate) fn with_model_catalog(
+        mut self,
+        accounts: Arc<crate::accounts::Accounts>,
+        choice: Arc<crate::models::ModelChoice>,
+    ) -> Self {
+        self.catalog = Some((accounts, choice));
+        self
+    }
+
+    pub(crate) fn model_revision(&self, agent: &Agent) -> Option<String> {
+        if is_remote_agent(agent) {
+            return None;
+        }
+        self.plugins
+            .model_snapshot(&agent.plugin)
+            .map(|s| s.revision.clone())
+    }
+
+    // Only explicit new selections may use an alias. The persisted marker keeps
+    // the real ID subject to validation even after a rollback to built-in.
+    async fn select_model(
+        &self,
+        agent: &mut Agent,
+        effort: Option<&str>,
+        input: ModelInput,
+    ) -> Result<Option<bool>, CoreError> {
+        if is_remote_agent(agent) {
+            return Ok(None);
+        }
+        let saved = input != ModelInput::Requested;
+        let scope = crossagents_core::driver::selected_model_account(agent)
+            .filter(|_| saved)
+            .map(str::to_owned);
+        if let Some(account) = &scope {
+            if crate::accounts::account_of(agent).is_some_and(|id| id != *account) {
+                return Err(CoreError::Conflict(
+                    "已保存模型的登录与所选账号不符，请重新选择账号和模型".into(),
+                ));
+            }
+            agent.config["account"] = account.clone().into();
+        }
+        let (Some((accounts, choice)), Some(snapshot)) =
+            (&self.catalog, self.plugins.model_snapshot(&agent.plugin))
+        else {
+            if scope.is_some() {
+                return Err(CoreError::Conflict(
+                    "无法确认已保存模型的登录，请重新选择账号和模型".into(),
+                ));
+            }
+            return Ok(None);
+        };
+        let legacy = snapshot.data.is_none() && !(saved && session_model::verified(agent));
+        // The overlay may have been withdrawn since the source selected the
+        // login. A recruit's inherited real ID still belongs to that login.
+        let inherited =
+            saved && (agent.recruiter().is_some() || agent.config.get("spawned_by_run").is_some());
+        let marker = &agent.config[crossagents_core::driver::VERIFIED_MODEL];
+        let bound =
+            (inherited || marker["reset"] == true) && crate::accounts::account_of(agent).is_some();
+        if legacy && !bound {
+            return Ok(None);
+        }
+        let Some(requested) = agent.model.as_deref().filter(|m| !m.is_empty()) else {
+            return Ok(None);
+        };
+        // Protocol defaults retain their legacy behavior only when entered
+        // literally. A catalog alias may resolve to an actual option with
+        // that spelling, including on a later launch or a team switch.
+        let exact = input == ModelInput::Resolved
+            || inherited
+            || (saved && session_model::verified(agent) && marker["id"] == requested);
+        if !exact && matches!(requested, "auto" | "default") {
+            return Ok(None);
+        }
+        crate::version_gate::check(agent, &self.plugins).await?;
+        let resolved = self.resolve_driver(agent).await?;
+        let catalog = crate::models::Catalog {
+            accounts,
+            choice,
+            snapshot: &snapshot,
+            driver: resolved.driver.as_ref(),
+        };
+        if legacy {
+            let login = accounts
+                .model_login(agent)
+                .await
+                .map_err(|err| CoreError::Conflict(format!("{err} · 请重新选择账号和模型")))?;
+            catalog
+                .real_target(login.as_ref(), requested, effort)
+                .await?;
+            return Ok(None);
+        }
+        let selected = catalog.select(agent, requested, effort, saved).await?;
+        agent.model = Some(selected.model.info.id);
+        if !agent.config.is_object() {
+            agent.config = serde_json::json!({});
+        }
+        agent.config[crossagents_core::driver::VERIFIED_MODEL] = serde_json::json!({
+            "image": selected.model.image == Some(true),
+            "id": agent.model,
+            "efforts": selected.model.info.efforts,
+        });
+        if let Some(account) = scope {
+            agent.config[crossagents_core::driver::VERIFIED_MODEL]["selected_account"] =
+                account.into();
+        }
+        if let Some(id) = selected.scope.account {
+            agent.config["account"] = id.into();
+        }
+        Ok(Some(selected.model.image == Some(true)))
+    }
+
+    pub(crate) async fn select_new_model(&self, agent: &mut Agent) -> Result<(), CoreError> {
+        if let Some(config) = agent.config.as_object_mut() {
+            config.remove(crossagents_core::driver::VERIFIED_MODEL);
+        }
+        let effort = effort_of(agent);
+        self.select_model(agent, effort.as_deref(), ModelInput::Requested)
+            .await?;
+        Ok(())
+    }
+
+    pub(crate) async fn validate_saved_model(&self, agent: &mut Agent) -> Result<(), CoreError> {
+        let effort = effort_of(agent);
+        if agent.model.is_none() {
+            self.select_launch_model(&mut agent.clone(), effort.as_deref())
+                .await?;
+        } else {
+            self.select_model(agent, effort.as_deref(), ModelInput::Saved)
+                .await?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn validate_template(&self, id: AgentId) -> Result<(), CoreError> {
+        if !self.is_live(id).await {
+            let mut agent = self.store().get_agent(&AgentKey::Id(id)).await?;
+            self.validate_saved_model(&mut agent).await?;
+        }
+        Ok(())
+    }
+
     async fn model_levels(
         &self,
         agent: &Agent,
@@ -2451,15 +2759,157 @@ impl Runtime {
         model: Option<String>,
         effort: Option<String>,
     ) -> Result<Agent, CoreError> {
+        self.set_model_checked(key, ModelChange::Requested(model), effort)
+            .await
+    }
+
+    // A collaborator already checked visibility. Its real ID may never be
+    // interpreted as an alias, even when the publication changed meanwhile.
+    pub(crate) async fn set_model_checked(
+        &self,
+        key: &AgentKey,
+        change: ModelChange,
+        effort: Option<String>,
+    ) -> Result<Agent, CoreError> {
         let id = self.store().get_agent(key).await?.id;
+        // The driver override and SQLite write can both outlive a cancelled
+        // request. Keep their locks through commit or rollback even if the
+        // HTTP client (or a tool caller) stops awaiting the result.
+        let runtime = self.clone();
+        tokio::spawn(async move { runtime.apply_model_change(id, change, effort).await })
+            .await
+            .map_err(|err| CoreError::OutcomeUnknown(err.to_string()))?
+    }
+
+    async fn apply_model_change(
+        &self,
+        id: AgentId,
+        change: ModelChange,
+        effort: Option<String>,
+    ) -> Result<Agent, CoreError> {
         let unit = self.unit(id).await;
         let mut stop = unit.stop.subscribe();
         let _guard = unit.lifecycle.lock().await;
         let mut agent = self.store().get_agent(&AgentKey::Id(id)).await?;
         let (from_model, from_effort) = (agent.model.clone(), effort_of(&agent));
-        agent.model = model;
+        let live = self.live.lock().await.get(&id).cloned();
+        let original = agent.clone();
+        let before = &original.config;
+        if live.is_none() {
+            self.bind_codex_reset(&mut agent).await?;
+        }
+        let confirmed = crate::accounts::account_of(&agent);
+        let input = match &change {
+            ModelChange::Requested(model) => {
+                agent.model = model.clone().filter(|id| !id.is_empty());
+                ModelInput::Requested
+            }
+            ModelChange::Resolved { id, .. } => {
+                agent.model = Some(id.clone());
+                ModelInput::Resolved
+            }
+        };
         let mut effort = effort;
-        if let Ok(resolved) = self.resolve_driver(&agent).await
+        // Validate on the process's account, not a newly inferred sole
+        // account. Restore the user's original preference before writing.
+        let login = match &live {
+            Some(live) if !is_remote_agent(&agent) => live.model.lock().await.login.clone(),
+            None if !is_remote_agent(&agent) => confirmed,
+            _ => None,
+        };
+        if let Some(login) = &login {
+            if !agent.config.is_object() {
+                agent.config = serde_json::json!({});
+            }
+            agent.config["account"] = login.clone().into();
+        }
+        let kind = self.driver_kind(&agent).await;
+        let codex = kind == Some(crossagents_core::DriverKind::CODEX_NATIVE);
+        let reset = codex && agent.model.is_none();
+        let local_reset = reset && !is_remote_agent(&agent);
+        let level = effort.as_deref().or(from_effort.as_deref());
+        let model_image = if local_reset {
+            let thread = match &live {
+                Some(live) => Some(live.session.session_id().to_owned()),
+                None if agent.context_lost().is_none()
+                    && agent.config.get(NEW_SESSION).is_none() =>
+                {
+                    self.store().last_session_id(id).await?
+                }
+                None => None,
+            };
+            Some(
+                self.select_codex_default(
+                    &mut agent,
+                    level,
+                    live.as_deref()
+                        .map_or(CodexDefault::Launch, CodexDefault::Live),
+                    thread.as_deref(),
+                )
+                .await?,
+            )
+        } else {
+            self.select_model(&mut agent, level, input).await?
+        };
+        if let ModelChange::Resolved { revision, .. } = change
+            && revision != self.model_revision(&agent)
+        {
+            return Err(CoreError::Conflict("模型目录已变化，请重新选择模型".into()));
+        }
+        if live.is_some()
+            && !is_remote_agent(&agent)
+            && model_image.is_some()
+            && crate::accounts::account_of(&agent) != login
+        {
+            return Err(CoreError::Conflict(
+                "当前会话的登录已变化，请重新选择账号".into(),
+            ));
+        }
+        // None clears the *next launch* preference. Except for Codex it leaves
+        // the live model alone, including its attachment and adoption policy.
+        let target = agent.model.as_deref().or(reset.then_some(""));
+        let retain_binding = live.is_some() && target.is_none();
+        // Clearing the launch preference does not switch a running non-Codex
+        // driver. Validate an effort change against its actual session ID and
+        // original limits, as well as the current catalog (never as an alias).
+        let binding = &before[crossagents_core::driver::VERIFIED_MODEL];
+        if retain_binding
+            && let Some(level) = effort.as_deref().filter(|v| !v.is_empty())
+            && !is_remote_agent(&agent)
+            && (session_model::verified(&agent)
+                || self
+                    .plugins
+                    .model_snapshot(&agent.plugin)
+                    .is_some_and(|s| s.data.is_some()))
+        {
+            let bound = binding["id"]
+                .as_str()
+                .filter(|_| {
+                    binding["session"].as_str() == live.as_ref().map(|l| l.session.session_id())
+                })
+                .ok_or_else(|| {
+                    CoreError::Conflict("无法确认当前会话模型，请重新选择模型和推理档位".into())
+                })?;
+            if let Some(allowed) = binding["efforts"].as_array()
+                && !allowed.iter().any(|value| value.as_str() == Some(level))
+            {
+                return Err(CoreError::Conflict(format!(
+                    "模型 {bound} 不支持 {level}，请重新选择推理档位"
+                )));
+            }
+            let mut actual = agent.clone();
+            actual.model = Some(bound.into());
+            self.select_model(&mut actual, Some(level), ModelInput::Saved)
+                .await?;
+        }
+        if model_image.is_none()
+            && !retain_binding
+            && let Some(config) = agent.config.as_object_mut()
+        {
+            config.remove(crossagents_core::driver::VERIFIED_MODEL);
+        }
+        if model_image.is_none()
+            && let Ok(resolved) = self.resolve_driver(&agent).await
             && let Some(allowed) = self.model_levels(&agent, resolved.driver.as_ref()).await?
             && let Some(target) = effort
                 .as_deref()
@@ -2480,25 +2930,169 @@ impl Runtime {
                 config.insert("effort".into(), effort.clone().into());
             }
         }
-        let live = self.live.lock().await.get(&id).cloned();
+        if retain_binding
+            && !binding.is_object()
+            && !is_remote_agent(&agent)
+            && let Some(live) = &live
+        {
+            // A direct ID from a legacy launch also survives clearing the
+            // preference. Preserve it for takeover without verifying it.
+            let bound = live.model.lock().await;
+            if bound.id.is_some() {
+                if !agent.config.is_object() {
+                    agent.config = serde_json::json!({});
+                }
+                agent.config[crossagents_core::driver::VERIFIED_MODEL] =
+                    bound.marker(&agent, live.session.session_id());
+            }
+        }
         let mut switched = None;
+        let exact_acp = (model_image.is_some()
+            || (retain_binding && session_model::verified(&agent)))
+            && kind.as_ref().is_some_and(|k| k.is_acp());
+        // An older remote node only understands ordinary model/effort controls.
+        let split_controls = !is_remote_agent(&agent)
+            && (kind == Some(crossagents_core::DriverKind::CLAUDE_NATIVE)
+                || kind == Some(crossagents_core::DriverKind::CODEBUDDY_NATIVE));
+        // Admission and dequeue share this gate. After dequeue the driver can
+        // still be preparing the prompt (including a node attachment transfer).
+        // Refuse conflicting changes until its own TurnStarted acknowledgement.
+        let inbox = match &live {
+            Some(live) => Some(live.inbox.clone()),
+            None => self.carried.lock().await.get(&id).cloned(),
+        };
+        let mut admission = if let Some(inbox) = &inbox {
+            let guard = inbox.admit.lock().await;
+            if !retain_binding
+                && model_image == Some(false)
+                && inbox
+                    .waiting
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(_, prompt)| prompt.attachments.iter().any(|a| a.is_image()))
+            {
+                return Err(CoreError::Conflict(
+                    "队列中有图片，目标模型不支持图片。请等待图片发送或撤回后再切换模型".into(),
+                ));
+            }
+            if !retain_binding && inbox.dispatching.load(Ordering::Acquire) {
+                return Err(CoreError::Conflict(
+                    "正在向驱动投递消息，请在本轮启动后再切换模型".into(),
+                ));
+            }
+            Some(guard)
+        } else {
+            None
+        };
+        let mut next = None;
+        let mut pending = false;
         if let Some(live) = &live {
-            // Only Codex needs an explicit model to undo the thread's sticky override.
-            // Other protocols retain their existing None/effort semantics.
-            let reset = agent.model.is_none()
-                && self.driver_kind(&agent).await
-                    == Some(crossagents_core::DriverKind::CODEX_NATIVE);
-            let target = agent.model.as_deref().or(reset.then_some(""));
             if target.is_some() || effort.is_some() {
-                let switched_result = tokio::select! {
-                    biased;
-                    _=stop.changed()=>return Err(CoreError::Conflict("model switch cancelled".into())),
-                    result=live.session.set_model(target, effort.as_deref())=>result
+                let mut bound = live.model.lock().await;
+                // Both image admission and dequeue consult this same model
+                // mutex. Let unrelated sends proceed during the driver RPC.
+                drop(admission.take());
+                // A runtime host may outlive even the task doing this switch.
+                // Record the last known turn and deny images on the next one
+                // before the CLI can apply the control. Adoption grants images
+                // only for an explicit true. The final settings write replaces
+                // this marker, even when reselecting the same model.
+                pending = !retain_binding && !bound.remote && live.session.outlives_hub();
+                if pending {
+                    bound.retain_turn(*live.inbox.running.lock().unwrap());
+                    let mut marker = bound.marker(&original, live.session.session_id());
+                    marker["image"] = serde_json::Value::Null;
+                    self.store().record_session_model(id, &marker).await?;
+                }
+                // Never abandon a control that the driver may have applied.
+                // ACP and Antigravity wait for the prompt's turn/child lock.
+                // Interrupt the driver directly: the inbox interrupt lock can
+                // be held by dequeue while it waits for our model lock.
+                let switched_result = {
+                    let switch = async {
+                        if exact_acp {
+                            live.session
+                                .set_model_exact(
+                                    target,
+                                    effort.as_deref().or(from_effort.as_deref()),
+                                )
+                                .await
+                        } else {
+                            live.session.set_model(target, effort.as_deref()).await
+                        }
+                    };
+                    tokio::pin!(switch);
+                    let waits_for_prompt =
+                        exact_acp || kind == Some(crossagents_core::DriverKind::ANTIGRAVITY_NATIVE);
+                    tokio::select! {
+                        result = &mut switch => result,
+                        _ = stop.changed(), if waits_for_prompt && live.inbox.is_running() => {
+                            let _ = live.session.interrupt().await;
+                            switch.await
+                        }
+                    }
                 };
                 match switched_result {
-                    Ok(()) => switched = Some(&live.session),
-                    Err(CoreError::Unsupported(_)) => {}
-                    Err(err) => return Err(err),
+                    Ok(()) => {
+                        if !retain_binding {
+                            let mut updated = bound.clone();
+                            updated.retain_turn(*live.inbox.running.lock().unwrap());
+                            updated.id = agent.model.clone();
+                            updated.image = model_image.unwrap_or(true);
+                            if !updated.remote
+                                && (codex
+                                    || model_image.is_some()
+                                    || binding.is_object()
+                                    || updated.needs_adoption_marker())
+                            {
+                                let mut marker = updated.marker(&agent, live.session.session_id());
+                                if !local_reset
+                                    && model_image.is_some()
+                                    && before["account"].as_str().is_none()
+                                    && let Some(account) = &updated.login
+                                {
+                                    marker["selected_account"] = account.clone().into();
+                                }
+                                agent.config[crossagents_core::driver::VERIFIED_MODEL] = marker;
+                            }
+                            next = Some(updated);
+                        }
+                        switched = Some((live, bound))
+                    }
+                    Err(CoreError::Unsupported(_)) if model_image.is_none() && !local_reset => {
+                        if binding.is_object() {
+                            agent.config[crossagents_core::driver::VERIFIED_MODEL] =
+                                binding.clone();
+                        }
+                    }
+                    Err(err @ CoreError::OutcomeUnknown(_)) => {
+                        bound.image = false;
+                        live.committed_image.store(false, Ordering::Release);
+                        return Err(err);
+                    }
+                    Err(err) => {
+                        if pending {
+                            self.store().record_session_model(id, binding).await?;
+                        }
+                        return Err(err);
+                    }
+                }
+            }
+        }
+        if local_reset {
+            agent.model = None;
+        }
+        if (live.is_some() || local_reset)
+            && !is_remote_agent(&agent)
+            && let Some(config) = agent.config.as_object_mut()
+        {
+            match before.get("account") {
+                Some(account) => {
+                    config.insert("account".into(), account.clone());
+                }
+                None => {
+                    config.remove("account");
                 }
             }
         }
@@ -2507,24 +3101,49 @@ impl Runtime {
             .update_agent_model_settings(
                 id,
                 agent.model.as_deref(),
-                effort.as_ref().map(|_| &agent.config),
+                (pending || effort.is_some() || *before != agent.config).then_some(&agent.config),
             )
             .await
         {
-            if let Some(session) = switched
-                && let Err(rollback) = session
-                    .set_model(
-                        Some(from_model.as_deref().unwrap_or_default()),
-                        effort
-                            .as_ref()
-                            .map(|_| from_effort.as_deref().unwrap_or_default()),
-                    )
-                    .await
+            if let Some((live, mut current)) = switched
+                && let Err(rollback) = async {
+                    let session = &live.session;
+                    let model = if retain_binding {
+                        None
+                    } else {
+                        Some(current.id.as_deref().unwrap_or_default())
+                    };
+                    let effort = effort
+                        .as_ref()
+                        .map(|_| from_effort.as_deref().unwrap_or_default());
+                    if exact_acp || split_controls {
+                        session.restore_model_exact().await
+                    } else {
+                        session.set_model(model, effort).await
+                    }
+                }
+                .await
             {
                 tracing::error!(%id, %rollback, "could not restore the previous live model");
+                current.image = false;
+                live.committed_image.store(false, Ordering::Release);
+                if !live.codex || !live.inbox.is_running() {
+                    live.session.shutdown().await;
+                }
+            } else if pending {
+                // Restore permission only after the driver has rolled back.
+                self.store().record_session_model(id, binding).await?;
             }
             return Err(err);
         }
+        if let (Some((live, mut current)), Some(next)) = (switched, next) {
+            *current = next;
+            live.committed_image.store(current.image, Ordering::Release);
+            if let Some(inbox) = &inbox {
+                inbox.notify.notify_one();
+            }
+        }
+        drop(admission);
         publish(
             &self.bus,
             EventKind::AgentUpdated {
@@ -2700,12 +3319,30 @@ impl Runtime {
             );
             i += 1;
         }
+        // From closing the first queue through the last archive write the
+        // group must finish together, even if the requester disconnects.
+        let runtime = self.clone();
+        tokio::spawn(async move { runtime.apply_archive(root, ids, archived).await })
+            .await
+            .map_err(|err| CoreError::OutcomeUnknown(err.to_string()))?
+    }
+
+    async fn apply_archive(
+        &self,
+        root: Agent,
+        ids: Vec<AgentId>,
+        archived: bool,
+    ) -> Result<Agent, CoreError> {
+        // A busy teammate must veto the whole group before any member is
+        // stopped or archived. Keep starts excluded through the archive writes.
+        let _stopped = if archived {
+            self.stop_sessions(&ids, false).await?
+        } else {
+            Vec::new()
+        };
         let at = archived.then(chrono::Utc::now);
         let mut result = root;
         for id in ids {
-            if archived {
-                self.stop(&AgentKey::Id(id)).await?;
-            }
             self.store().set_agent_archived(id, at).await?;
             let agent = self.store().get_agent(&AgentKey::Id(id)).await?;
             publish(
@@ -2855,28 +3492,95 @@ impl Runtime {
 
     /// Stops the agent's session. Stopping a stopped agent is fine.
     pub async fn stop(&self, key: &AgentKey) -> Result<(), CoreError> {
-        let agent = self.store().get_agent(key).await?;
-        self.unit(agent.id).await.stop.send_replace(());
-        let gate = self.notice_state.gate(agent.id).await;
-        let lock = self.agent_lock(agent.id).await;
-        let _guard = lock.lock().await;
+        let id = self.store().get_agent(key).await?.id;
+        let runtime = self.clone();
+        tokio::spawn(async move {
+            runtime.stop_sessions(&[id], false).await?;
+            Ok(())
+        })
+        .await
+        .map_err(|err| CoreError::OutcomeUnknown(err.to_string()))?
+    }
+
+    async fn stop_sessions(
+        &self,
+        ids: &[AgentId],
+        shutting_down: bool,
+    ) -> Result<Vec<tokio::sync::OwnedMutexGuard<()>>, CoreError> {
+        // Overlapping groups acquire locks in the same order. As for a single
+        // stop, the notice gate precedes the lifecycle lock.
+        let mut order = ids.to_vec();
+        order.sort_unstable();
+        order.dedup();
+        let mut gates = Vec::new();
+        let mut guards = Vec::new();
+        for &id in &order {
+            let unit = self.unit(id).await;
+            if order.len() == 1 {
+                // No other member can veto a pending open or ACP interrupt.
+                unit.stop.send_replace(());
+                gates.push(self.notice_state.gate(id).await);
+                guards.push(unit.lifecycle.clone().lock_owned().await);
+            } else {
+                // A group preflight must never cancel a member's start or
+                // model change, nor wait behind a long ACP prompt.
+                gates.push(self.notice_state.gate(id).await);
+                guards.push(unit.lifecycle.clone().try_lock_owned().map_err(|_| {
+                    CoreError::Conflict("队伍中有会话正在切换状态，请稍后再归档".into())
+                })?);
+            }
+        }
+        // A sibling can keep the app-server alive after unsubscribe. Resuming
+        // a busy thread would merge input into its old turn. Hold the same
+        // queue locks as pop_turn until every thread can safely be closed.
+        if !shutting_down {
+            let sessions = self.live.lock().await;
+            let mut idle = Vec::new();
+            for live in order
+                .iter()
+                .filter_map(|id| sessions.get(id))
+                .filter(|l| l.codex)
+            {
+                let waiting = live.inbox.waiting.lock().unwrap();
+                if live.inbox.is_running() {
+                    let action = if live.inbox.cancelled.load(Ordering::Acquire) {
+                        "已请求取消，无需重复操作"
+                    } else {
+                        "可取消当前轮次或等待其结束"
+                    };
+                    return Err(CoreError::Conflict(format!(
+                        "Codex 轮次尚未结束，已保留排队消息。{action}，待轮次结束后再停止会话"
+                    )));
+                }
+                idle.push((&live.inbox, waiting));
+            }
+            for (inbox, _waiting) in idle {
+                inbox.close();
+            }
+        }
+        for (id, gate) in order.into_iter().zip(gates) {
+            self.stop_locked(id, gate).await;
+        }
+        Ok(guards)
+    }
+
+    async fn stop_locked(&self, id: AgentId, gate: tokio::sync::OwnedMutexGuard<()>) {
         // Drop the session cache.
-        self.clients.lock().await.forget(agent.id);
+        self.clients.lock().await.forget(id);
         // A renewed session that never opened goes with it, its waiting messages withdrawn.
-        self.withdraw_carried(agent.id).await;
-        let Some(live) = self.live.lock().await.remove(&agent.id) else {
+        self.withdraw_carried(id).await;
+        let Some(live) = self.live.lock().await.remove(&id) else {
             // No session: what it does with messages did not change, so nothing is announced.
-            set_status(&self.bus, agent.id, AgentStatus::Stopped).await;
-            return Ok(());
+            set_status(&self.bus, id, AgentStatus::Stopped).await;
+            return;
         };
-        self.withdraw_waiting(agent.id, &live).await;
+        self.withdraw_waiting(id, &live).await;
         drop(gate);
         let _ = live.session.interrupt().await;
         live.session.shutdown().await;
         let _ = live.control.send(Control::Stopped);
-        set_status(&self.bus, agent.id, AgentStatus::Stopped).await;
-        self.announce_delivery(agent.id).await;
-        Ok(())
+        set_status(&self.bus, id, AgentStatus::Stopped).await;
+        self.announce_delivery(id).await;
     }
 
     /// Ends the agent's session so that its next message opens a new one: how a new round's
@@ -2944,7 +3648,7 @@ impl Runtime {
     pub async fn stop_all(&self) {
         let ids: Vec<AgentId> = self.live.lock().await.keys().copied().collect();
         for id in ids {
-            if let Err(err) = self.stop(&AgentKey::Id(id)).await {
+            if let Err(err) = self.stop_sessions(&[id], true).await {
                 tracing::warn!(%id, error = %err, "cannot stop agent");
             }
         }
@@ -3060,30 +3764,39 @@ fn unavailable_model_error(error: &str) -> bool {
     PHRASES.iter().any(|phrase| lower.contains(phrase))
 }
 
+#[cfg(test)]
+pub(crate) async fn test_turn_result(bus: &EventBus, agent: &Agent, success: bool) {
+    let target = SessionModel::new(agent, None, true);
+    let reason = if success {
+        StopReason::EndTurn
+    } else {
+        StopReason::Error
+    };
+    learn_model_result(bus, Some(&target), reason, Some("unsupported model")).await;
+}
+
 async fn learn_model_result(
     bus: &EventBus,
-    agent: Option<&Agent>,
+    target: Option<&SessionModel>,
     reason: StopReason,
     error: Option<&str>,
 ) {
-    let Some(agent) = agent else {
+    // Remote nodes own discovery and rejection state. A legacy node does
+    // not provide a scoped ledger, so never project its results locally.
+    let Some(target) = target.filter(|t| !t.remote) else {
         return;
     };
-    let Some(model) = agent.model.as_deref().filter(|m| !m.is_empty()) else {
+    let Some(model) = target.id.as_deref().filter(|m| !m.is_empty()) else {
         return;
     };
-    let account = agent
-        .config
-        .get("account")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
+    let account = target.login.as_deref().unwrap_or("");
     let result = if reason == StopReason::EndTurn {
         bus.store()
-            .clear_unavailable_model(&agent.plugin, account, model)
+            .clear_unavailable_model(&target.plugin, account, model)
             .await
     } else if reason == StopReason::Error && error.is_some_and(unavailable_model_error) {
         bus.store()
-            .record_unavailable_model(&agent.plugin, account, model, error.unwrap())
+            .record_unavailable_model(&target.plugin, account, model, error.unwrap())
             .await
     } else {
         return;
@@ -3102,6 +3815,7 @@ async fn forward_events(
     mut control: mpsc::UnboundedReceiver<Control>,
     unit: Arc<AgentUnit>,
     mut running: Option<MessageId>,
+    mut turn_model: Option<SessionModel>,
     live: LiveMap,
     generation: u64,
     mut rules: StreamRules,
@@ -3111,7 +3825,6 @@ async fn forward_events(
     let mut out = Coalescer::default();
     let mut tick = tokio::time::interval(FLUSH_INTERVAL);
     let mut events_open = true;
-    let mut turn_agent = bus.store().get_agent(&AgentKey::Id(id)).await.ok();
     let mut turn_error: Option<String> = None;
     loop {
         tokio::select! {
@@ -3127,7 +3840,7 @@ async fn forward_events(
                     let reason = if matches!(&event.kind, SessionEventKind::Exited { cause: Some(crossagents_core::ExitCause::Killed), .. }) { StopReason::Cancelled } else { StopReason::Error };
                     if handle_session_event(&bus, id, event, &mut out, &live, generation, running.is_some(), &mut rules, &notices).await {
                         if let Some(message_id) = running.take() {
-                            learn_model_result(&bus, turn_agent.as_ref(), reason, turn_error.as_deref()).await;
+                            learn_model_result(&bus, turn_model.take().as_ref(), reason, turn_error.as_deref()).await;
                             publish(&bus, EventKind::AgentTurnCompleted { id, message_id, stop_reason: reason }).await;
                         }
                         return;
@@ -3151,7 +3864,7 @@ async fn forward_events(
                         let reason = if matches!(&event.kind, SessionEventKind::Exited { cause: Some(crossagents_core::ExitCause::Killed), .. }) { StopReason::Cancelled } else { StopReason::Error };
                         if handle_session_event(&bus, id, event, &mut out, &live, generation, running.is_some(), &mut rules, &notices).await {
                             if let Some(message_id) = running.take() {
-                                learn_model_result(&bus, turn_agent.as_ref(), reason, turn_error.as_deref()).await;
+                                learn_model_result(&bus, turn_model.take().as_ref(), reason, turn_error.as_deref()).await;
                                 publish(&bus, EventKind::AgentTurnCompleted { id, message_id, stop_reason: reason }).await;
                             }
                             return;
@@ -3163,14 +3876,16 @@ async fn forward_events(
                 out.flush(&bus, id).await;
                 match ctl {
                     Some(Control::TurnStarted(message_id, commit)) => {
-                        if !live.lock().await.get(&id).is_some_and(|l| l.generation == generation) {return;}
+                        let Some(session) = live.lock().await.get(&id).filter(|l| l.generation == generation).cloned() else { return };
+                        let mut model = session.model.lock().await;
                         if let Err(e) = bus.publish(EventKind::AgentTurnStarted { id, message_id }).await {
                             let _ = commit.send(Err(format!("dispatch rejected before execution: {e}")));
                             continue;
                         }
-                        let _ = commit.send(Ok(()));
+                        turn_model = Some(model.start_turn(message_id));
                         running = Some(message_id);
-                        turn_agent = bus.store().get_agent(&AgentKey::Id(id)).await.ok();
+                        let _ = commit.send(Ok(()));
+                        drop(model);
                         rules.turn_started();
                         set_status(&bus, id, AgentStatus::Running).await;
 
@@ -3190,7 +3905,7 @@ async fn forward_events(
                                 StopReason::Error
                             }
                         };
-                        learn_model_result(&bus, turn_agent.as_ref(), stop_reason, turn_error.as_deref()).await;
+                        learn_model_result(&bus, turn_model.take().as_ref(), stop_reason, turn_error.as_deref()).await;
                         turn_error = None;
                         // Read-only turns have nothing to show.
                         if let Some(diff) = diff.filter(|d| !d.is_empty()) {
@@ -3258,14 +3973,15 @@ async fn handle_session_event(
     rules: &mut StreamRules,
     notices: &NoticeState,
 ) -> bool {
-    if !live
+    let Some(current) = live
         .lock()
         .await
         .get(&id)
-        .is_some_and(|l| l.generation == generation)
-    {
+        .filter(|l| l.generation == generation)
+        .cloned()
+    else {
         return false;
-    }
+    };
     let SessionEvent { kind: event, .. } = event;
     match event {
         SessionEventKind::Output { stream, text } => {
@@ -3380,8 +4096,23 @@ async fn handle_session_event(
             rules.compacted();
             return false;
         }
-        // Turn boundaries come from the runtime's own control messages.
-        SessionEventKind::TurnStarted { .. } | SessionEventKind::TurnCompleted { .. } => {
+        // This is the driver's acknowledgement, distinct from the hub's
+        // durable dispatch commit. No lock needs to span a long turn.
+        SessionEventKind::TurnStarted { turn_id } => {
+            if turn_running {
+                current.inbox.dispatching.store(false, Ordering::Release);
+                let running = *current.inbox.running.lock().unwrap();
+                if let (Some(message), Some(native)) = (running, turn_id) {
+                    current.remember_codex_turn(message, native).await;
+                }
+            }
+            return false;
+        }
+        SessionEventKind::TurnCompleted { .. } => {
+            if let Some(path) = &current.codex_turn_file {
+                // Best effort. A left-over record cannot match the next message.
+                let _ = tokio::fs::remove_file(path).await;
+            }
             return false;
         }
         SessionEventKind::Exited {
@@ -3717,7 +4448,7 @@ mod tests {
         let inbox = Inbox::default();
         inbox.push((MessageId::new(), Prompt::text("one")), false);
         assert!(
-            inbox.pop_turn().is_some(),
+            inbox.pop_turn(true).is_some(),
             "the first message starts a turn"
         );
         assert!(
@@ -3730,7 +4461,7 @@ mod tests {
         assert!(inbox.close_if_idle(), "idle again: the queue closes");
         assert!(inbox.is_closed());
         assert!(
-            inbox.pop_turn().is_none(),
+            inbox.pop_turn(true).is_none(),
             "a closed queue starts no turn, so the message is not taken by the old session"
         );
         assert_eq!(
@@ -3741,7 +4472,7 @@ mod tests {
     }
 
     #[test]
-    fn a_queue_taken_over_is_reopened_with_its_messages() {
+    fn a_fresh_queue_takes_over_messages_without_reopening_the_old_queue() {
         let old = Inbox::default();
         let new = Inbox::default();
         old.push((MessageId::new(), Prompt::text("waiting")), false);
@@ -3749,9 +4480,9 @@ mod tests {
         new.take_from(&old);
         assert_eq!(queued(&new), 1);
         assert_eq!(queued(&old), 0);
-        new.closed.store(false, Ordering::SeqCst);
+        assert!(old.is_closed());
         assert!(
-            new.pop_turn().is_some(),
+            new.pop_turn(true).is_some(),
             "the new session starts with the carried message"
         );
     }
@@ -3795,13 +4526,14 @@ mod tests {
             "model": "deepseek-v4.1-flash-sg", "role": "worker", "cwd": ".", "config": {"account": "site"},
             "status": "idle", "created_at": chrono::Utc::now()
         })).unwrap();
-        learn_model_result(&bus, Some(&agent), StopReason::Error, Some(INCIDENT)).await;
+        let model = SessionModel::new(&agent, None, true);
+        learn_model_result(&bus, Some(&model), StopReason::Error, Some(INCIDENT)).await;
         let reason = crossagents_orchestrator::approval::unusable_for(store.as_ref(), &agent, None)
             .await
             .unwrap()
             .unwrap();
         assert!(reason.contains("service info not found"));
-        learn_model_result(&bus, Some(&agent), StopReason::EndTurn, None).await;
+        learn_model_result(&bus, Some(&model), StopReason::EndTurn, None).await;
         assert!(
             crossagents_orchestrator::approval::unusable_for(store.as_ref(), &agent, None)
                 .await
@@ -4529,6 +5261,15 @@ mod tests {
         runtime: &Runtime,
         agent: &Agent,
     ) -> (mpsc::UnboundedSender<SessionEvent>, Arc<HoldSession>) {
+        hold_prompt(store, runtime, agent, Prompt::text("busy")).await
+    }
+
+    async fn hold_prompt(
+        store: &crossagents_store_sqlite::SqliteStore,
+        runtime: &Runtime,
+        agent: &Agent,
+        prompt: Prompt,
+    ) -> (mpsc::UnboundedSender<SessionEvent>, Arc<HoldSession>) {
         crossagents_store_sqlite::sqlx::query("UPDATE agents SET plugin = 'local' WHERE id = ?1")
             .bind(agent.id.to_string())
             .execute(store.pool())
@@ -4553,19 +5294,15 @@ mod tests {
                 },
                 None,
                 None,
-                false,
+                crossagents_core::DriverKind::ACP_GENERIC,
+                Capabilities {
+                    attachments: Some(AttachmentSupport::ALL),
+                    ..Default::default()
+                },
+                SessionModel::new(agent, None, true),
             )
             .await;
-        inbox.push(
-            (
-                MessageId::new(),
-                Prompt {
-                    text: "busy".into(),
-                    attachments: Vec::new(),
-                },
-            ),
-            false,
-        );
+        inbox.push((MessageId::new(), prompt), false);
         let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
         while !session.entered.load(Ordering::SeqCst) {
             if tokio::time::Instant::now() > deadline {
@@ -4574,6 +5311,93 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         (events_tx, session)
+    }
+
+    fn image_prompt(dir: &Path, id: AgentId) -> Prompt {
+        let file = crate::attachments::store_file(
+            dir,
+            id,
+            "test.png".into(),
+            "image/png".into(),
+            b"\x89PNG",
+        )
+        .unwrap();
+        Prompt {
+            text: "photo".into(),
+            attachments: vec![file],
+        }
+    }
+
+    #[test]
+    fn incompatible_recovered_image_stays_in_place_with_its_attachment() {
+        let dir = tempfile::tempdir().unwrap();
+        let prompt = image_prompt(dir.path(), AgentId::new());
+        let id = MessageId::new();
+        let inbox = Inbox::default();
+        inbox.push((id, prompt.clone()), false);
+        assert!(inbox.pop_turn(false).is_none());
+        assert!(inbox.is_waiting(id) && !inbox.is_running());
+        let (delivered, original) = inbox.pop_turn(true).unwrap();
+        assert_eq!(delivered, id);
+        assert_eq!(original.attachments, prompt.attachments);
+    }
+
+    #[tokio::test]
+    async fn a_retired_dispatcher_cannot_take_or_close_the_renewed_queue() {
+        let (store, runtime, agent) = harness("renew-queue").await;
+        let (_, session) = busy_agent(&store, &runtime, &agent).await;
+        let old = runtime.live.lock().await[&agent.id].clone();
+        // Pause the old loop just before dequeue while the first turn settles.
+        let pause = old.inbox.image_steer.lock().await;
+        let waiting = MessageId::new();
+        old.inbox.push((waiting, Prompt::text("carry me")), false);
+        session.hold.notify_one();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while old.inbox.is_running() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let key = AgentKey::Id(agent.id);
+        assert!(runtime.renew(&key).await.unwrap());
+        let (_, next) = busy_agent(&store, &runtime, &agent).await;
+        let new = runtime.live.lock().await[&agent.id].clone();
+        assert!(old.inbox.is_closed() && !old.inbox.has_waiting());
+        assert_eq!(*new.inbox.running.lock().unwrap(), Some(waiting));
+        drop(pause);
+        drop(old);
+        assert!(!new.inbox.is_closed());
+        runtime.stop(&key).await.unwrap();
+        next.hold.notify_one();
+    }
+
+    #[tokio::test]
+    async fn image_dispatch_blocks_switch_only_until_driver_acknowledgement() {
+        let (store, runtime, agent) = harness("image-dispatch").await;
+        let key = AgentKey::Id(agent.id);
+        let dir = tempfile::tempdir().unwrap();
+        let prompt = image_prompt(dir.path(), agent.id);
+        let (events, session) = hold_prompt(&store, &runtime, &agent, prompt).await;
+        let switch = || runtime.set_model(&key, Some("next".into()), None);
+        assert!(
+            matches!(switch().await, Err(CoreError::Conflict(reason)) if reason.contains("投递"))
+        );
+        assert!(store.get_agent(&key).await.unwrap().model.is_none());
+        events
+            .send(SessionEventKind::TurnStarted { turn_id: None }.into())
+            .unwrap();
+        let live = runtime.live.lock().await[&agent.id].clone();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while live.inbox.dispatching.load(Ordering::Acquire) {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(switch().await.unwrap().model.as_deref(), Some("next"));
+        })
+        .await
+        .unwrap();
+        assert!(live.inbox.is_running());
+        session.hold.notify_one();
     }
 
     async fn person_carries_a_notice(
@@ -4947,7 +5771,11 @@ mod tests {
         let (_, session) = busy_agent(&store, &runtime, &agent).await;
         let id = agent.id;
         let generation = runtime.live.lock().await[&id].generation;
+        // TurnStarted acknowledges dispatch before persisting Running. Wait
+        // for its callback to finish before comparing the stale exit’s effect.
+        drop(runtime.unit(id).await.callbacks.lock().await);
         let before = store.get_agent(&AgentKey::Id(id)).await.unwrap().status;
+        assert_eq!(before, AgentStatus::Running);
         assert!(
             !handle_session_event(
                 &runtime.bus,
@@ -5264,7 +6092,11 @@ mod tests {
                 inbox: Arc::new(Inbox::default()),
                 control,
                 attachments: None,
+                committed_image: AtomicBool::new(true),
+                model: Mutex::new(SessionModel::new(&agent, None, true)),
                 steer: false,
+                codex: false,
+                codex_turn_file: None,
             }),
         );
 

@@ -4,7 +4,7 @@
 use std::time::{Duration, Instant, SystemTime};
 
 use chrono::Utc;
-use crossagents_core::{Account, DriverKind, EgressPolicy, ModelInfo};
+use crossagents_core::{Account, AccountModels, DriverKind, EgressPolicy, ModelInfo};
 use crossagents_drivers::{
     codex_native::{self, ModelCatalog},
     process,
@@ -21,6 +21,7 @@ pub(super) struct Snapshot {
     login: Option<(String, SystemTime, u64)>,
     cli_version: Option<String>,
     next_probe: Option<Instant>,
+    picker_at: Option<chrono::DateTime<Utc>>,
     good: Option<(Instant, Vec<ModelInfo>)>,
 }
 
@@ -40,55 +41,63 @@ impl Snapshot {
         account: &Account,
         plugins: &PluginRegistry,
         disk: ModelCatalog,
-    ) -> Vec<ModelInfo> {
+        force: bool,
+    ) -> AccountModels {
         // A sign-in or token replacement in the same directory must not reuse a prior login.
-        let login = account
-            .home
-            .join("auth.json")
-            .metadata()
-            .ok()
-            .and_then(|m| Some((account.id.clone(), m.modified().ok()?, m.len())));
+        let login = match super::Auth::read(&account.home) {
+            Err(_) => return AccountModels::new(self.fallback(disk), false),
+            Ok(Some(auth)) if auth.logged_in() => {
+                Some((account.id.clone(), auth.stamp.0, auth.stamp.1))
+            }
+            Ok(_) => None,
+        };
         if login != self.login {
             *self = Self {
                 login,
                 ..Self::default()
             };
         }
-        if self.login.is_none()
-            || plugins.models_pinned("codex")
-            || !super::Auth::read(&account.home)
-                .is_some_and(|a| a.api_key || a.access_token.is_some())
-        {
-            return disk.models;
+        // A disk-only configuration can report its catalog. Once this login
+        // has reliable CLI evidence, losing the CLI cannot supersede it.
+        let disk_only = !disk.models.is_empty() && self.good.is_none();
+        if self.login.is_none() {
+            return AccountModels::default();
+        }
+        if plugins.models_pinned("codex") {
+            return AccountModels::new(disk.models, disk_only);
         }
         let Ok(driver) = plugins.local_driver("codex", None) else {
-            return disk.models;
+            return AccountModels::new(disk.models, disk_only);
         };
         if driver.kind() != DriverKind::CODEX_NATIVE || !driver.installed() {
-            return disk.models;
+            return AccountModels::new(disk.models, disk_only);
         }
         // Use the actual profile's CLI, including its vendor shim and version cache.
         driver.probe_cli().await;
         let Some(located) = driver.cli_status().await.and_then(|s| s.located) else {
-            return disk.models;
+            return AccountModels::new(disk.models, disk_only);
         };
         let Some(config) = plugins.config("codex") else {
-            return disk.models;
+            return AccountModels::new(disk.models, disk_only);
         };
-        if config.too_old(located.version.as_deref()) {
-            return disk.models;
+        // Explicit command overrides can resolve even when the executable
+        // does not exist. That configuration has only a disk catalog.
+        if !located.path.is_file() || config.too_old(located.version.as_deref()) {
+            return AccountModels::new(disk.models, disk_only);
         }
         if self.cli_version != located.version {
             self.cli_version = located.version;
             self.next_probe = None;
         }
-        if current(&disk, self.cli_version.as_deref()) {
+        // A recently written cache can still predate an explicit revocation.
+        if !force && disk.fetched_at > self.picker_at && current(&disk, self.cli_version.as_deref())
+        {
             self.good = Some((Instant::now(), disk.models.clone()));
             self.next_probe = None;
-            return disk.models;
+            return AccountModels::new(disk.models, true);
         }
 
-        if self.next_probe.is_none_or(|at| Instant::now() >= at) {
+        if force || self.next_probe.is_none_or(|at| Instant::now() >= at) {
             let command = if config.native_command.is_empty() {
                 let mut argv = located.argv;
                 argv.push("app-server".into());
@@ -100,10 +109,11 @@ impl Snapshot {
             env.push(("CODEX_HOME".into(), account.home.display().to_string()));
             let policy = account.egress.unwrap_or(EgressPolicy::ProxyOnly);
             self.next_probe = Some(Instant::now() + RETRY);
+            let started = Utc::now();
             if process::check_proxy(&env, None, policy).await.is_ok()
                 && let Ok(mut models) = codex_native::list_models(command, &env).await
-                && !models.is_empty()
             {
+                // A complete, successful picker is authoritative even when empty.
                 // model/list typically omits context windows. A successful query may
                 // have refreshed the file, so use its metadata for matching ids only.
                 let latest = ModelCatalog::read(&account.home);
@@ -115,16 +125,20 @@ impl Snapshot {
                         .find(|m| m.id == model.id)
                     {
                         model.context_window = model.context_window.or(metadata.context_window);
+                        model.image = model.image.or(metadata.image);
                         model.efforts = model.efforts.take().or_else(|| metadata.efforts.clone());
                     }
                 }
                 self.next_probe = Some(Instant::now() + REFRESH);
+                self.picker_at = Some(Utc::now());
                 self.good = Some((Instant::now(), models.clone()));
-                return models;
+                return AccountModels::new(models, true).probed_at(started);
             }
             tracing::debug!(account = %account.id, "Codex picker unavailable, using cached models");
         }
-        self.fallback(disk)
+        // A fallback is display data only. It cannot replace a successful
+        // list or clear a model rejection recorded since that list was read.
+        AccountModels::new(self.fallback(disk), false)
     }
 
     fn fallback(&self, disk: ModelCatalog) -> Vec<ModelInfo> {

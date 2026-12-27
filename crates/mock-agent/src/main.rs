@@ -35,6 +35,10 @@ struct MockAgent {
     peer: Mutex<Option<RpcPeer>>,
     model: Mutex<String>,
     mode: Mutex<String>,
+    effort: Mutex<String>,
+    report_effort: bool,
+    offer_default_ids: bool,
+    reject_restore: bool,
     cancelled: Notify,
     script: Scripted,
     turns: Mutex<u32>,
@@ -43,6 +47,29 @@ struct MockAgent {
 }
 
 impl MockAgent {
+    async fn config_options(&self) -> Value {
+        let mut options = json!([{
+            "id": "model", "name": "Model", "category": "model", "type": "select",
+            "currentValue": self.model.lock().await.clone(),
+            "options": [ { "value": "mock-opus", "name": "Mock Opus" }, { "value": "mock-haiku", "name": "Mock Haiku" } ]
+        }]);
+        if self.offer_default_ids {
+            for id in ["auto", "default"] {
+                options[0]["options"].as_array_mut().unwrap().push(json!({
+                    "value": id, "name": id
+                }));
+            }
+        }
+        if self.report_effort {
+            options.as_array_mut().unwrap().push(json!({
+                "id":"effort", "category":"thought_level", "type":"select",
+                "currentValue":self.effort.lock().await.clone(),
+                "options":[{"value":"low","name":"Low"},{"value":"high","name":"High"}]
+            }));
+        }
+        options
+    }
+
     async fn peer(&self) -> RpcPeer {
         // `main` stores the peer right after spawning it; wait out that tiny window.
         loop {
@@ -196,6 +223,13 @@ impl MockAgent {
         if card {
             self.say(&session_id, "[instructions received] ").await;
         }
+        if self.report_effort {
+            self.say(
+                &session_id,
+                &format!("effort={} ", self.effort.lock().await),
+            )
+            .await;
+        }
         self.say(&session_id, &format!("echo(model={model},mode={mode}): "))
             .await;
         self.say(&session_id, &text).await;
@@ -269,11 +303,7 @@ impl RpcHandler for MockAgent {
                     "currentModeId": "default",
                     "availableModes": [ { "id": "default", "name": "Default" }, { "id": "bypassPermissions", "name": "Bypass" } ]
                 },
-                "configOptions": [{
-                    "id": "model", "name": "Model", "category": "model", "type": "select",
-                    "currentValue": "mock-opus",
-                    "options": [ { "value": "mock-opus", "name": "Mock Opus" }, { "value": "mock-haiku", "name": "Mock Haiku" } ]
-                }]
+                "configOptions": self.config_options().await
                 }))
             }
             "session/set_mode" => {
@@ -281,8 +311,19 @@ impl RpcHandler for MockAgent {
                 Ok(json!({}))
             }
             "session/set_config_option" => {
-                *self.model.lock().await = params["value"].as_str().unwrap_or_default().into();
-                Ok(json!({ "configOptions": [] }))
+                let value = params["value"].as_str().unwrap_or_default().to_owned();
+                if self.reject_restore && value == "mock-opus" {
+                    return Err(RpcError::new(-32602, "restore rejected"));
+                }
+                if params["configId"] == "effort" {
+                    *self.effort.lock().await = value;
+                } else {
+                    *self.model.lock().await = value;
+                    *self.effort.lock().await = "low".into();
+                }
+                Ok(
+                    json!({ "configOptions": if self.report_effort { self.config_options().await } else { json!([]) } }),
+                )
             }
             "session/prompt" => self.prompt(params).await,
             _ => Err(RpcError::method_not_found(method)),
@@ -296,8 +337,42 @@ impl RpcHandler for MockAgent {
     }
 }
 
+/// Antigravity keeps a child alive between prompts. A slow turn produces
+/// output but never a result, so only the driver's interrupt can end it.
+async fn antigravity() {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let args: Vec<_> = std::env::args().collect();
+    if args.iter().any(|a| a == "models") {
+        println!("mock-vision\nmock-text");
+        return;
+    }
+    let Some(model) = args.windows(2).find(|p| p[0] == "--model").map(|p| &p[1]) else {
+        return;
+    };
+    let mut lines = BufReader::new(tokio::io::stdin()).lines();
+    while let Ok(Some(line)) = lines.next_line().await {
+        if line.contains("[slow]") {
+            println!(
+                "{}",
+                json!({"event":"step_update","step_update":{
+                    "state":"ACTIVE","step_type":"agent_response","text_delta":format!("working {model}")
+                }})
+            );
+            std::future::pending::<()>().await;
+        }
+        println!(
+            "{}",
+            json!({"event":"result","result":{"status":"SUCCESS","response":format!("echo {model}")}})
+        );
+    }
+}
+
 #[tokio::main]
 async fn main() {
+    if std::env::args().nth(1).as_deref() == Some("antigravity") {
+        antigravity().await;
+        return;
+    }
     if std::env::args().nth(1).as_deref() == Some("app-server") {
         app_server::run().await;
         return;
@@ -310,6 +385,10 @@ async fn main() {
         peer: Mutex::new(None),
         model: Mutex::new("mock-opus".into()),
         mode: Mutex::new("default".into()),
+        effort: Mutex::new("low".into()),
+        reject_restore: std::env::args().any(|arg| arg == "--reject-restore"),
+        report_effort: std::env::args().any(|arg| arg == "--efforts"),
+        offer_default_ids: std::env::args().any(|arg| arg == "--offer-default-ids"),
         cancelled: Notify::new(),
         script: Scripted::default(),
         turns: Mutex::default(),

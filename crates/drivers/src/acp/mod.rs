@@ -113,16 +113,21 @@ impl AcpDriver {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
-        let session = AcpSession::start(AcpOptions {
-            launch,
-            mcp_servers: spec.mcp_servers,
-            permission: spec.permission,
-            model: spec.agent.model,
-            effort,
-            resume,
-            instructions: spec.instructions,
-            events: spec.events,
-        })
+        let exact = spec.agent.config[crossagents_core::driver::VERIFIED_MODEL].is_object();
+        let session = AcpSession::start_inner(
+            AcpOptions {
+                launch,
+                mcp_servers: spec.mcp_servers,
+                permission: spec.permission,
+                model: spec.agent.model,
+                effort,
+                resume,
+                instructions: spec.instructions,
+                events: spec.events,
+            },
+            None,
+            exact,
+        )
         .await?;
         Ok(Box::new(session))
     }
@@ -251,6 +256,9 @@ pub struct AcpSession {
     process: crate::launch::ProcessHandle,
     pending_instructions: Mutex<Option<String>>,
     config_options: Mutex<Vec<Value>>,
+    // Protected by turn. Defaults come from the protocol, never an empty ID.
+    defaults: Mutex<std::collections::HashMap<String, String>>,
+    previous_options: Mutex<Option<Vec<Value>>>,
     /// Session-cumulative token counts aggregated across `session/prompt` responses.
     cumulative_tokens: Mutex<TokenUsage>,
     /// Slash commands announced by the agent via `available_commands_update`.
@@ -276,7 +284,7 @@ fn emit(events: &mpsc::UnboundedSender<SessionEvent>, kind: SessionEventKind) {
 impl AcpSession {
     /// Spawns the agent, performs the ACP handshake and opens a session.
     pub async fn start(opts: AcpOptions) -> Result<Self, CoreError> {
-        Self::start_inner(opts, None).await
+        Self::start_inner(opts, None, false).await
     }
 
     /// Opens the ACP side of an Antigravity conversation for an image turn.
@@ -285,12 +293,13 @@ impl AcpSession {
         opts: AcpOptions,
         image: ImageTurnOptions,
     ) -> Result<Self, CoreError> {
-        Self::start_inner(opts, Some(image)).await
+        Self::start_inner(opts, Some(image), false).await
     }
 
     async fn start_inner(
         opts: AcpOptions,
         image: Option<ImageTurnOptions>,
+        exact: bool,
     ) -> Result<Self, CoreError> {
         let AcpOptions {
             launch,
@@ -448,6 +457,14 @@ impl AcpSession {
             // Opening instructions are sent ahead of the first prompt; a resumed
             // session already has them in its history.
             pending_instructions: Mutex::new(if resumed { None } else { instructions }),
+            defaults: Mutex::new(
+                Self::model_option(&initial_options)
+                    .zip(Self::effort_option(&initial_options))
+                    .map(|(m, e)| (m.current, e.current))
+                    .into_iter()
+                    .collect(),
+            ),
+            previous_options: Mutex::new(None),
             config_options: Mutex::new(initial_options),
             cumulative_tokens: Mutex::new(TokenUsage::default()),
             commands,
@@ -468,20 +485,32 @@ impl AcpSession {
         if let Some(image) = image {
             tokio::time::timeout(INIT_TIMEOUT, async {
                 // The native driver configures bypass at launch and other modes below.
-                this.configure(&session, PermissionPolicy::Deny, model.as_deref(), None)
-                    .await;
+                this.configure(
+                    &session,
+                    PermissionPolicy::Deny,
+                    model.as_deref(),
+                    None,
+                    false,
+                )
+                .await?;
                 this.configure_image_turn(&session, &image).await
             })
             .await
             .map_err(|_| CoreError::Agent("Antigravity ACP configuration timed out".into()))??;
         } else {
-            this.configure(
-                &session,
-                permission,
-                model.as_deref(),
-                effort.as_deref(),
-            )
-            .await;
+            if let Err(err) = this
+                .configure(
+                    &session,
+                    permission,
+                    model.as_deref(),
+                    effort.as_deref(),
+                    exact,
+                )
+                .await
+            {
+                this.shutdown().await;
+                return Err(err);
+            }
         }
         Ok(this)
     }
@@ -558,7 +587,8 @@ impl AcpSession {
         permission: PermissionPolicy,
         model: Option<&str>,
         effort: Option<&str>,
-    ) {
+        exact: bool,
+    ) -> Result<(), CoreError> {
         let warn = |message: String| emit(&self.events, SessionEventKind::Warning { message });
 
         if permission == PermissionPolicy::Bypass
@@ -594,9 +624,88 @@ impl AcpSession {
             }
         }
 
-        if let Err(err) = self.apply_model_and_effort(model, effort, false).await {
-            warn(err.to_string());
+        self.apply_model_and_effort(model, effort, exact).await
+    }
+
+    fn model_option(options: &[Value]) -> Option<wire::SelectOption> {
+        find_select_option(options, |id, cat| cat == Some("model") || id == "model")
+    }
+
+    fn effort_option(options: &[Value]) -> Option<wire::SelectOption> {
+        find_select_option(options, |id, cat| {
+            matches!(
+                cat,
+                Some("thought_level" | "reasoning_effort" | "effort" | "thinking")
+            ) || matches!(
+                id,
+                "thought_level" | "reasoning_effort" | "effort" | "thinking" | "thinking_level"
+            )
+        })
+    }
+
+    // The model and effort are separate RPCs. If restoring either fails,
+    // close this process before releasing the turn lock to a queued prompt.
+    async fn restore_or_close(&self, previous: &[Value]) -> Result<(), CoreError> {
+        if let Err(err) = self.restore_options(previous).await {
+            // Regular shutdown suppresses the process watcher. Tell the Hub
+            // to discard this live generation as soon as it becomes unsafe.
+            self.shutting_down.store(true, Ordering::SeqCst);
+            emit(
+                &self.events,
+                SessionEventKind::Exited {
+                    message: "ACP selection could not be restored. Session closed.".into(),
+                    cause: None,
+                    code: None,
+                },
+            );
+            self.shutdown().await;
+            return Err(err);
         }
+        Ok(())
+    }
+
+    fn check_open(&self) -> Result<(), CoreError> {
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return Err(CoreError::Agent("ACP session is closed".into()));
+        }
+        Ok(())
+    }
+
+    // A successful model request can replace the option list (even with []) and
+    // reset effort. Replay the original wire IDs in order, without looking them
+    // up in the replacement list. Never treat a blank currentValue as a value.
+    async fn restore_options(&self, previous: &[Value]) -> Result<(), CoreError> {
+        let mut options = self.config_options.lock().await;
+        if *options == previous {
+            return Ok(());
+        }
+        let old_model = Self::model_option(previous);
+        let changed = old_model != Self::model_option(&options);
+        let old_effort = Self::effort_option(previous);
+        for option in [old_model.filter(|_| changed), old_effort]
+            .into_iter()
+            .flatten()
+        {
+            if option.current.is_empty() {
+                return Err(CoreError::Agent(format!(
+                    "missing previous ACP value for {}",
+                    option.id
+                )));
+            }
+            self.peer
+                .request::<_, Value>(
+                    method::SESSION_SET_CONFIG_OPTION,
+                    SetSessionConfigOptionRequest {
+                        session_id: self.session_id.clone(),
+                        config_id: option.id,
+                        value: option.current,
+                    },
+                )
+                .await
+                .map_err(|err| CoreError::Agent(format!("cannot restore ACP selection: {err}")))?;
+        }
+        *options = previous.to_vec();
+        Ok(())
     }
 
     async fn apply_model_and_effort(
@@ -608,6 +717,7 @@ impl AcpSession {
         let warn = |message: String| emit(&self.events, SessionEventKind::Warning { message });
         let mut options = self.config_options.lock().await;
         let mut suffix_effort: Option<String> = None;
+        let mut changed_model = false;
 
         if let Some(wanted) = model {
             let Some(option) =
@@ -617,12 +727,14 @@ impl AcpSession {
                     "agent offers no model option; relying on its default instead of {wanted:?}"
                 );
                 if strict {
-                    return Err(CoreError::Unsupported(msg));
+                    return Err(CoreError::Agent(format!(
+                        "no ACP model option for {wanted:?}, select another model"
+                    )));
                 }
                 warn(msg);
                 return Ok(());
             };
-            let Some(value) = option.resolve(wanted) else {
+            let Some(value) = option.resolve_model(wanted, strict) else {
                 let available: Vec<_> = option.values.iter().map(|v| v.value.as_str()).collect();
                 let msg = format!(
                     "model {wanted:?} not offered (available: {})",
@@ -654,11 +766,23 @@ impl AcpSession {
                     .await
                 {
                     Ok(reply) => {
+                        changed_model = true;
                         if let Ok(parsed) =
                             serde_json::from_value::<SetSessionConfigOptionResponse>(reply)
-                            && let Some(updated) = parsed.config_options
+                            && let Some(mut updated) = parsed.config_options
                         {
+                            if Self::model_option(&updated).is_none()
+                                && let Some(mut model) =
+                                    options.iter().find(|o| o["id"] == option.id).cloned()
+                            {
+                                model["currentValue"] = value.value.clone().into();
+                                updated.push(model);
+                            }
                             *options = updated;
+                        } else if let Some(item) =
+                            options.iter_mut().find(|item| item["id"] == option.id)
+                        {
+                            item["currentValue"] = value.value.clone().into();
                         }
                     }
                     Err(err) => {
@@ -672,18 +796,45 @@ impl AcpSession {
             }
         }
 
-        let wanted_effort = effort.or(suffix_effort.as_deref());
+        let effort_option = Self::effort_option(&options);
+        let mut reset = None;
+        if let Some(option) = &effort_option
+            && let Some(model) = Self::model_option(&options)
+        {
+            let mut defaults = self.defaults.lock().await;
+            if changed_model && !option.current.is_empty() {
+                defaults
+                    .entry(model.current.clone())
+                    .or_insert_with(|| option.current.clone());
+            }
+            if strict && effort == Some("") {
+                reset = Some(
+                    defaults
+                        .get(&model.current)
+                        .filter(|s| !s.is_empty())
+                        .cloned()
+                        .ok_or_else(|| CoreError::Agent("unknown default ACP effort".into()))?,
+                );
+            }
+        }
+        let wanted_effort = reset
+            .as_deref()
+            .or(effort)
+            .or(suffix_effort.as_deref())
+            .filter(|e| !e.is_empty());
+        if strict
+            && let Some(wanted) = wanted_effort
+            && !effort_option
+                .as_ref()
+                .is_some_and(|opt| opt.values.iter().any(|v| v.value == wanted))
+        {
+            return Err(CoreError::Agent(format!(
+                "ACP effort {wanted:?} unavailable, select another effort"
+            )));
+        }
         if let Some(wanted_effort) = wanted_effort
-            && let Some(effort_opt) = find_select_option(&options, |id, cat| {
-                matches!(
-                    cat,
-                    Some("thought_level" | "reasoning_effort" | "effort" | "thinking")
-                ) || matches!(
-                    id,
-                    "thought_level" | "reasoning_effort" | "effort" | "thinking" | "thinking_level"
-                )
-            })
-            && let Some(effort_val) = effort_opt.resolve(wanted_effort)
+            && let Some(effort_opt) = effort_option
+            && let Some(effort_val) = effort_opt.resolve_model(wanted_effort, strict)
             && effort_val.value != effort_opt.current
         {
             let request = SetSessionConfigOptionRequest {
@@ -700,8 +851,13 @@ impl AcpSession {
                     if let Ok(parsed) =
                         serde_json::from_value::<SetSessionConfigOptionResponse>(reply)
                         && let Some(updated) = parsed.config_options
+                        && !updated.is_empty()
                     {
                         *options = updated;
+                    } else if let Some(item) =
+                        options.iter_mut().find(|item| item["id"] == effort_opt.id)
+                    {
+                        item["currentValue"] = effort_val.value.clone().into();
                     }
                 }
                 Err(err) => {
@@ -782,6 +938,7 @@ impl AcpSession {
     /// Sends one turn's blocks and waits for it to end.
     async fn run_prompt(&self, prompt: Vec<ContentBlock>) -> Result<TurnOutcome, CoreError> {
         let _turn = self.turn.lock().await;
+        self.check_open()?;
         emit(
             &self.events,
             SessionEventKind::TurnStarted { turn_id: None },
@@ -844,6 +1001,45 @@ impl Drop for AcpCompactingGuard<'_> {
 
 #[async_trait]
 impl DriverSession for AcpSession {
+    async fn set_model_exact(
+        &self,
+        model: Option<&str>,
+        effort: Option<&str>,
+    ) -> Result<(), CoreError> {
+        let _turn = self.turn.lock().await;
+        self.check_open()?;
+        let previous = self.config_options.lock().await.clone();
+        // A select without a current value cannot be restored after a partial
+        // switch. Refuse it before the first mutating request.
+        if [
+            Self::model_option(&previous),
+            Self::effort_option(&previous),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|opt| opt.current.is_empty())
+        {
+            return Err(CoreError::Agent("missing current ACP selection".into()));
+        }
+        if let Err(err) = self.apply_model_and_effort(model, effort, true).await {
+            self.restore_or_close(&previous).await?;
+            return Err(err);
+        }
+        *self.previous_options.lock().await = Some(previous);
+        Ok(())
+    }
+
+    async fn restore_model_exact(&self) -> Result<(), CoreError> {
+        let _turn = self.turn.lock().await;
+        let mut previous = self.previous_options.lock().await;
+        let options = previous
+            .as_deref()
+            .ok_or_else(|| CoreError::Agent("no ACP switch to restore".into()))?;
+        self.restore_or_close(options).await?;
+        *previous = None;
+        Ok(())
+    }
+
     fn session_id(&self) -> &str {
         &self.session_id
     }
@@ -884,6 +1080,7 @@ impl DriverSession for AcpSession {
             .turn
             .try_lock()
             .map_err(|_| CoreError::Conflict("a turn is already running".into()))?;
+        self.check_open()?;
         let guard = AcpCompactingGuard::arm(&self.compacting);
         let response: PromptResponse = self
             .peer

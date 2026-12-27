@@ -319,6 +319,25 @@ impl DriverInfo for StdioDriverInfo {
             .unwrap_or_else(|| self.default_capabilities.clone())
     }
 
+    fn discovered_models(&self) -> Vec<crossagents_core::ModelInfo> {
+        let Some(snapshot) = self.plugin_snapshot().filter(|s| s.name == self.name) else {
+            return Vec::new();
+        };
+        snapshot
+            .models
+            .into_iter()
+            .map(|id| crossagents_core::ModelInfo {
+                efforts: snapshot
+                    .efforts_by_model
+                    .get(&id)
+                    .cloned()
+                    .or_else(|| (!snapshot.efforts.is_empty()).then(|| snapshot.efforts.clone())),
+                id,
+                ..Default::default()
+            })
+            .collect()
+    }
+
     fn models(&self) -> Vec<String> {
         if self.pinned_models {
             return self.default_models.clone();

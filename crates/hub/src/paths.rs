@@ -532,6 +532,8 @@ pub struct HubConfig {
     /// (`[accounts] detect`, on by default; off in [`HubConfig::new`] so tests never touch
     /// the user's own logins).
     pub detect_accounts: bool,
+    /// Probe every default driver at startup. Isolated fixtures probe only their mock.
+    pub probe_defaults: bool,
     /// `[accounts] egress_default`: policy for accounts that do not name one, in place of
     /// the provider default.
     pub egress_default: Option<EgressPolicy>,
@@ -576,6 +578,7 @@ impl HubConfig {
             mcp_servers: Vec::new(),
             codex_usage_url: None,
             detect_accounts: false,
+            probe_defaults: true,
             egress_default: None,
             egress_by_provider: BTreeMap::new(),
             egress_by_account: BTreeMap::new(),
@@ -636,6 +639,7 @@ impl HubConfig {
             mcp_servers,
             codex_usage_url: config.accounts.codex_usage_url,
             detect_accounts: config.accounts.detect.unwrap_or(true),
+            probe_defaults: true,
             egress_default: config.accounts.egress_default,
             egress_by_provider: config.accounts.egress_by_provider,
             egress_by_account: config.accounts.egress_by_account,

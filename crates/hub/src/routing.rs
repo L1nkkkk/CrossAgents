@@ -99,9 +99,13 @@ pub async fn route(
     let store = host.bus.store();
     let accounts = &host.accounts;
     let template = store.get_agent(&AgentKey::Id(template)).await?;
+    if crate::runtime::is_remote_agent(&template) {
+        return Ok(RouteDecision::default());
+    }
     let mut failed_now = None;
     if let Some(limited) = limited
         && let Ok(agent) = store.get_agent(&AgentKey::Id(limited)).await
+        && !crate::runtime::is_remote_agent(&agent)
         && let Some(id) = accounts.account_for(&agent).await
     {
         accounts.mark_reached(&id, "rate limited");
@@ -116,10 +120,46 @@ pub async fn route(
     // paused itself on a risk signal is left out entirely — excluded, not ranked lower — and
     // is never probed or retried (docs/ACCOUNT-RISK.md 「风控熔断」).
     let current = accounts.account_for(&template).await;
+    let managed = crossagents_core::driver::selected_model_account(&template).is_some()
+        || host
+            .runtime
+            .plugins()
+            .model_snapshot(&template.plugin)
+            .is_some_and(|s| s.data.is_some());
+    if managed
+        && let Err(err) = host
+            .runtime
+            .validate_saved_model(&mut template.clone())
+            .await
+    {
+        return Ok(RouteDecision {
+            route: Route::Exhausted {
+                reason: err.to_string(),
+            },
+            chosen: current,
+            current_usable: false,
+            ..Default::default()
+        });
+    }
     let mut weighed = Vec::new();
     for account in store.list_accounts().await? {
         if account.provider != template.plugin {
             continue;
+        }
+        if managed {
+            let mut candidate = template.clone();
+            if !candidate.config.is_object() {
+                candidate.config = serde_json::json!({});
+            }
+            candidate.config["account"] = account.id.clone().into();
+            if host
+                .runtime
+                .validate_saved_model(&mut candidate)
+                .await
+                .is_err()
+            {
+                continue;
+            }
         }
         weighed.push(Weighed {
             id: account.id.clone(),
@@ -228,6 +268,9 @@ pub async fn route(
         let Ok(mate) = store.get_agent(&AgentKey::Id(*mate)).await else {
             continue;
         };
+        if crate::runtime::is_remote_agent(&mate) {
+            continue;
+        }
         let mate_account = accounts.account_for(&mate).await;
         if mate_account.is_some() && mate_account == current {
             continue;
@@ -589,6 +632,7 @@ mod tests {
         async fn status(&self, _account: &Account) -> AccountStatus {
             self.reads.fetch_add(1, Ordering::SeqCst);
             AccountStatus {
+                login_unknown: false,
                 logged_in: true,
                 auth_mode: None,
                 email: None,
@@ -692,6 +736,7 @@ mod tests {
     #[test]
     fn only_a_soon_and_largely_unused_window_is_expiring() {
         let status = |used: f64, resets_in: ChronoDuration| AccountStatus {
+            login_unknown: false,
             logged_in: true,
             auth_mode: None,
             email: None,

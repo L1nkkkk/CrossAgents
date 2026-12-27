@@ -5,13 +5,41 @@ import type { Capabilities } from "@bindings/Capabilities";
 import type { DeliveryStatus } from "@bindings/DeliveryStatus";
 import type { Run } from "@bindings/Run";
 import type { RunDetail } from "@bindings/RunDetail";
-import { api, errorText } from "../api";
+import { api, ApiError, errorText } from "../api";
 import { HeldFiles, MiniFiles, useHeld } from "../attach";
 import { ErrorBox, Icon, Vendor, displayName, useAgents } from "../components";
 import { useCompact } from "../contextusage";
-import { useHubData } from "../hub";
+import { useHubData, retryVendorCatalog } from "../hub";
 import { useNodePlugins } from "../nodes";
-import { supportNote } from "../lib/attachments";
+import { imageRestriction, supportNote } from "../lib/attachments";
+import { accountOf, effortOf } from "../lib/models";
+import {
+  accountsForNode,
+  catalogForAgent,
+  continuationImageLimited,
+  continuationModel,
+  continuationSendBlock,
+  effortForModelPick,
+  findModel,
+  modelBindingStamp,
+  resolveModelQuery,
+  switchedAgentOverride,
+  validateSelection,
+  type CatalogModel,
+  type SearchHit,
+  type SwitchedAgentSnapshot,
+} from "../lib/accountCatalog";
+import {
+  catalogRefreshBlockReason,
+  currentCatalogRefresh,
+  requestCatalogRefresh,
+  useCatalogRefresh,
+  vendorCatalogBlockReason,
+} from "../lib/catalogSync";
+import { selectionGateProblem } from "../lib/selectionGate";
+import { runSessionModelSwitch } from "../lib/sessionSwitch";
+import { selectionActionError } from "../lib/vendorSources";
+import { useQuota } from "./Quota";
 // `draft` is this file's word for the text being typed, so the module keeps the plural.
 import * as drafts from "../lib/draft";
 import { queueHeading } from "../lib/delivery";
@@ -104,11 +132,53 @@ export function Composer({
 }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
+  const [modelChoices, setModelChoices] = useState<{ query: string; hits: SearchHit[]; source: string }>();
+  const [switched, setSwitched] = useState<SwitchedAgentSnapshot<Agent>>();
   const [deferred, setDeferred] = useState<string[]>([]);
   const [keepNote, setKeepNote] = useState<string>();
   const ref = useRef<HTMLTextAreaElement>(null);
+  const liveDraft = useRef(draft);
+  liveDraft.current = draft;
   const plugins = useNodePlugins(agent.node);
+  const quota = useQuota();
+  const catalogRefresh = useCatalogRefresh();
   const allAgents = useAgents();
+  const pluginInfo = plugins.data?.find((p) => p.name === agent.plugin);
+  const accountsLoaded = quota.data !== undefined;
+  const nodeAccounts = accountsForNode(quota.data?.accounts ?? [], agent.node);
+  // Right after an explicit switch the Hub's updated Agent answers before the transcript
+  // refresh arrives; use its marker so the new model's capability applies immediately. Any
+  // authoritative update (including a later effort change) ends the temporary snapshot.
+  const currentAgent = switchedAgentOverride(agent, switched) ?? agent;
+  const view = catalogForAgent(pluginInfo, currentAgent, accountOf(currentAgent), nodeAccounts, { accountsLoaded });
+  const activeEffort = effortOf(currentAgent.config);
+  const catalogDataReady = plugins.data !== undefined && accountsLoaded;
+  const modelProblem =
+    agent.plugin === "external" || !catalogDataReady
+      ? undefined
+      : validateSelection(view, currentAgent.model, activeEffort);
+  const boundModel = findModel(view, currentAgent.model);
+  const boundAttachmentModel = continuationModel(currentAgent.config, {
+    id: currentAgent.model ?? undefined,
+    name: boundModel?.name ?? currentAgent.model ?? undefined,
+  });
+  const selectionBlock = catalogRefreshBlockReason(catalogRefresh);
+  const vendorBlock = vendorCatalogBlockReason(agent.plugin, pluginInfo?.model_revision, catalogRefresh);
+  const gateSources = {
+    plugins: plugins.data,
+    ...(plugins.error ? { pluginsError: plugins.error } : {}),
+    accounts: quota.data?.accounts,
+    ...(quota.error ? { quotaError: quota.error } : {}),
+    refresh: catalogRefresh,
+    node: agent.node,
+  };
+  const gateBlock = (refresh: typeof catalogRefresh = catalogRefresh) =>
+    selectionGateProblem({ ...gateSources, refresh }, agent.plugin);
+  const modelSwitchBlock = gateBlock() ?? selectionBlock ?? vendorBlock;
+  const dataGateBlock =
+    modelSwitchBlock && modelSwitchBlock !== selectionBlock && modelSwitchBlock !== vendorBlock
+      ? modelSwitchBlock
+      : undefined;
   const sessionRefs = useSessionRefs(setError);
   const mention = useMention(ref, setDraft, [
     ...sessionMentionsFor(allAgents.data ?? [], sessionRefs.add, agent.id),
@@ -149,8 +219,27 @@ export function Composer({
   const steer = canSteer(capabilities);
   const plan = plans.find((d) => !deferred.includes(d.run.id));
   const support = capabilities?.attachments ?? null;
-  const files = useHeld(setError, support, driver);
+  const files = useHeld(setError, support, driver, boundAttachmentModel);
+  // Continuing a bound session keeps the capability it started with; a newer catalog's
+  // same-ID image=false does not retroactively restrict attachments it already accepted.
+  const attachmentImageLimited = continuationImageLimited({
+    config: currentAgent.config,
+    supportImage: support ? support.image : null,
+  });
+  const attachmentProblem = attachmentImageLimited
+    ? imageRestriction(files.held, {
+        id: boundAttachmentModel?.id ?? currentAgent.model ?? undefined,
+        name: boundAttachmentModel?.name ?? currentAgent.model ?? undefined,
+        image: false,
+      })
+    : undefined;
   const note = supportNote(support, driver);
+
+  useEffect(() => {
+    if (switched && (switched.agentId !== agent.id || modelBindingStamp(agent) !== switched.fromStamp)) {
+      setSwitched(undefined);
+    }
+  }, [agent, switched]);
 
   useLayoutEffect(() => {
     const el = ref.current;
@@ -185,6 +274,57 @@ export function Composer({
     return () => clearTimeout(timer);
   }, [draft, files.held, agent.id]);
 
+  /** Switches this session to a confirmed catalog model (real ID), never an alias guess. */
+  async function switchModel(model: CatalogModel, source?: string) {
+    setBusy(true);
+    setError(undefined);
+    try {
+      const outcome = await runSessionModelSwitch({
+        readDraft: () => liveDraft.current,
+        ...(source !== undefined ? { source } : {}),
+        prepare: () => {
+          const blocked = gateBlock(currentCatalogRefresh());
+          if (blocked) return { error: blocked };
+          if (!pluginInfo || !catalogDataReady) {
+            return { error: `当前驱动（${agent.plugin}）的模型目录尚未加载完成，请稍后再试` };
+          }
+          if (!view || view.loginMissing) {
+            return { error: view?.problem ?? "当前登录不可用，请重新选择账号和模型" };
+          }
+          const problem = validateSelection(view, model.id, undefined);
+          if (problem) return { error: problem.reason };
+          const nextEffort = effortForModelPick(view, model.id, activeEffort);
+          return { run: () => api.setModel(agent.id, model.id, nextEffort) };
+        },
+        onStale: () => setModelChoices(undefined),
+      });
+      if (!outcome.ok) {
+        const cause = outcome.cause;
+        setError(
+          cause
+            ? selectionActionError(errorText(cause), cause instanceof ApiError ? cause.status : undefined)
+            : outcome.error,
+        );
+        if (cause instanceof ApiError && cause.status === 409) void requestCatalogRefresh();
+        return;
+      }
+      setSwitched({
+        agentId: agent.id,
+        fromStamp: modelBindingStamp(agent),
+        agent: outcome.updated,
+      });
+      setModelChoices(undefined);
+      // Clear the draft only when it is still the one the switch was submitted with; edits
+      // typed while the Hub answered remain in the composer.
+      if (outcome.draftCleared) {
+        setDraft("");
+        drafts.forget({ kind: "session", agent: agent.id });
+      }
+    } finally {
+      setBusy(false);
+    }
+  }
+
   /** `queue`: behind the running turn. `now`: interrupt it and send this. `steer`: into it. */
   async function send(mode: "queue" | "now" | "steer" = "queue") {
     const text = draft.trim();
@@ -194,25 +334,39 @@ export function Composer({
     // `/model <query>` switches this session's model from the composer without sending a turn.
     const slashModel = !held.length && !refs.length && agent.plugin !== "external" ? /^\/model\s+(.+)$/i.exec(text) : null;
     if (slashModel) {
-      const q = slashModel[1].trim().toLowerCase();
-      setBusy(true);
+      const query = slashModel[1].trim();
       setError(undefined);
-      try {
-        const res = await api.listPlugins();
-        const models = res.plugins.find((p) => p.name === agent.plugin)?.models ?? [];
-        const hit = models.find((m) => m.toLowerCase().includes(q));
-        if (!hit) {
-          setError(`当前驱动（${agent.plugin}）找不到匹配「${q}」的模型`);
-          return;
-        }
-        await api.setModel(agent.id, hit);
-        setDraft("");
-        drafts.forget({ kind: "session", agent: agent.id });
-      } catch (err) {
-        setError(errorText(err));
-      } finally {
-        setBusy(false);
+      const blocked = gateBlock(currentCatalogRefresh());
+      if (blocked) {
+        setError(blocked);
+        return;
       }
+      if (!pluginInfo || !catalogDataReady) {
+        setError(`当前驱动（${agent.plugin}）的模型目录尚未加载完成，请稍后再试`);
+        return;
+      }
+      if (!view || view.loginMissing) {
+        setError(view?.problem ?? "当前登录不可用，请重新选择账号和模型");
+        return;
+      }
+      const resolution = resolveModelQuery(view, query);
+      if (resolution.kind === "none") {
+        setError(`当前驱动（${agent.plugin}）找不到匹配「${query}」的模型`);
+        return;
+      }
+      if (resolution.kind === "choose") {
+        // Fuzzy/ambiguous: show real candidates bound to this draft and wait for confirmation.
+        setModelChoices({ query, hits: resolution.hits, source: draft });
+        return;
+      }
+      await switchModel(resolution.model, draft);
+      return;
+    }
+    // Continuing an existing session keeps its own binding; only an explicit switch validates
+    // the catalog. Explicit model image limits still apply to attachments actually sent.
+    const sendBlock = continuationSendBlock({ attachmentProblem });
+    if (sendBlock) {
+      setError(sendBlock);
       return;
     }
     setBusy(true);
@@ -266,6 +420,37 @@ export function Composer({
   return (
     <div className="composer-wrap">
       {error && <ErrorBox error={error} />}
+      {attachmentProblem && !error && <ErrorBox error={attachmentProblem} />}
+      {modelProblem && !error && !attachmentProblem && (
+        <div className="small dim" role="status">
+          {modelProblem.reason} 现有会话继续沿用原绑定；如需更换可在模型菜单中重新选择。
+        </div>
+      )}
+      {catalogRefresh.pending && <div className="small dim" role="status">模型目录刷新中，请稍候…</div>}
+      {catalogRefresh.phase === "failed" && (
+        <div className="small danger" role="alert">
+          {selectionBlock}{" "}
+          <button className="ghost small" type="button" onClick={() => void requestCatalogRefresh()}>
+            重试刷新
+          </button>
+        </div>
+      )}
+      {vendorBlock && !catalogRefresh.pending && catalogRefresh.phase !== "failed" && (
+        <div className="small danger" role="alert">
+          {vendorBlock}{" "}
+          <button className="ghost small" type="button" onClick={() => void retryVendorCatalog()}>
+            重新同步
+          </button>
+        </div>
+      )}
+      {dataGateBlock && !catalogRefresh.pending && catalogRefresh.phase !== "failed" && (
+        <div className="small danger" role="alert">
+          {dataGateBlock}{" "}
+          <button className="ghost small" type="button" onClick={() => void requestCatalogRefresh()}>
+            重试读取目录
+          </button>
+        </div>
+      )}
       {compact.error && <ErrorBox error={compact.error} />}
       {plans.length > 0 && (
         <button className="dock-recall" onClick={() => setDeferred([])}>
@@ -289,6 +474,25 @@ export function Composer({
         {sessionRefs.dragOver && <div className="composer-drop-hint">松手引用该会话（只读上下文）</div>}
         {slash.menu}
         {mention.menu}
+        {modelChoices && (
+          <div className="model-choices" role="group" aria-label="选择要切换的模型">
+            <span className="small muted">「{modelChoices.query}」需要确认模型，请选择要切换到的真实模型：</span>
+            {modelChoices.hits.map((hit) => (
+              <button
+                key={hit.model.id}
+                type="button"
+                className="chip"
+                title={hit.model.id}
+                onClick={() => void switchModel(hit.model, modelChoices.source)}
+              >
+                {hit.model.name} · {hit.model.id}
+              </button>
+            ))}
+            <button type="button" className="ghost small" onClick={() => setModelChoices(undefined)}>
+              取消
+            </button>
+          </div>
+        )}
         <HeldSessionRefs refs={sessionRefs.held} onRemove={sessionRefs.remove} onCycleMode={sessionRefs.cycleMode} />
         <HeldFiles files={files.held} onRemove={files.remove} />
         {keepNote && <div className="small dim">{keepNote}</div>}
@@ -299,7 +503,9 @@ export function Composer({
           rows={1}
           value={draft}
           onChange={(e) => {
-            setDraft(e.target.value);
+            const next = e.target.value;
+            setDraft(next);
+            setModelChoices((choices) => choices && choices.source === next ? choices : undefined);
             slash.sync();
             mention.sync();
           }}
@@ -316,7 +522,7 @@ export function Composer({
               <Vendor plugin={agent.plugin} model={agent.model} />
             </span>
           ) : (
-            <ModelEffortPicks agent={agent} />
+            <ModelEffortPicks agent={currentAgent} />
           )}
           {capabilities?.resume && (
             <span className="chip" tabIndex={0} title="可恢复：这个会话的进程停了或 hub 重启后，下次发消息会用同一个 session id 接着聊，上下文还在" aria-label="可恢复：进程停止后，下次发消息会接着同一个会话，上下文还在">
@@ -331,7 +537,13 @@ export function Composer({
               <Icon name="stop" size={14} />
             </button>
           ) : (
-            <button className="primary send" disabled={busy || (!draft.trim() && !files.held.length && !sessionRefs.held.length)} onClick={() => send()} aria-label="发送">
+            <button
+              className="primary send"
+              disabled={busy || Boolean(attachmentProblem) || (!draft.trim() && !files.held.length && !sessionRefs.held.length)}
+              onClick={() => send()}
+              aria-label="发送"
+              title={attachmentProblem ?? (draft.trim().startsWith("/model") ? modelSwitchBlock : undefined)}
+            >
               <Icon name="send" size={16} />
             </button>
           )}
@@ -356,6 +568,7 @@ function PlanDock({ run, onDone, onReply }: { run: Run; onDone: () => void; onRe
   const [error, setError] = useState<string>();
   const ref = useRef<HTMLDivElement>(null);
   const choices = usePlanApproval(run, busy);
+  const catalogRefresh = useCatalogRefresh();
 
   useEffect(() => ref.current?.focus(), []);
 
@@ -368,7 +581,7 @@ function PlanDock({ run, onDone, onReply }: { run: Run; onDone: () => void; onRe
     } catch (err) {
       // A task the hub will not hand out says why on its own row (usePlanApproval refuses);
       // anything else is about the run as a whole.
-      const text = errorText(err);
+      const text = selectionActionError(errorText(err), err instanceof ApiError ? err.status : undefined);
       if (!Object.keys(refusedTasks(text, run.plan.map((t) => t.key))).length) setError(text);
     } finally {
       setBusy(false);
@@ -397,6 +610,15 @@ function PlanDock({ run, onDone, onReply }: { run: Run; onDone: () => void; onRe
           </a>
         </header>
         <div className="plan-dock-body">
+          {catalogRefresh.pending && <div className="small dim" role="status">模型目录刷新中，请稍候…</div>}
+          {catalogRefresh.phase === "failed" && (
+            <div className="small danger" role="alert">
+              {catalogRefreshBlockReason(catalogRefresh)}{" "}
+              <button type="button" className="ghost small" onClick={() => void requestCatalogRefresh()}>
+                重试刷新模型目录
+              </button>
+            </div>
+          )}
           <PlanTasks run={run} pick={choices.pick} />
           {run.note && <div className="small muted plan-dock-note">上次驳回：{run.note}</div>}
           {choices.settings}

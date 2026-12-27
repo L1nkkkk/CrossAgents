@@ -72,6 +72,7 @@ import type { SetPluginAutoTrustRequest } from "@bindings/SetPluginAutoTrustRequ
 import type { VendorSourcesResponse } from "@bindings/VendorSourcesResponse";
 import type { SyncVendorSourcesRequest } from "@bindings/SyncVendorSourcesRequest";
 import type { InstallVendorRequest } from "@bindings/InstallVendorRequest";
+import type { RollbackVendorRequest } from "@bindings/RollbackVendorRequest";
 import type { UninstallVendorRequest } from "@bindings/UninstallVendorRequest";
 import type { SaveVendorSourceRequest } from "@bindings/SaveVendorSourceRequest";
 import type { ExtensionsResponse } from "@bindings/ExtensionsResponse";
@@ -498,6 +499,9 @@ export const api = {
   /** Downloads, verifies SHA-256, installs and hot-reloads one catalog entry (`admin`, person). */
   installVendor: (req: InstallVendorRequest) =>
     request<VendorSourcesResponse>("POST", "/v1/vendor-sources/install", req),
+  /** Rolls the managed official Codex overlay back to the previously selected release. */
+  rollbackVendor: (req: RollbackVendorRequest) =>
+    request<VendorSourcesResponse>("POST", "/v1/vendor-sources/rollback", req),
   /** Removes an installed external vendor or built-in overlay directory (`admin`, person). */
   uninstallVendor: (req: UninstallVendorRequest) =>
     request<VendorSourcesResponse>("POST", "/v1/vendor-sources/uninstall", req),

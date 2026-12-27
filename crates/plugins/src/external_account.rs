@@ -25,8 +25,8 @@ use async_trait::async_trait;
 use chrono::Utc;
 use crossagents_core::process::spawn_tree_strict;
 use crossagents_core::{
-    Account, AccountProvider, AccountProviderMeta, AccountStatus, CoreError, EgressPolicy,
-    LoginCommand, ModelInfo, SessionUsage, VendorRegion,
+    Account, AccountModels, AccountProvider, AccountProviderMeta, AccountStatus, CoreError,
+    EgressPolicy, LoginCommand, ModelInfo, SessionUsage, VendorRegion,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -63,11 +63,24 @@ struct AdapterRequest<'a> {
     fresh: bool,
 }
 
+// AccountStatus defaults missing fields for older clients. An adapter must
+// explicitly report a login bit to confirm either login or logout.
+#[derive(Deserialize)]
+struct StatusPayload {
+    logged_in: bool,
+    #[serde(flatten)]
+    status: AccountStatus,
+}
+
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum ModelsPayload {
     List(Vec<ModelInfo>),
-    Wrapped { models: Vec<ModelInfo> },
+    Wrapped {
+        models: Vec<ModelInfo>,
+        #[serde(default)]
+        models_known: Option<bool>,
+    },
 }
 
 #[derive(Deserialize)]
@@ -260,6 +273,87 @@ impl ExternalAccountProvider {
         serde_json::from_slice(trimmed).map_err(|err| format!("invalid JSON response: {err}"))
     }
 
+    async fn read_status(&self, account: &Account, fresh: bool) -> AccountStatus {
+        if !self.config.supports_op("status") {
+            return AccountStatus {
+                login_unknown: true,
+                logged_in: false,
+                as_of: Some(Utc::now()),
+                note: Some("status unsupported by account adapter".into()),
+                ..Default::default()
+            };
+        }
+        match self
+            .invoke::<StatusPayload>("status", account, fresh, SMALL_STDOUT_LIMIT)
+            .await
+        {
+            Ok(StatusPayload {
+                logged_in,
+                mut status,
+            }) => {
+                status.logged_in = logged_in;
+                if status.as_of.is_none() {
+                    status.as_of = Some(Utc::now());
+                }
+                status
+            }
+            Err(err) => {
+                tracing::warn!(provider = %self.name, account = %account.id, %err, "account adapter status failed");
+                AccountStatus {
+                    login_unknown: true,
+                    logged_in: false,
+                    as_of: Some(Utc::now()),
+                    note: Some(format!("account adapter error: {err}")),
+                    ..Default::default()
+                }
+            }
+        }
+    }
+
+    async fn discover(&self, account: &Account, force: bool) -> AccountModels {
+        let fresh = self.take_dirty(&account.id) || force;
+        let status = self.read_status(account, fresh).await;
+        let logged_in = (!status.login_unknown).then_some(status.logged_in);
+        let mut result = AccountModels {
+            logged_in,
+            ..Default::default()
+        };
+        // Some adapters list public models even when logged out. Do not
+        // let a stalled models call swallow an explicit login challenge.
+        if logged_in == Some(false) {
+            return result;
+        }
+        if !self.config.supports_op("models") {
+            return result;
+        }
+        let started = Utc::now();
+        match self
+            .invoke::<ModelsPayload>("models", account, fresh, SMALL_STDOUT_LIMIT)
+            .await
+        {
+            Ok(ModelsPayload::List(models)) => {
+                result.known = !models.is_empty();
+                result.models = models;
+            }
+            Ok(ModelsPayload::Wrapped {
+                models,
+                models_known,
+            }) => {
+                result.known = models_known.unwrap_or(!models.is_empty());
+                result.models = models;
+            }
+            Err(err) => {
+                tracing::warn!(provider = %self.name, account = %account.id, %err, "account adapter models failed");
+            }
+        }
+        // Ordinary adapter calls are allowed to serve an undated cache.
+        if fresh {
+            result.probed_at(started)
+        } else {
+            result
+        }
+    }
+
     fn take_dirty(&self, account_id: &str) -> bool {
         self.dirty
             .lock()
@@ -343,35 +437,8 @@ impl AccountProvider for ExternalAccountProvider {
     }
 
     async fn status(&self, account: &Account) -> AccountStatus {
-        let fresh = self.take_dirty(&account.id);
-        if !self.config.supports_op("status") {
-            return AccountStatus {
-                logged_in: false,
-                as_of: Some(Utc::now()),
-                note: Some("status unsupported by account adapter".into()),
-                ..Default::default()
-            };
-        }
-        match self
-            .invoke::<AccountStatus>("status", account, fresh, SMALL_STDOUT_LIMIT)
+        self.read_status(account, self.take_dirty(&account.id))
             .await
-        {
-            Ok(mut status) => {
-                if status.as_of.is_none() {
-                    status.as_of = Some(Utc::now());
-                }
-                status
-            }
-            Err(err) => {
-                tracing::warn!(provider = %self.name, account = %account.id, %err, "account adapter status failed");
-                AccountStatus {
-                    logged_in: false,
-                    as_of: Some(Utc::now()),
-                    note: Some(format!("account adapter error: {err}")),
-                    ..Default::default()
-                }
-            }
-        }
     }
 
     async fn sessions(&self, account: &Account) -> Result<Vec<SessionUsage>, CoreError> {
@@ -403,19 +470,15 @@ impl AccountProvider for ExternalAccountProvider {
     }
 
     async fn models(&self, account: &Account) -> Vec<ModelInfo> {
-        if !self.config.supports_op("models") {
-            return Vec::new();
-        }
-        match self
-            .invoke::<ModelsPayload>("models", account, false, SMALL_STDOUT_LIMIT)
-            .await
-        {
-            Ok(ModelsPayload::List(models) | ModelsPayload::Wrapped { models }) => models,
-            Err(err) => {
-                tracing::warn!(provider = %self.name, account = %account.id, %err, "account adapter models failed");
-                Vec::new()
-            }
-        }
+        self.discover_models(account).await.models
+    }
+
+    async fn discover_models(&self, account: &Account) -> AccountModels {
+        self.discover(account, false).await
+    }
+
+    async fn refresh_models(&self, account: &Account) -> AccountModels {
+        self.discover(account, true).await
     }
 
     async fn manual_login(&self, account: &Account) -> Option<Vec<String>> {

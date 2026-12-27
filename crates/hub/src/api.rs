@@ -242,6 +242,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/v1/vendor-sources", get(list_vendor_sources))
         .route("/v1/vendor-sources/sync", post(sync_vendor_sources))
         .route("/v1/vendor-sources/install", post(install_vendor_entry))
+        .route("/v1/vendor-sources/rollback", post(rollback_vendor_entry))
         .route("/v1/vendor-sources/uninstall", post(uninstall_vendor_entry))
         .route("/v1/vendor-sources/sources", post(save_vendor_source))
         .route(
@@ -935,7 +936,7 @@ async fn start_chat(
         state.runtime.archive(&key, false).await?;
     }
     let text = req.text;
-    let mut attachments = store_uploads(&state, &key, uploads).await?;
+    let mut attachments = store_uploads(&state, &key, uploads, false).await?;
     let (session_refs, session_context) = crate::session_refs::resolve_for_delivery(
         state.store().as_ref(),
         &state.home,
@@ -1135,7 +1136,31 @@ async fn create_agent(
         state.accounts.check_binding(&req.plugin, account).await?;
     }
     let id = AgentId::new();
-    let mut config = req.config;
+    let topic = req
+        .topic
+        .map(|t| t.trim().chars().take(120).collect::<String>())
+        .filter(|t| !t.is_empty());
+    let mut agent = Agent {
+        node: remote_node.as_ref().map(|n| n.id.clone()),
+        id,
+        name_source,
+        topic,
+        archived_at: None,
+        home: PathBuf::new(),
+        name,
+        plugin: req.plugin,
+        driver: req.driver,
+        model: req.model,
+        role: req.role.unwrap_or_default(),
+        cwd: PathBuf::new(),
+        config: req.config,
+        status: AgentStatus::Stopped,
+        created_at: Utc::now(),
+        profile,
+    };
+    // Validate before creating chat directories, worktrees or database rows.
+    state.runtime.select_new_model(&mut agent).await?;
+    let mut config = agent.config;
     let cwd = if let Some(node) = &remote_node {
         let raw = req.cwd.trim();
         if req.worktree == Some(true) {
@@ -1288,28 +1313,9 @@ async fn create_agent(
         }
         cwd
     };
-    let topic = req
-        .topic
-        .map(|t| t.trim().chars().take(120).collect::<String>())
-        .filter(|t| !t.is_empty());
-    let agent = Agent {
-        node: remote_node.map(|n| n.id),
-        id,
-        name_source,
-        topic,
-        archived_at: None,
-        home: cwd.clone(),
-        name,
-        plugin: req.plugin,
-        driver: req.driver,
-        model: req.model,
-        role: req.role.unwrap_or_default(),
-        cwd,
-        config,
-        status: AgentStatus::Stopped,
-        created_at: Utc::now(),
-        profile,
-    };
+    agent.cwd = cwd.clone();
+    agent.home = cwd;
+    agent.config = config;
     state.store().insert_agent(&agent).await?;
     state
         .bus
@@ -2020,7 +2026,8 @@ async fn send_message(
         )
         .with_reason(QueuedReason::Archived));
     }
-    let mut attachments = store_uploads(&state, &key, uploads).await?;
+    let steer = req.now != Some(true) && req.steer == Some(true);
+    let mut attachments = store_uploads(&state, &key, uploads, steer).await?;
     let (session_refs, session_context) = crate::session_refs::resolve_for_delivery(
         state.store().as_ref(),
         &state.home,
@@ -2138,6 +2145,7 @@ async fn store_uploads(
     state: &AppState,
     key: &AgentKey,
     uploads: Vec<AttachmentUpload>,
+    steer: bool,
 ) -> ApiResult<Vec<Attachment>> {
     if uploads.is_empty() {
         return Ok(Vec::new());
@@ -2147,7 +2155,7 @@ async fn store_uploads(
     // ACP agent declares its kinds when its session starts.
     let support = state
         .runtime
-        .attachment_support(&agent)
+        .upload_support(&agent, steer)
         .await?
         .unwrap_or(AttachmentSupport::TEXT_ONLY);
     let driver = state
@@ -2369,6 +2377,8 @@ fn pending_plugin_info(
     trust: crossagents_api_types::PluginTrustInfo,
 ) -> PluginInfo {
     PluginInfo {
+        model_revision: None,
+        model_details: None,
         name: name.to_owned(),
         models: Vec::new(),
         all_models: Vec::new(),
@@ -2412,13 +2422,32 @@ async fn plugin_info(state: &AppState, d: &dyn crossagents_core::Driver) -> Plug
     // A CLI older than the description's minimum is not registered: no models are offered
     // for it, and the row says why (docs/research/multica.md §2.9).
     let below_minimum = config.is_some_and(|config| config.too_old(found.as_deref()));
-    let all = match below_minimum {
-        true => Vec::new(),
-        false => crate::models::available(registry, &state.accounts, name).await,
+    let snapshot = registry.model_snapshot(name);
+    let mut model_details = None;
+    let mut offered = None;
+    let all = if below_minimum {
+        Vec::new()
+    } else if let Some(snapshot) = snapshot.as_ref().filter(|s| s.data.is_some()) {
+        let catalog = crate::models::Catalog {
+            driver: d,
+            accounts: &state.accounts,
+            snapshot,
+            choice: &state.models,
+        };
+        let (details, visible) = catalog.aggregate().await.unwrap_or_else(|err| {
+            tracing::warn!(%name, %err, "cannot read effective model catalog");
+            Default::default()
+        });
+        offered = Some(visible);
+        let ids = details.iter().map(|m| m.id.clone()).collect();
+        model_details = Some(details);
+        ids
+    } else {
+        crate::models::available(registry, &state.accounts, name).await
     };
     // A CLI this machine does not have runs nothing: offer none of its models.
     let models = if d.installed() && !below_minimum {
-        state.models.filter(name, all.clone())
+        offered.unwrap_or_else(|| state.models.filter(name, all.clone()))
     } else {
         Vec::new()
     };
@@ -2464,7 +2493,9 @@ async fn plugin_info(state: &AppState, d: &dyn crossagents_core::Driver) -> Plug
             upgrade_command: status.upgrade_command,
             can_upgrade: status.can_upgrade,
             installing,
-            described_by: status.described_by,
+            described_by: config
+                .and_then(|config| config.described_by.clone())
+                .or(status.described_by),
             min_version: config.and_then(|config| config.min_version.clone()),
             below_minimum,
             verified: config
@@ -2480,7 +2511,16 @@ async fn plugin_info(state: &AppState, d: &dyn crossagents_core::Driver) -> Plug
             deprecation_notice,
         }
     });
+    let efforts_by_model = match &model_details {
+        Some(rows) => rows
+            .iter()
+            .filter_map(|m| Some((m.id.clone(), m.efforts.clone()?)))
+            .collect(),
+        None => crate::models::efforts_for(d, Some(&state.accounts), &all).await,
+    };
     PluginInfo {
+        model_revision: snapshot.as_ref().map(|s| s.revision.clone()),
+        model_details,
         name: name.to_owned(),
         models,
         all_models: all.clone(),
@@ -2489,7 +2529,7 @@ async fn plugin_info(state: &AppState, d: &dyn crossagents_core::Driver) -> Plug
         driver: d.kind(),
         capabilities: d.capabilities(),
         efforts: config.map(|c| c.efforts.clone()).unwrap_or_default(),
-        efforts_by_model: crate::models::efforts_for(d, Some(&state.accounts), &all).await,
+        efforts_by_model,
         cli,
         display_name: config.and_then(|c| c.display_name.clone()),
         icon: config.and_then(|c| c.icon.clone()),
@@ -2564,11 +2604,11 @@ async fn set_plugin_models(
             })?;
         found.all_models
     } else {
-        let _driver = registry.get(&name).ok_or_else(|| CoreError::NotFound {
+        let driver = registry.get(&name).ok_or_else(|| CoreError::NotFound {
             kind: "plugin",
             id: name.clone(),
         })?;
-        crate::models::available(registry, &state.accounts, &name).await
+        plugin_info(&state, driver.as_ref()).await.all_models
     };
 
     if req.reset == Some(true) {
@@ -2583,10 +2623,7 @@ async fn set_plugin_models(
         state.models.set(&name, req.shown)?;
     }
 
-    state
-        .bus
-        .publish(EventKind::PluginChanged { name: name.clone() })
-        .await?;
+    state.accounts.notify_picker_change(name.clone()).await?;
 
     if let Some(node) = target_node.as_deref() {
         let remote_list = state
@@ -2726,8 +2763,9 @@ async fn approve_plugin(
     let accounts = state.accounts.clone();
     let name_for_task = name.clone();
     let (trust_info, changed) = tokio::task::spawn_blocking(move || {
+        let _mutation = trust.lock_mutations();
         let info = trust.approve(&name_for_task, &req.fingerprint)?;
-        let (changed, _) = trust.apply_reload(&registry, &accounts);
+        let (changed, _) = trust.reload_locked(&registry, &accounts);
         Ok::<_, CoreError>((info, changed))
     })
     .await
@@ -2774,8 +2812,9 @@ async fn revoke_plugin(
     let accounts = state.accounts.clone();
     let name_for_task = name.clone();
     let (trust_info, changed) = tokio::task::spawn_blocking(move || {
+        let _mutation = trust.lock_mutations();
         let info = trust.revoke(&name_for_task)?;
-        let (changed, _) = trust.apply_reload(&registry, &accounts);
+        let (changed, _) = trust.reload_locked(&registry, &accounts);
         Ok::<_, CoreError>((info, changed))
     })
     .await
@@ -2831,8 +2870,9 @@ async fn set_plugin_auto_trust(
     let accounts = state.accounts.clone();
     let name_for_task = name.clone();
     let (trust_info, changed) = tokio::task::spawn_blocking(move || {
+        let _mutation = trust.lock_mutations();
         let info = trust.set_auto_trust(&name_for_task, req.auto_trust)?;
-        let (changed, _) = trust.apply_reload(&registry, &accounts);
+        let (changed, _) = trust.reload_locked(&registry, &accounts);
         Ok::<_, CoreError>((info, changed))
     })
     .await
@@ -2865,11 +2905,51 @@ async fn set_plugin_auto_trust(
     Ok(Json(pending_plugin_info(&name, &fallback_cfg, trust_info)))
 }
 
+fn model_notices(
+    state: &AppState,
+    mut response: crossagents_api_types::VendorSourcesResponse,
+) -> crossagents_api_types::VendorSourcesResponse {
+    for row in response.model_overlays_v1.iter_mut().flatten() {
+        let Some(snapshot) = state.runtime.plugins().model_snapshot(&row.name) else {
+            continue;
+        };
+        let Some(data) = &snapshot.data else { continue };
+        if row.status.revision.as_ref() != Some(&snapshot.revision) {
+            continue;
+        }
+        let mut ids = state.accounts.discovered_ids(&row.name);
+        if let Some(driver) = state.runtime.plugins().get(&row.name) {
+            ids.extend(driver.discovered_models().into_iter().map(|m| m.id));
+        }
+        let conflicts: Vec<_> = data
+            .models()
+            .iter()
+            .flat_map(|m| &m.aliases)
+            .filter(|alias| ids.contains(*alias))
+            .cloned()
+            .collect();
+        if !conflicts.is_empty() {
+            let note = format!(
+                "已发现同名真实模型，相关登录的别名已停用，请按真实 ID 重新选择（{}）",
+                conflicts.join(", ")
+            );
+            row.notice = Some(match row.notice.take() {
+                Some(previous) => format!("{previous}. {note}"),
+                None => note,
+            });
+        }
+    }
+    response
+}
+
 /// `GET /v1/vendor-sources`: returns configured external vendor sources and their cached catalog.
 async fn list_vendor_sources(
     State(state): State<Arc<AppState>>,
 ) -> Json<crossagents_api_types::VendorSourcesResponse> {
-    Json(state.vendor_sources.snapshot(&state.plugin_trust))
+    Json(model_notices(
+        &state,
+        state.vendor_sources.snapshot(&state.plugin_trust),
+    ))
 }
 
 /// `POST /v1/vendor-sources/sync`: fetches and verifies `index.json` (+ `.sig`) for one or all
@@ -2883,9 +2963,13 @@ async fn sync_vendor_sources(
     let source_id = body.and_then(|Json(req)| req.source_id);
     let resp = state
         .vendor_sources
-        .sync(source_id.as_deref(), &state.plugin_trust)
+        .sync_accounts(
+            source_id.as_deref(),
+            &state.plugin_trust,
+            Some((&state.accounts, state.runtime.plugins())),
+        )
         .await?;
-    Ok(Json(resp))
+    Ok(Json(model_notices(&state, resp)))
 }
 
 /// `POST /v1/vendor-sources/install`: downloads, verifies SHA-256, installs, and hot-reloads
@@ -2901,13 +2985,33 @@ async fn install_vendor_entry(
         .install(
             &req.source_id,
             &req.name,
+            req.install_token.as_deref(),
             &state.plugin_trust,
             state.runtime.plugins(),
             &state.accounts,
             &state.bus,
         )
         .await?;
-    Ok(Json(resp))
+    Ok(Json(model_notices(&state, resp)))
+}
+
+async fn rollback_vendor_entry(
+    State(state): State<Arc<AppState>>,
+    axum::Extension(grant): axum::Extension<crate::access::Grant>,
+    Json(req): Json<crossagents_api_types::RollbackVendorRequest>,
+) -> ApiResult<Json<crossagents_api_types::VendorSourcesResponse>> {
+    require_person_grant(&grant, "roll back an official vendor overlay")?;
+    let resp = state
+        .vendor_sources
+        .rollback(
+            req,
+            &state.plugin_trust,
+            state.runtime.plugins(),
+            &state.accounts,
+            &state.bus,
+        )
+        .await?;
+    Ok(Json(model_notices(&state, resp)))
 }
 
 /// `POST /v1/vendor-sources/uninstall`: removes an installed external vendor or overlay
@@ -2922,6 +3026,8 @@ async fn uninstall_vendor_entry(
         .vendor_sources
         .uninstall(
             &req.name,
+            req.revision.as_deref(),
+            req.uninstall_token.as_deref(),
             &state.plugin_trust,
             state.runtime.plugins(),
             &state.accounts,
@@ -3038,12 +3144,9 @@ async fn self_check_plugin(
         id: name.clone(),
     })?;
     // The cheapest model it offers here, else whatever the CLI picks by itself.
-    let model = state
+    let model = plugin_info(&state, driver.as_ref())
+        .await
         .models
-        .filter(
-            &name,
-            crate::models::available(registry, &state.accounts, &name).await,
-        )
         .into_iter()
         .find(|model| model.contains("haiku") || model.contains("mini"));
     let started = state
@@ -3359,6 +3462,7 @@ async fn create_run(
         &state,
         &AgentKey::Id(planner),
         req.attachments.unwrap_or_default(),
+        false,
     )
     .await?;
     let new = NewRun {
@@ -3426,6 +3530,9 @@ async fn approve_run(
             Some(key) => Some(agent_id(&state, &key).await?),
             None => None,
         };
+        if let Some(id) = worker {
+            state.runtime.validate_template(id).await?;
+        }
         assignees.push((task, worker));
     }
     let mut reviewers = Vec::new();
@@ -4631,7 +4738,14 @@ async fn quota(
                 owners.push((agent.name.clone(), state.accounts.account_for(agent).await));
             }
         }
+        // A quota response must never mix two releases of the same plugin
+        // when one login's status probe completes after a switch.
+        let mut snapshots = std::collections::HashMap::new();
         let local_views = futures::future::join_all(accounts.into_iter().map(|account| {
+            let snapshot = snapshots
+                .entry(account.provider.clone())
+                .or_insert_with(|| state.runtime.plugins().model_snapshot(&account.provider))
+                .clone();
             let state = state.clone();
             let local_name = local_name.clone();
             let users: Vec<String> = owners
@@ -4641,11 +4755,14 @@ async fn quota(
                 .collect();
             async move {
                 let status = state.accounts.status(&account.id).await?;
-                let models = state.accounts.models(&account.id).await?;
+                let (models, model_revision, models_known) =
+                    login_models(&state, &account, snapshot).await?;
                 let egress = state.accounts.fingerprint(&account.id).await;
                 let at_risk = state.accounts.risk_reason(&account.id);
                 let egress_block = state.accounts.egress_block(&account.id);
                 Ok::<_, CoreError>(AccountQuota {
+                    model_revision,
+                    models_known,
                     account,
                     status,
                     models,
@@ -4783,11 +4900,54 @@ async fn account_usage(
     Ok(Json(state.accounts.usage(&id, query.by).await?))
 }
 
+type LoginModels = (
+    Vec<crossagents_core::ModelInfo>,
+    Option<String>,
+    Option<bool>,
+);
+
+async fn login_models(
+    state: &AppState,
+    account: &crossagents_core::Account,
+    snapshot: Option<Arc<crossagents_plugins::model_overlay::ModelSnapshot>>,
+) -> Result<LoginModels, CoreError> {
+    let registry = state.runtime.plugins();
+    let driver = registry.get(&account.provider);
+    let raw = state.accounts.models(&account.id).await?;
+    let Some(snapshot) = snapshot else {
+        return Ok((raw, None, None));
+    };
+    let revision = Some(snapshot.revision.clone());
+    let Some(driver) = driver.filter(|_| snapshot.data.is_some()) else {
+        return Ok((raw, revision, Some(state.accounts.evidence(account).1)));
+    };
+    let version = driver
+        .cli_status()
+        .await
+        .and_then(|status| status.located?.version);
+    if registry
+        .config(&account.provider)
+        .is_some_and(|cfg| cfg.too_old(version.as_deref()))
+    {
+        return Ok((Vec::new(), revision, Some(true)));
+    }
+    let catalog = crate::models::Catalog {
+        driver: driver.as_ref(),
+        accounts: &state.accounts,
+        snapshot: &snapshot,
+        choice: &state.models,
+    };
+    let (rows, known) = catalog.login(account).await?;
+    Ok((rows, revision, Some(known)))
+}
+
 async fn account_models(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> ApiResult<Json<Vec<crossagents_core::ModelInfo>>> {
-    Ok(Json(state.accounts.models(&id).await?))
+    let account = state.store().get_account(&id).await?;
+    let snapshot = state.runtime.plugins().model_snapshot(&account.provider);
+    Ok(Json(login_models(&state, &account, snapshot).await?.0))
 }
 
 async fn account_login(

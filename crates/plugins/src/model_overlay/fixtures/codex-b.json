@@ -1,0 +1,1 @@
+{"schema":1,"name":"codex","models":[{"id":"demo-b","name":"Demo B","aliases":["demo-fast"],"efforts":["medium"],"context_window":128000,"image":false}],"remove":["demo-a","demo-old"]}

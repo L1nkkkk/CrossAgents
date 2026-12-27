@@ -51,6 +51,30 @@ impl Default for CodexAccounts {
 }
 
 impl CodexAccounts {
+    async fn read_catalog(
+        &self,
+        account: &Account,
+        force: bool,
+    ) -> crossagents_core::AccountModels {
+        let disk = ModelCatalog::read(&account.home);
+        let Some(plugins) = &self.plugins else {
+            let known = !disk.models.is_empty();
+            return crossagents_core::AccountModels::new(disk.models, known);
+        };
+        let snapshot = self
+            .catalogs
+            .lock()
+            .unwrap()
+            .entry(account.home.clone())
+            .or_default()
+            .clone();
+        snapshot
+            .lock()
+            .await
+            .resolve(account, plugins, disk, force)
+            .await
+    }
+
     pub(crate) fn with_plugins(mut self, plugins: crate::PluginRegistry) -> Self {
         self.plugins = Some(plugins);
         self
@@ -75,6 +99,7 @@ impl CodexAccounts {
 
 /// The parts of `auth.json` we use. Secrets stay inside this struct.
 struct Auth {
+    stamp: (SystemTime, u64),
     mode: Option<String>,
     api_key: bool,
     access_token: Option<String>,
@@ -83,23 +108,39 @@ struct Auth {
 }
 
 impl Auth {
-    fn read(home: &Path) -> Option<Self> {
-        let text = std::fs::read_to_string(home.join("auth.json")).ok()?;
-        let json: Value = serde_json::from_str(&text).ok()?;
+    fn read(home: &Path) -> std::io::Result<Option<Self>> {
+        let file = match std::fs::File::open(home.join("auth.json")) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            result => result?,
+        };
+        // Parse and identify the same file even if the CLI replaces the path.
+        let meta = file.metadata()?;
+        let json: Value = serde_json::from_reader(BufReader::new(file))?;
+        if !json.is_object() {
+            return Err(std::io::ErrorKind::InvalidData.into());
+        }
         let tokens = &json["tokens"];
         let claims = tokens["id_token"]
             .as_str()
             .and_then(jwt_claims)
             .unwrap_or(Value::Null);
-        Some(Self {
+        Ok(Some(Self {
+            stamp: (meta.modified()?, meta.len()),
             mode: json["auth_mode"].as_str().map(str::to_owned),
             api_key: json["OPENAI_API_KEY"]
                 .as_str()
-                .is_some_and(|k| !k.is_empty()),
-            access_token: tokens["access_token"].as_str().map(str::to_owned),
+                .is_some_and(|k| !k.trim().is_empty()),
+            access_token: tokens["access_token"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_owned),
             account_id: tokens["account_id"].as_str().map(str::to_owned),
             claims,
-        })
+        }))
+    }
+
+    fn logged_in(&self) -> bool {
+        self.api_key || self.access_token.is_some()
     }
 
     fn openai_claim(&self, key: &str) -> Option<&Value> {
@@ -569,8 +610,20 @@ impl AccountProvider for CodexAccounts {
         Some(PathBuf::from(home).join(".codex"))
     }
 
+    fn local_login(&self, account: &Account) -> Option<bool> {
+        Auth::read(&account.home)
+            .ok()
+            .map(|auth| auth.is_some_and(|a| a.logged_in()))
+    }
+
+    fn model_login_stamp(&self, account: &Account) -> std::io::Result<Option<(SystemTime, u64)>> {
+        // A partially written login must not discard the last good picker.
+        Ok(Auth::read(&account.home)?.map(|auth| auth.stamp))
+    }
+
     async fn status(&self, account: &Account) -> AccountStatus {
         let mut status = AccountStatus {
+            login_unknown: false,
             logged_in: false,
             auth_mode: None,
             email: None,
@@ -585,14 +638,25 @@ impl AccountProvider for CodexAccounts {
             as_of: None,
             note: None,
         };
-        let Some(auth) = Auth::read(&account.home) else {
-            status.note = Some(format!(
-                "not logged in (no {})",
-                account.home.join("auth.json").display()
-            ));
-            return status;
+        let auth = match Auth::read(&account.home) {
+            Ok(Some(auth)) => auth,
+            Ok(None) => {
+                status.note = Some(format!(
+                    "not logged in (no {})",
+                    account.home.join("auth.json").display()
+                ));
+                return status;
+            }
+            Err(_) => {
+                status.login_unknown = true;
+                status.note = Some("Cannot read Codex login information".into());
+                return status;
+            }
         };
-        status.logged_in = auth.access_token.is_some() || auth.api_key;
+        status.logged_in = auth.logged_in();
+        if !status.logged_in {
+            return status;
+        }
         status.auth_mode = auth.mode.clone().or(Some(
             if auth.api_key { "api_key" } else { "chatgpt" }.to_owned(),
         ));
@@ -746,18 +810,15 @@ impl AccountProvider for CodexAccounts {
     }
 
     async fn models(&self, account: &Account) -> Vec<ModelInfo> {
-        let disk = ModelCatalog::read(&account.home);
-        let Some(plugins) = &self.plugins else {
-            return disk.models;
-        };
-        let snapshot = self
-            .catalogs
-            .lock()
-            .unwrap()
-            .entry(account.home.clone())
-            .or_default()
-            .clone();
-        snapshot.lock().await.resolve(account, plugins, disk).await
+        self.read_catalog(account, false).await.models
+    }
+
+    async fn discover_models(&self, account: &Account) -> crossagents_core::AccountModels {
+        self.read_catalog(account, false).await
+    }
+
+    async fn refresh_models(&self, account: &Account) -> crossagents_core::AccountModels {
+        self.read_catalog(account, true).await
     }
 
     async fn login_command(&self, account: &Account) -> LoginCommand {
@@ -1078,6 +1139,24 @@ pub(crate) mod tests {
         );
         assert_eq!(models[1].efforts, Some(vec!["low".into(), "high".into()]));
         assert_eq!(models[2].efforts, None);
+    }
+
+    #[tokio::test]
+    async fn unreadable_credentials_do_not_confirm_a_logout() {
+        let home = tempfile::tempdir().unwrap();
+        let account = account(home.path());
+        let provider = CodexAccounts::with_usage_url("http://127.0.0.1:0");
+        let file = home.path().join("auth.json");
+        for invalid in ["{", "null"] {
+            std::fs::write(&file, invalid).unwrap();
+            assert_eq!(provider.local_login(&account), None);
+            assert!(provider.status(&account).await.login_unknown);
+            assert!(provider.model_login_stamp(&account).is_err());
+        }
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(provider.local_login(&account), Some(false));
+        assert!(!provider.status(&account).await.login_unknown);
+        assert_eq!(provider.model_login_stamp(&account).unwrap(), None);
     }
 
     #[tokio::test]

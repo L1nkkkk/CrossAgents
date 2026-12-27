@@ -15,6 +15,7 @@ let identity!: (value: unknown) => void;
 let event!: (value: string) => void;
 let name = "A", reads = 0, dataReads = 0;
 let quotaReads = 0;
+let vendorSourcesReads = 0;
 let pending: ReturnType<typeof deferred<{ plugins: never[] }>> | undefined;
 let infoPending: ReturnType<typeof deferred<{ api: string }>> | undefined;
 let oldData: ReturnType<typeof deferred<string>> | undefined;
@@ -29,6 +30,7 @@ Object.assign(api, {
   info: () => infoPending?.promise ?? Promise.resolve({ api: "v2" }),
   listPlugins: () => { reads++; return pending?.promise ?? Promise.resolve({ plugins: [name] }); },
   quota: () => { quotaReads++; return Promise.resolve({ accounts: [], providers: [] }); },
+  vendorSources: () => { vendorSourcesReads++; return Promise.resolve({ sources: [], entries: [] }); },
 });
 let catalogs: ReturnType<typeof usePlugins>[] = [];
 let resource: ReturnType<typeof useHubData<string>>;
@@ -183,6 +185,6 @@ async function run() {
   assert(el.textContent === "newnew", "the new hub owns both mounted views");
   await act(async () => root.unmount());
   checks.push("remote transcript request sharing / instant return during a slow read / hub switch");
-  return { checks, reads, dataReads };
+  return { checks, reads, dataReads, vendorSourcesReads };
 }
 Object.assign(window, { regression: run().then((result) => ({ ok: true, ...result }), (error) => ({ ok: false, error: String(error), checks })) });

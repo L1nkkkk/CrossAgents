@@ -150,6 +150,11 @@ impl Orchestrator {
         let (plugin, model) = self.recruit_target(&default, &a).await?;
         let mut config = serde_json::Map::new();
         config.insert(SPAWNED_BY.into(), json!(run.id));
+        if plugin == default.plugin
+            && let Some(account) = crossagents_core::driver::model_account(&default)
+        {
+            config.insert("account".into(), account.into());
+        }
         let agent = Agent {
             node: default.node.clone(),
             id: AgentId::new(),
@@ -232,8 +237,13 @@ impl Orchestrator {
         let mut offered = Vec::new();
         for plugin in plugins {
             let available = self.host.available_models_on(target_node, &plugin).await?;
-            if let Some(model) = available.iter().find(|m| m.eq_ignore_ascii_case(wanted)) {
-                return Ok((plugin, Some(model.clone())));
+            let allow_alias = a.plugin.is_some() || plugin == like.plugin;
+            if let Some(model) = self
+                .host
+                .recruit_model(like, &plugin, wanted, &available, allow_alias)
+                .await?
+            {
+                return Ok((plugin, Some(model)));
             }
             if !available.is_empty() {
                 offered.push(format!("{plugin}: {}", available.join(", ")));
@@ -314,9 +324,9 @@ impl Orchestrator {
         let mut config = serde_json::Map::new();
         config.insert(SPAWNED_BY_AGENT.into(), json!(caller.id));
         if plugin == caller.plugin
-            && let Some(account) = caller.config.get("account")
+            && let Some(account) = crossagents_core::driver::model_account(caller)
         {
-            config.insert("account".into(), account.clone());
+            config.insert("account".into(), account.into());
         }
         let agent = Agent {
             node: caller.node.clone(),
@@ -421,12 +431,17 @@ impl Orchestrator {
         let a: A = args(input)?;
         let run = self.lead_run(caller).await?;
         let agent = self.run_member(&run, &a.name).await?;
+        let revision = self.host.model_revision(&agent);
         // A model its plugin cannot run would only fail on its next turn: say so now.
         let available = self
             .host
             .available_models_on(agent.node.as_deref(), &agent.plugin)
             .await?;
-        let Some(model) = available.iter().find(|m| m.eq_ignore_ascii_case(&a.model)) else {
+        let Some(model) = self
+            .host
+            .recruit_model(&agent, &agent.plugin, &a.model, &available, true)
+            .await?
+        else {
             return Err(CoreError::Conflict(format!(
                 "{} runs on {}, which cannot run model {} (it offers: {}); recruit a teammate with agent_spawn on that model instead",
                 agent.name,
@@ -439,7 +454,10 @@ impl Orchestrator {
                 }
             )));
         };
-        let agent = self.host.set_model(agent.id, Some(model.clone())).await?;
+        let agent = self
+            .host
+            .set_resolved_model(agent.id, model, revision)
+            .await?;
         Ok(
             json!({ "agent": agent.name, "model": agent.model, "note": "applies from its next turn" }),
         )

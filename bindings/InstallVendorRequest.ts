@@ -3,4 +3,4 @@
 /**
  * `POST /v1/vendor-sources/install`: downloads, verifies, installs and reloads one catalog entry.
  */
-export type InstallVendorRequest = { source_id: string, name: string, };
+export type InstallVendorRequest = { source_id: string, name: string, install_token?: string, };

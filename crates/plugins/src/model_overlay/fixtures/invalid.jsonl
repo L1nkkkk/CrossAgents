@@ -1,0 +1,19 @@
+{"schema":1,"name":"codex","models":[],"models":[{"id":"x"}]}
+{"schema":1,"name":"codex","models":[{"id":"x","\u0069d":"y"}]}
+{"schema":1,"name":"codex","models":[{"id":"x","image":false,"image":true}]}
+{"schema":1,"name":"codex","models":[{"id":"x","efforts":null}]}
+{"schema":1,"name":"codex","models":[{"id":"x","aliases":["y"]},{"id":"y","aliases":["x"]}]}
+{"schema":1,"name":"codex","models":[{"id":"x","aliases":["auto"]}]}
+{"schema":1,"name":"codex","models":[{"id":"x","aliases":["--help"]}]}
+{"schema":1,"name":"codex","models":[{"id":"x","aliases":["qoder-cn/auto"]}]}
+{"schema":1,"name":"codex","models":[{"id":"x","aliases":["old"]}],"remove":["old"]}
+{"schema":1,"name":"codex","models":[{"id":"x","context_window":9007199254740992}]}
+{"schema":1,"name":"codex","models":[{"id":"x","name":"https://example.com"}]}
+{"schema":1,"name":"codex","models":[{"id":"x","name":"$(cmd)"}]}
+{"schema":1,"name":"codex","models":[{"id":"x","name":"Demo --help"}]}
+{"schema":1,"name":"codex","models":[{"id":"x","command":["cmd"]}]}
+{"schema":1,"name":"codex","models":[{"id":"x","efforts":["-x"]}]}
+{"schema":1,"name":"codex","models":[{"id":"x","efforts":["low","low"]}]}
+{"schema":1,"name":"codex","models":[{"id":"x"}],"env":{"KEY":"value"}}
+{"schema":1,"name":"codex","models":[["x"]]}
+[1,"codex",[]]

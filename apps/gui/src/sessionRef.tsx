@@ -123,6 +123,13 @@ export function useSessionRefs(onError?: (why: string | undefined) => void) {
     setHeld((prev) => prev.filter((x) => x.agentId !== agentId));
   }, []);
 
+  /** Removes only submitted refs, keeping ones added while a request was in flight. */
+  const removeMany = useCallback((refs: readonly HeldSessionRef[]) => {
+    if (!refs.length) return;
+    const drop = new Set(refs);
+    setHeld((prev) => prev.filter((x) => !drop.has(x)));
+  }, []);
+
   const cycleMode = useCallback((agentId: string) => {
     setHeld((prev) =>
       prev.map((x) => {
@@ -167,7 +174,7 @@ export function useSessionRefs(onError?: (why: string | undefined) => void) {
     [addPayload],
   );
 
-  return { held, add, addPayload, remove, cycleMode, clear, toInputs, dragOver, onDragOver, onDragLeave, onDrop };
+  return { held, add, addPayload, remove, removeMany, cycleMode, clear, toInputs, dragOver, onDragOver, onDragLeave, onDrop };
 }
 
 /** Renders a scoped name like `CA-Nyx-12` with crisp typographic hierarchy. */

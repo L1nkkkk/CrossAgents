@@ -1452,7 +1452,15 @@ impl Orchestrator {
         focus: Option<&str>,
         from: AgentId,
     ) -> Result<Agent, CoreError> {
+        // A named reviewer can be chosen after run creation and may never
+        // have opened a session. Validate before committing, claiming or moving.
         let cwd = Self::worktree(task)?;
+        let reviewer = self.store.get_agent(&AgentKey::Id(template)).await?;
+        if fresh || reviewer.cwd != cwd {
+            self.host.validate_reopen(&reviewer).await?;
+        } else {
+            self.host.validate_template(template).await?;
+        }
         self.ws_for(run)
             .commit_all(&cwd, &format!("{}: {}", task.key, task.title))
             .await?;
@@ -1466,8 +1474,7 @@ impl Orchestrator {
             )
             .await?
         } else {
-            let me = self.store.get_agent(&AgentKey::Id(template)).await?;
-            self.take_self(run, task, &me, ClaimRole::Reviewer, restore)
+            self.take_self(run, task, &reviewer, ClaimRole::Reviewer, restore)
                 .await?;
             self.store.get_agent(&AgentKey::Id(template)).await?
         };

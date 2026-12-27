@@ -18,6 +18,8 @@
 3. **第三档：发版前或触及底层核心时**（修改进程托管、ConPTY、编排器状态机、SQLite 迁移等）：
    - 才跑全量 `cargo test --workspace --no-fail-fast -j 4`。
 
+涉及官方模型包时，按变更范围选跑[离线签名演练](scripts/model-overlay.md)和[隔离 Hub 的模型切换与重启](scripts/live-models.md)。后者默认忽略，需要先在同一 target 构建模拟 CLI。使用独立 home 与测试密钥，避开真实登录和厂商源。
+
 ## 2. Windows Cargo 构建注意事项
 
 - 在 Windows 本机运行 `cargo` 时**始终传 `-j 4`**，且**不要并行启动两个 `cargo` 构建**，避免 `rustc` 虚拟内存提交 OOM（`0xc0000409`）。
@@ -33,6 +35,7 @@
 
 ## 5. 发版流程
 
+- [首次部署模型包能力](docs/VENDOR-MODEL-UPDATES.md#8-部署与日常操作)需要支持该契约的 Hub 和具备回退权限与对应界面的桌面版本。后续仅更改受支持的模型数据时，走官方厂商源签名索引及 `--check` 过渡检查。驱动、协议、桥接或权限变更仍按相应原生流程发布。
 - 先将功能与修复改动单独提交到 `main`，确保工作区完全干净；
 - 完整桌面发版统一执行 `node scripts/release.mjs`。脚本递增版本、构建、提交、打 tag、打包签名并上传到 `L1nkkkk/CrossAgents-releases`，核对完整后才 `git push origin main vX.Y.Z`。Hub 有改动时一起发，未变时沿用已签名的 Hub 清单。
 - 已发布支持界面包的桌面壳后，仅改动使用已有接口的前端资源时可用 `node scripts/release.mjs --ui-only <编号> --dry-run` 演练，正式发布去掉 `--dry-run`。编号按桌面版本从 1 递增。该命令不编译 Rust、不推送源码。原生壳、权限或桥接有变更时先发完整桌面版。详见 [docs/UI-UPDATES.md](docs/UI-UPDATES.md)。

@@ -577,9 +577,13 @@ models = ["acme-1"]
     );
     assert!(t.hub.runtime.plugins().contains("acme-vendor"));
 
+    let uninstall_token = installed.installed.as_ref().unwrap()[0]
+        .uninstall_token
+        .as_deref()
+        .unwrap();
     let uninstalled: VendorSourcesResponse = t
         .post("/v1/vendor-sources/uninstall")
-        .json(&json!({ "name": "acme-vendor" }))
+        .json(&json!({ "name": "acme-vendor", "uninstall_token": uninstall_token }))
         .send()
         .await
         .unwrap()

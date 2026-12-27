@@ -3,6 +3,7 @@ import type { PluginTrustInfo } from "./PluginTrustInfo";
 import type { VendorCatalogKind } from "./VendorCatalogKind";
 
 /**
- * One installable vendor or built-in hot-patch offered by a [`VendorSourceInfo`].
+ * One vendor or built-in hot-patch offered by a [`VendorSourceInfo`].
+ * `blocked_reason` explains why the Hub will refuse an install, when present.
  */
-export type VendorCatalogEntry = { source_id: string, name: string, version: string, display_name: string, description?: string, kind: VendorCatalogKind, min_hub_version?: string, installed_version?: string, installed_source_id?: string, update_available: boolean, is_builtin: boolean, signature_verified: boolean, trust?: PluginTrustInfo, };
+export type VendorCatalogEntry = { source_id: string, name: string, version: string, display_name: string, description?: string, kind: VendorCatalogKind, min_hub_version?: string, blocked_reason?: string, installed_version?: string, installed_source_id?: string, update_available: boolean, is_builtin: boolean, signature_verified: boolean, trust?: PluginTrustInfo, };

@@ -1434,6 +1434,8 @@ async fn p0_persisted_snapshots_proxy_sanitization_and_incremental_models_surviv
                 efforts_by_model: BTreeMap::new(),
             }]),
             accounts: Some(vec![AccountQuota {
+                model_revision: None,
+                models_known: None,
                 account: win_account,
                 status: AccountStatus {
                     logged_in: true,
@@ -1871,6 +1873,8 @@ async fn p1_p2_account_binding_guardrail_remote_terminal_and_remote_worktree() {
                 efforts_by_model: BTreeMap::new(),
             }]),
             accounts: Some(vec![AccountQuota {
+                model_revision: None,
+                models_known: None,
                 account: Account {
                     id: "work-codex".into(),
                     provider: "codex".into(),

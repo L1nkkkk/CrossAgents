@@ -78,6 +78,7 @@ pub struct WithNativeDriver {
     /// What `with-cli model list` answered, once asked: each model and the effort levels it
     /// takes.
     listed: Arc<Mutex<Vec<ModelEntry>>>,
+    discovery: crate::DiscoveryGate,
     missing: Option<String>,
 }
 
@@ -91,6 +92,7 @@ impl WithNativeDriver {
             models,
             pinned: false,
             listed: Arc::default(),
+            discovery: Default::default(),
             missing,
         }
     }
@@ -125,13 +127,9 @@ impl WithNativeDriver {
     }
 
     /// Asks the CLI which models it offers. Best effort.
-    async fn list_models(&self) {
-        let Some(command) = self.cli.command() else {
-            return;
-        };
-        let Some((program, extra)) = command.split_first() else {
-            return;
-        };
+    async fn list_models(cli: Cli) -> Option<Vec<ModelEntry>> {
+        let command = cli.command()?;
+        let (program, extra) = command.split_first()?;
         let mut child = Command::new(resolve_program(program));
         child
             .args(extra)
@@ -140,14 +138,15 @@ impl WithNativeDriver {
             .stderr(Stdio::null())
             .kill_on_drop(true);
         hide_console(&mut child);
+        child
+            .env_remove(crossagents_core::EGRESS_ENV)
+            .env_remove("CROSSAGENTS_NODE_TOKEN");
         let Ok(Ok(output)) = tokio::time::timeout(MODEL_LIST_TIMEOUT, child.output()).await else {
             tracing::debug!("with-cli model list did not answer");
-            return;
+            return None;
         };
         let models = wire::parse_model_entries(&String::from_utf8_lossy(&output.stdout));
-        if !models.is_empty() {
-            *self.listed.lock().expect("model list") = models;
-        }
+        (output.status.success() && !models.is_empty()).then_some(models)
     }
 }
 
@@ -190,6 +189,19 @@ impl Driver for WithNativeDriver {
         }
     }
 
+    fn discovered_models(&self) -> Vec<crossagents_core::ModelInfo> {
+        self.listed
+            .lock()
+            .expect("model list")
+            .iter()
+            .map(|m| crossagents_core::ModelInfo {
+                efforts: Some(m.efforts()),
+                id: m.id.clone(),
+                ..Default::default()
+            })
+            .collect()
+    }
+
     fn models(&self) -> Vec<String> {
         if !self.pinned {
             let listed = self.listed.lock().expect("model list");
@@ -224,10 +236,21 @@ impl Driver for WithNativeDriver {
 
     /// Asked at hub startup, in the background: the version, then the model list.
     async fn probe_cli(&self) {
+        let read = self.refresh_model_discovery();
         let _ = self.cli.version().await;
-        if !self.pinned {
-            self.list_models().await;
+        if let Some(read) = read {
+            let _ = read.await;
         }
+    }
+
+    fn refresh_model_discovery(&self) -> Option<crossagents_core::driver::ModelDiscovery> {
+        if self.pinned || !self.installed() {
+            return None;
+        }
+        Some(
+            self.discovery
+                .read(&self.listed, Self::list_models(self.cli.clone())),
+        )
     }
 
     fn refresh_cli(&self) {

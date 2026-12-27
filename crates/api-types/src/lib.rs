@@ -176,8 +176,15 @@ pub const API_VERSION: &str = "v2";
 /// GUI hides what a hub does not list, and a hub built before this field sends no list at all,
 /// which the GUI reads as "an older hub" (`apps/gui/src/lib/features.ts`). Names are stable ids;
 /// adding one is not an API break (docs/API-AUTH.md §5), removing one is.
-pub const FEATURES: [&str; 7] = [
-    "git", "lessons", "work", "apply", "devices", "link", "plan_reviewers",
+pub const FEATURES: [&str; 8] = [
+    "git",
+    "lessons",
+    "work",
+    "apply",
+    "devices",
+    "link",
+    "plan_reviewers",
+    "vendor_models_v1",
 ];
 
 /// Checks rerun in the person's directory after applying merged files.
@@ -932,6 +939,12 @@ pub struct TranscriptUsage {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct PluginInfo {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub model_revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub model_details: Option<Vec<crossagents_core::ModelInfo>>,
     pub name: String,
     /// The models offered: [`Self::all_models`] narrowed to those picked on the settings
     /// page (all of them when none are).
@@ -1081,7 +1094,8 @@ pub struct VendorSourceInfo {
     pub last_error: Option<String>,
 }
 
-/// One installable vendor or built-in hot-patch offered by a [`VendorSourceInfo`].
+/// One vendor or built-in hot-patch offered by a [`VendorSourceInfo`].
+/// `blocked_reason` explains why the Hub will refuse an install, when present.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct VendorCatalogEntry {
@@ -1097,6 +1111,9 @@ pub struct VendorCatalogEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub min_hub_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub blocked_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub installed_version: Option<String>,
@@ -1120,6 +1137,135 @@ pub struct VendorCatalogEntry {
 pub struct VendorSourcesResponse {
     pub sources: Vec<VendorSourceInfo>,
     pub entries: Vec<VendorCatalogEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub installed: Option<Vec<VendorInstallation>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub codex_efforts: Option<VendorSwitchStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub model_overlays_v1: Option<Vec<ModelOverlayStatus>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub operation: Option<VendorSwitchOutcome>,
+}
+
+/// Signed model data has its own selector, history and refresh generation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ModelOverlayStatus {
+    pub name: String,
+    pub source_id: String,
+    pub status: VendorSwitchStatus,
+    pub refresh: ModelRefresh,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub refresh_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub notice: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub changes: Option<ModelOverlayChanges>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum ModelRefresh {
+    Pending,
+    Ready,
+    Failed,
+}
+
+/// Last local switch, before login-specific discovery and filtering.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ModelOverlayChanges {
+    pub from: VendorRelease,
+    pub to: VendorRelease,
+    pub added: Vec<String>,
+    pub removed: Vec<String>,
+    pub changed: Vec<String>,
+}
+
+/// A vendor directory on disk, including installs whose source is unavailable.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct VendorInstallation {
+    pub name: String,
+    pub source_id: String,
+    pub version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub uninstall_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub uninstall_blocked_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+#[ts(export)]
+pub enum VendorRelease {
+    BuiltIn,
+    Official { version: String },
+    Local,
+}
+
+/// Local state is available even with no usable source index.
+/// Read `revision` for rollback or uninstall of the managed overlay.
+/// Use `install_token` to bind an install to this revision and successful sync.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct VendorSwitchStatus {
+    pub current: VendorRelease,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub candidate_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub rollback_target: Option<VendorRelease>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub blocked_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub rollback_blocked_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub install_token: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum VendorSwitchAction {
+    Install,
+    Rollback,
+    Uninstall,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct VendorSwitchOutcome {
+    pub action: VendorSwitchAction,
+    pub previous: VendorRelease,
+    pub current: VendorRelease,
+    pub revision: String,
+}
+
+/// Rolls the selected official overlay back one successful installation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct RollbackVendorRequest {
+    pub source_id: String,
+    pub name: String,
+    pub revision: String,
 }
 
 /// `POST /v1/vendor-sources/sync`: refreshes one or all enabled vendor source indexes.
@@ -1137,13 +1283,23 @@ pub struct SyncVendorSourcesRequest {
 pub struct InstallVendorRequest {
     pub source_id: String,
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub install_token: Option<String>,
 }
 
 /// `POST /v1/vendor-sources/uninstall`: removes an installed external plugin / overlay directory.
+/// Use the managed Codex `revision` or the vendor directory's `uninstall_token`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct UninstallVendorRequest {
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub uninstall_token: Option<String>,
 }
 
 /// Phase of the hub's own remote self-update lifecycle (`GET /v1/hub/update`).
@@ -3174,6 +3330,12 @@ pub struct ImportSessionRequest {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct AccountQuota {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub model_revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub models_known: Option<bool>,
     pub account: crossagents_core::Account,
     pub status: crossagents_core::AccountStatus,
     pub models: Vec<crossagents_core::ModelInfo>,
@@ -4658,7 +4820,16 @@ mod tests {
         );
         assert_eq!(
             json["features"],
-            serde_json::json!(["git", "lessons", "work", "apply", "devices", "link", "plan_reviewers"])
+            serde_json::json!([
+                "git",
+                "lessons",
+                "work",
+                "apply",
+                "devices",
+                "link",
+                "plan_reviewers",
+                "vendor_models_v1"
+            ])
         );
         // An older hub's `/v1/info`, without the field, still parses (that is the whole point).
         let old: HubInfo = serde_json::from_value(serde_json::json!({

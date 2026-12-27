@@ -161,12 +161,51 @@ pub trait AgentHost: Send + Sync {
         let _ = node;
         self.available_models(plugin).await
     }
+    /// Resolve a new request before checking the conversation's recruitment
+    /// policy. Inherited IDs never pass through alias resolution.
+    async fn recruit_model(
+        &self,
+        _like: &Agent,
+        _plugin: &str,
+        requested: &str,
+        available: &[String],
+        _allow_alias: bool,
+    ) -> Result<Option<String>, CoreError> {
+        Ok(available
+            .iter()
+            .find(|m| m.eq_ignore_ascii_case(requested))
+            .cloned())
+    }
     /// The plugins agents can run on.
     fn plugin_names(&self) -> Vec<String> {
         Vec::new()
     }
     /// Words no agent name may contain: vendors' and every known model's.
     fn denied_name_words(&self) -> Vec<String>;
+    /// Revalidate each saved role before provisioning a new round.
+    async fn validate_template(&self, _id: AgentId) -> Result<(), CoreError> {
+        Ok(())
+    }
+
+    /// A copy or move will open a session even if its template is live.
+    async fn validate_reopen(&self, agent: &Agent) -> Result<(), CoreError> {
+        self.validate_template(agent.id).await
+    }
+
+    fn model_revision(&self, _agent: &Agent) -> Option<String> {
+        None
+    }
+
+    /// This ID was already resolved when the caller checked visibility.
+    async fn set_resolved_model(
+        &self,
+        agent: AgentId,
+        model: String,
+        _revision: Option<String>,
+    ) -> Result<Agent, CoreError> {
+        self.set_model(agent, Some(model)).await
+    }
+
     /// Changes an agent's model, from its next turn when it is running.
     async fn set_model(&self, agent: AgentId, model: Option<String>) -> Result<Agent, CoreError>;
     /// Spend of a run (or of everything) and the accounts' quota, for `usage_get`.

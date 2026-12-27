@@ -15,7 +15,9 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, SystemTime};
+
+use crate::account_probe::{Probe, ProbeCache};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -40,13 +42,12 @@ const BILLING_PATH: &str = "/billing/meter/get-user-resource-summary";
 const BILLING_TIMEOUT: Duration = Duration::from_secs(15);
 
 type ScanEntry = (SystemTime, u64, Option<SessionUsage>);
-/// A status read, with when and the models listed alongside.
-type LiveEntry = (Instant, AccountStatus, Vec<ModelInfo>);
 
 /// Cached `initialize` answer from the CodeBuddy CLI so routine quota refreshes can ask
 /// `billing_summary` over HTTP without cold-spawning a `codebuddy -p` process every minute.
 #[derive(Clone)]
 struct InitCache {
+    started: DateTime<Utc>,
     init: Value,
     models: Vec<ModelInfo>,
 }
@@ -61,8 +62,7 @@ enum CliLookup {
 pub struct CodebuddyAccounts {
     /// How to run the CLI.
     command: CliLookup,
-    live: Mutex<HashMap<PathBuf, LiveEntry>>,
-    init_cache: Mutex<HashMap<PathBuf, InitCache>>,
+    live: ProbeCache<InitCache>,
     scanned: Mutex<HashMap<PathBuf, ScanEntry>>,
 }
 
@@ -70,8 +70,7 @@ impl Default for CodebuddyAccounts {
     fn default() -> Self {
         Self {
             command: CliLookup::Live(crate::builtin::cli("codebuddy")),
-            live: Mutex::default(),
-            init_cache: Mutex::default(),
+            live: ProbeCache::default(),
             scanned: Mutex::default(),
         }
     }
@@ -81,8 +80,7 @@ impl CodebuddyAccounts {
     pub fn new(command: Option<Vec<String>>) -> Self {
         Self {
             command: CliLookup::Fixed(command),
-            live: Mutex::default(),
-            init_cache: Mutex::default(),
+            live: ProbeCache::default(),
             scanned: Mutex::default(),
         }
     }
@@ -149,7 +147,12 @@ impl CodebuddyAccounts {
         )]
     }
 
-    async fn probe_init(&self, account: &Account, command: &[String]) -> Result<InitCache, CoreError> {
+    async fn probe_init(
+        &self,
+        account: &Account,
+        command: &[String],
+    ) -> Result<InitCache, CoreError> {
+        let started = Utc::now();
         let init = codebuddy_native::probe(command, &self.env_for(account)).await?;
         let mut models = models_of(&init);
         let login = init.get("account").filter(|a| a.is_object());
@@ -169,24 +172,32 @@ impl CodebuddyAccounts {
                 model.efforts = efforts.get(&model.id).cloned();
             }
         }
-        let entry = InitCache { init, models };
-        if entry
-            .init
-            .get("account")
-            .is_some_and(|a| a.is_object())
-        {
-            self.init_cache
-                .lock()
-                .unwrap()
-                .insert(account.home.clone(), entry.clone());
-        } else {
-            self.init_cache.lock().unwrap().remove(&account.home);
-        }
-        Ok(entry)
+        Ok(InitCache {
+            started,
+            init,
+            models,
+        })
     }
 
-    async fn read_status(&self, account: &Account) -> (AccountStatus, Vec<ModelInfo>) {
+    async fn snapshot(&self, account: &Account) -> Probe {
+        let mut slot = self.live.slot(account).await;
+        if let Some(cached) = slot.recent(LIVE_TTL) {
+            return cached;
+        }
+        let started = Utc::now();
+        let result = self.read_status(account, &mut slot.extra).await;
+        // A billing refresh can reuse an older initialize reply.
+        let started = slot.extra.as_ref().map_or(started, |init| init.started);
+        slot.store(started, result)
+    }
+
+    async fn read_status(
+        &self,
+        account: &Account,
+        cache: &mut Option<InitCache>,
+    ) -> (AccountStatus, Vec<ModelInfo>) {
         let mut status = AccountStatus {
+            login_unknown: true,
             logged_in: false,
             auth_mode: None,
             email: None,
@@ -208,9 +219,8 @@ impl CodebuddyAccounts {
             );
             return (status, Vec::new());
         };
-        let cached = self.init_cache.lock().unwrap().get(&account.home).cloned();
-        let mut from_cache = cached.is_some();
-        let mut entry = match cached {
+        let from_cache = cache.is_some();
+        let mut entry = match cache.take() {
             Some(entry) => entry,
             None => match self.probe_init(account, &command).await {
                 Ok(entry) => entry,
@@ -241,8 +251,6 @@ impl CodebuddyAccounts {
                     Ok(summary) => read_summary(&mut status, &summary),
                     Err(_) if from_cache => {
                         // Token may have rotated or signed out; re-probe the CLI once.
-                        from_cache = false;
-                        self.init_cache.lock().unwrap().remove(&account.home);
                         match self.probe_init(account, &command).await {
                             Ok(fresh) => {
                                 entry = fresh;
@@ -268,6 +276,7 @@ impl CodebuddyAccounts {
                                 }
                             }
                             Err(err) => {
+                                status.login_unknown = true;
                                 status.logged_in = false;
                                 status.auth_mode = None;
                                 status.source = None;
@@ -281,7 +290,9 @@ impl CodebuddyAccounts {
                 }
             }
         }
-        let _ = from_cache;
+        if status.logged_in {
+            *cache = Some(entry.clone());
+        }
         (status, entry.models)
     }
 }
@@ -439,6 +450,7 @@ const NO_QUOTA: &str = "CodeBuddy reports no plan or quota";
 /// billing summary.
 fn read_initialize(status: &mut AccountStatus, init: &Value, shares_login: bool) {
     let account = init.get("account").filter(|a| a.is_object());
+    status.login_unknown = !matches!(init.get("account"), Some(Value::Object(_) | Value::Null));
     status.logged_in = account.is_some();
     status.auth_mode = account
         .and_then(|a| a.get("type"))
@@ -469,6 +481,8 @@ fn models_of(init: &Value) -> Vec<ModelInfo> {
         .filter_map(|m| {
             let id = m.get("id")?.as_str()?.to_owned();
             Some(ModelInfo {
+                image: None,
+                aliases: None,
                 name: m
                     .get("name")
                     .and_then(Value::as_str)
@@ -682,17 +696,7 @@ impl AccountProvider for CodebuddyAccounts {
     }
 
     async fn status(&self, account: &Account) -> AccountStatus {
-        if let Some((at, status, _)) = self.live.lock().unwrap().get(&account.home)
-            && at.elapsed() < LIVE_TTL
-        {
-            return status.clone();
-        }
-        let (status, models) = self.read_status(account).await;
-        self.live.lock().unwrap().insert(
-            account.home.clone(),
-            (Instant::now(), status.clone(), models),
-        );
-        status
+        self.snapshot(account).await.status
     }
 
     async fn sessions(&self, account: &Account) -> Result<Vec<SessionUsage>, CoreError> {
@@ -735,15 +739,11 @@ impl AccountProvider for CodebuddyAccounts {
 
     /// The models the CLI listed when the status was last read.
     async fn models(&self, account: &Account) -> Vec<ModelInfo> {
-        if !self.live.lock().unwrap().contains_key(&account.home) {
-            self.status(account).await;
-        }
-        self.live
-            .lock()
-            .unwrap()
-            .get(&account.home)
-            .map(|(_, _, models)| models.clone())
-            .unwrap_or_default()
+        self.discover_models(account).await.models
+    }
+
+    async fn discover_models(&self, account: &Account) -> crossagents_core::AccountModels {
+        self.snapshot(account).await.discovery()
     }
 
     /// The CLI's web UI, served on a free local port: the CLI itself logs in only inside
@@ -768,8 +768,7 @@ impl AccountProvider for CodebuddyAccounts {
     }
 
     fn forget_status(&self, account: &Account) {
-        self.live.lock().unwrap().remove(&account.home);
-        self.init_cache.lock().unwrap().remove(&account.home);
+        self.live.forget(account);
     }
 
     async fn agent_env(&self, account: &Account) -> Vec<(String, String)> {
@@ -901,6 +900,7 @@ mod tests {
             ],
         });
         let mut status = AccountStatus {
+            login_unknown: false,
             logged_in: true,
             auth_mode: Some("personal".into()),
             email: None,
@@ -967,6 +967,7 @@ mod tests {
     #[test]
     fn login_state_and_models_come_from_initialize() {
         let blank = || AccountStatus {
+            login_unknown: false,
             logged_in: false,
             auth_mode: None,
             email: None,

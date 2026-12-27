@@ -59,8 +59,9 @@ pub struct GeminiNativeDriver {
     name: String,
     cli: Cli,
     models: Vec<String>,
+    discovery: crate::DiscoveryGate,
     /// What `gemini --list-models` answered, once it has.
-    listed: Mutex<Vec<String>>,
+    listed: Arc<Mutex<Vec<String>>>,
 }
 
 impl GeminiNativeDriver {
@@ -69,7 +70,8 @@ impl GeminiNativeDriver {
             name: name.into(),
             cli,
             models,
-            listed: Mutex::new(Vec::new()),
+            discovery: Default::default(),
+            listed: Arc::default(),
         }
     }
 
@@ -100,13 +102,9 @@ impl GeminiNativeDriver {
 
     /// Asks the CLI which models it offers. Best effort; the description's list stands in
     /// until it answers.
-    async fn list_models(&self) {
-        let Some(command) = self.cli.command() else {
-            return;
-        };
-        let Some((program, extra)) = command.split_first() else {
-            return;
-        };
+    async fn list_models(cli: Cli) -> Option<Vec<String>> {
+        let command = cli.command()?;
+        let (program, extra) = command.split_first()?;
         let mut child = Command::new(resolve_program(program));
         child
             .args(extra)
@@ -118,12 +116,13 @@ impl GeminiNativeDriver {
         hide_console(&mut child);
         let Ok(Ok(output)) = tokio::time::timeout(MODEL_LIST_TIMEOUT, child.output()).await else {
             tracing::debug!("gemini --list-models did not answer");
-            return;
+            return None;
         };
-        let models = wire::parse_models(&String::from_utf8_lossy(&output.stdout));
-        if !models.is_empty() {
-            *self.listed.lock().expect("model list") = models;
+        if !output.status.success() {
+            return None;
         }
+        let models = wire::parse_models(&String::from_utf8_lossy(&output.stdout));
+        (!models.is_empty()).then_some(models)
     }
 }
 
@@ -149,6 +148,17 @@ impl Driver for GeminiNativeDriver {
             usage: true,
             ..Capabilities::default()
         }
+    }
+
+    fn discovered_models(&self) -> Vec<crossagents_core::ModelInfo> {
+        let ids = self.listed.lock().expect("model list").clone();
+        ids.into_iter()
+            .map(|id| crossagents_core::ModelInfo {
+                efforts: self.model_efforts(&id),
+                id,
+                ..Default::default()
+            })
+            .collect()
     }
 
     fn models(&self) -> Vec<String> {
@@ -177,8 +187,18 @@ impl Driver for GeminiNativeDriver {
 
     /// Asked at hub startup, in the background: the version, then the model list.
     async fn probe_cli(&self) {
+        let read = self.refresh_model_discovery();
         let _ = self.cli.version().await;
-        self.list_models().await;
+        if let Some(read) = read {
+            let _ = read.await;
+        }
+    }
+
+    fn refresh_model_discovery(&self) -> Option<crossagents_core::driver::ModelDiscovery> {
+        self.installed().then(|| {
+            self.discovery
+                .read(&self.listed, Self::list_models(self.cli.clone()))
+        })
     }
 
     fn refresh_cli(&self) {

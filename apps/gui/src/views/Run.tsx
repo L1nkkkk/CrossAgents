@@ -41,7 +41,7 @@ import {
 } from "../components";
 import { ChipMenu, type MenuItem } from "../menu";
 import { sessionStateKey } from "../lib/sessionChoice";
-import { onHubEvent, useHubData, type HubEvent, usePlugins } from "../hub";
+import { catalogResourceSnapshots, onHubEvent, retryVendorCatalog, useHubData, type HubEvent, usePlugins } from "../hub";
 import { accountNodeId, useNodePlugins } from "../nodes";
 import { BUCKET_LABEL, groupTasks, progress, taskState } from "../lib/taskState";
 import { PRESETS, budgetText, presetOf, presetPolicy, type Preset } from "../lib/policy";
@@ -59,18 +59,22 @@ import {
   type ContinuationField,
 } from "../lib/continuation";
 import { accountOf, effortOf, prettyModel, vendorLabel } from "../lib/models";
-import { modelPickValue, parseModelPick, reasoningWorkerRequest, workerAgentRequest, workerModelGroups, workerModelLabel, workerTarget, type ReasoningChoice } from "../lib/workerModels";
+import { modelPickValue, parseModelPick, workerModelGroups, workerModelLabel, type ReasoningChoice } from "../lib/workerModels";
+import { catalogForAgent, modelSearchText, modelSubText } from "../lib/accountCatalog";
+import { catalogRefreshBlockReason, currentCatalogRefresh, requestCatalogRefresh, useCatalogRefresh, vendorCatalogBlockReason } from "../lib/catalogSync";
+import { captureSubmissionScope, submissionScopeChanged } from "../lib/selectionGate";
+import { approvePlanSequence, planReviewerProblem, planTaskProblem, type PlanTaskInput } from "../lib/workSubmitFlow";
 import { ReasoningPicks } from "../reasoningPicks";
 import { PermissionPicks, applyPermission } from "../permissionPicks";
 import { useFeatureSupport, useOperation } from "../lib/features";
-import { bypassOnlyReasonOf, configWithPermission, permissionOf, type PermissionChoice } from "../lib/permission";
-import { cursorMode, reasoningModels, usesVariantReasoning } from "../lib/reasoning";
+import { bypassOnlyReasonOf, permissionOf, type PermissionChoice } from "../lib/permission";
+import { cursorMode, usesVariantReasoning } from "../lib/reasoning";
 import { refusedTasks, unusableOf } from "../lib/unusable";
 import { StateWord, TaskChanges } from "../parts";
 import { RunChanges, TaskReview } from "../review";
 import { WorkReviewDialog } from "../WorkReviewDialog";
 import { ReviewerPicker } from "../ReviewerPicker";
-import { approvalReviewers, landingMessage, reviewCatalog, reviewEntry, reviewRequest, type ReviewerOverrides, type Reviewer } from "../lib/workReview";
+import { landingMessage, reviewCatalog, reviewRequest, type ReviewerOverrides, type Reviewer } from "../lib/workReview";
 import { InlineNeeds } from "../inlineask";
 import { RelayBanner } from "../relay";
 import { useQuestions } from "../questions";
@@ -1011,6 +1015,7 @@ export function usePlanApproval(run: Run, busy: boolean) {
   const runNode = accountNodeId(run);
   const plugins = useNodePlugins(runNode);
   const quota = useQuota();
+  const catalogRefresh = useCatalogRefresh();
   // What each workspace session is doing and did last, so the person can pick by it. The run
   // names the plan being settled: `unusable` follows its approvals policy, and a session this
   // machine cannot hand work to is greyed out with the hub's reason (approval.rs).
@@ -1053,14 +1058,49 @@ export function usePlanApproval(run: Run, busy: boolean) {
       (run.config.team.includes(a.id) || wsKey(a.cwd) === wsKey(run.repo)),
   );
   const accounts = (quota.data?.accounts ?? []).filter((a) => accountNodeId(a) === runNode);
-  const reviewModels = reviewCatalog(plugins.data ?? [], accounts);
+  const reviewModels = reviewCatalog(plugins.data ?? [], accounts, {
+    node: runNode,
+    vendorError: (plugin) => vendorCatalogBlockReason(plugin.name, plugin.model_revision, catalogRefresh),
+  });
   const defaultReview = everyone.find((a) => a.id === run.config.reviewer);
   const defaultReviewLabel = defaultReview ? "默认 · " + sessionLabel(defaultReview) : run.config.reviewer ? "默认审核人" : "不指定审核人";
   const leadRef = lead ? { plugin: lead.plugin, account: accountOf(lead) } : undefined;
   // Every installed plugin's models, by family; a plugin with no signed-in login stays listed
   // but disabled, with the reason.
-  const workerGroups = workerModelGroups(plugins.data ?? [], accounts, leadRef);
+  const workerGroups = workerModelGroups(plugins.data ?? [], accounts, leadRef, runNode, {
+    vendorError: (plugin) => vendorCatalogBlockReason(plugin.name, plugin.model_revision, catalogRefresh),
+  });
   const workerOptions = workerGroups.flatMap((g) => g.options);
+  const accountsReady = quota.data !== undefined;
+  const gateSources = {
+    plugins: plugins.data,
+    ...(plugins.error ? { pluginsError: plugins.error } : {}),
+    accounts: quota.data?.accounts,
+    ...(quota.error ? { quotaError: quota.error } : {}),
+    refresh: catalogRefresh,
+    node: runNode,
+  };
+  const liveGateSources = useRef(gateSources);
+  liveGateSources.current = gateSources;
+  /** Fresh snapshots for a multi-step approval: shared for the centre, live render data remotely. */
+  const readGateSources = (): typeof gateSources => {
+    const snap = liveGateSources.current.node
+      ? {
+          plugins: liveGateSources.current.plugins,
+          ...(liveGateSources.current.pluginsError ? { pluginsError: liveGateSources.current.pluginsError } : {}),
+          accounts: liveGateSources.current.accounts,
+          ...(liveGateSources.current.quotaError ? { quotaError: liveGateSources.current.quotaError } : {}),
+        }
+      : catalogResourceSnapshots();
+    return {
+      plugins: snap.plugins,
+      ...(snap.pluginsError ? { pluginsError: snap.pluginsError } : {}),
+      accounts: snap.accounts,
+      ...(snap.quotaError ? { quotaError: snap.quotaError } : {}),
+      refresh: currentCatalogRefresh(),
+      node: liveGateSources.current.node,
+    };
+  };
   const planned = (task: PlannedTask) => {
     const agent = task.assignee ? everyone.find((a) => isAgent(a, task.assignee!)) : undefined;
     return agent ? `agent:${agent.id}` : "";
@@ -1084,57 +1124,32 @@ export function usePlanApproval(run: Run, busy: boolean) {
   // A guard run with a worker set to bypass: it acts without asking (approval.rs `unguarded`).
   const guardRun = presetPolicy(preset, policy).approvals === "guard";
 
-  /** The worker a pick stands for: a teammate, or a new agent on the model's own plugin.
-   * A new agent is made with the permission chosen for the row; `created` keeps it so a later
-   * task on the same new worker can still correct the permission. */
-  async function workerOf(task: PlannedTask, made: Map<string, string>, created: Map<string, Agent>, permission: PermissionChoice): Promise<string | null> {
+  const taskInput = (task: PlannedTask): PlanTaskInput => {
     const pick = pickOf(task);
-    const override = task.fresh || parseModelPick(pick) ? reasoning[task.key] : undefined;
-    if (override) {
-      const parsed = parseModelPick(pick);
-      const template = pick.startsWith("agent:") ? everyone.find((a) => a.id === pick.slice(6)) : !pick ? fallback : undefined;
-      const base = template ?? (parsed ? workerAgentRequest(workerTarget(parsed.plugin, parsed.model, accounts, leadRef), run.repo) : undefined);
-      if (!base) throw new Error("无法确定任务执行者，请重新选择");
-      const built = reasoningWorkerRequest(base, run.repo, override, pluginInfoOf(base.plugin));
-      const body = { ...built, config: configWithPermission(built.config, permission), ...(runNode ? { node: runNode } : {}) };
-      const key = JSON.stringify([pick, body]);
-      const known = made.get(key);
-      if (known) return known;
-      const agent = await api.createAgent(body);
-      created.set(agent.id, agent);
-      made.set(key, agent.id);
-      return agent.id;
-    }
-    if (!pick) return null;
-    if (pick.startsWith("agent:")) return pick.slice("agent:".length);
-    const parsed = parseModelPick(pick);
-    if (!parsed) throw new Error(t("worker.unknownPick", { pick }));
-    const known = made.get(pick);
-    if (known) return known;
-    // The model's plugin decides, not the lead's: a DeepSeek model belongs to the plugin that
-    // offers it, and only a same-plugin worker may use the lead's login.
-    const target = workerTarget(parsed.plugin, parsed.model, accounts, leadRef);
-    const found = everyone.find(
-      (a) =>
-        a.id !== run.planner &&
-        accountNodeId(a) === runNode &&
-        a.plugin === target.plugin &&
-        a.model === target.model &&
-        accountOf(a) === target.account &&
-        wsKey(a.cwd) === wsKey(run.repo),
+    const reuseSession = task.fresh === false && !parseModelPick(pick);
+    return {
+      key: task.key,
+      pick,
+      reuseSession,
+      template: assigneeOf(task),
+      override: reuseSession ? undefined : reasoning[task.key],
+      permission: permOf(task),
+    };
+  };
+  const taskProblem = (task: PlannedTask) => planTaskProblem(taskInput(task), gateSources, leadRef);
+
+  /** The plugin-shaped reasoning view for a task's chosen model/login (explicit per-model efforts). */
+  const reasoningPluginForTask = (template: Agent | undefined, pluginName?: string, account?: string) => {
+    const plugin = pluginInfoOf(pluginName);
+    const view = catalogForAgent(
+      plugin,
+      { name: template?.name, plugin: pluginName ?? "", node: runNode },
+      account,
+      accounts,
+      { accountsLoaded: accountsReady },
     );
-    const request = workerAgentRequest(target, run.repo);
-    const agent =
-      found ??
-      (await api.createAgent({
-        ...request,
-        config: configWithPermission(request.config, permission),
-        ...(runNode ? { node: runNode } : {}),
-      }));
-    if (!found) created.set(agent.id, agent);
-    made.set(pick, agent.id);
-    return agent.id;
-  }
+    return view?.reasoning ?? plugin;
+  };
 
   const reviewOptions = (task: PlannedTask) => teammates.map((agent) => {
     const candidate = candidates.data?.find((s) => s.agent.id === agent.id);
@@ -1154,14 +1169,13 @@ export function usePlanApproval(run: Run, busy: boolean) {
       const session = reviewOptions(task).find((s) => s.agent.id === choice.id);
       return session ? session.blocked : "审核会话已不可用，请重新选择";
     }
-    const entry = reviewEntry(reviewModels, choice);
-    if (!entry || entry.blocked) return "审核模型或账号已不可用，请重新选择";
+    return planReviewerProblem(choice, gateSources);
   };
   async function approve(): Promise<RunDetail> {
+    const current = captureSubmissionScope(runNode, () => liveGateSources.current.node);
+    if (!current()) throw new Error(submissionScopeChanged);
     setRefused({});
-    const made = new Map<string, string>();
-    const created = new Map<string, Agent>();
-    const assignees: Record<string, string | null> = {};
+    const tasks = run.plan.map(taskInput);
     try {
       for (const task of run.plan) {
         const problem = reviewProblem(task);
@@ -1170,40 +1184,63 @@ export function usePlanApproval(run: Run, busy: boolean) {
       if (Object.keys(reviewers).length && !(await api.info()).features?.includes("plan_reviewers")) {
         throw new Error("当前 Hub 无法保存审核人选择，请更新 Hub 后再批准。");
       }
-      for (const task of run.plan) assignees[task.key] = await workerOf(task, made, created, permOf(task));
-      const overrides = await approvalReviewers(run.plan.map((task) => task.key), reviewers, async (choice) => {
-        const request = { ...reviewRequest(run, choice), role: "reviewer" as const };
-        const key = JSON.stringify(request);
-        const cached = reviewTemplates.current.get(key);
-        if (cached && everyone.some((a) => a.id === cached && !a.archived_at && a.model === choice.model
-          && a.plugin === choice.plugin && accountOf(a) === choice.account && (effortOf(a.config) ?? "") === (choice.effort ?? ""))) return cached;
-        const agent = await api.createAgent(request);
-        reviewTemplates.current.set(key, agent.id);
-        return agent.id;
-      });
-      // The row's choice has to reach the agent itself before the run starts; a new worker
-      // already carries it in its create body, so only a difference is written here.
-      for (const task of run.plan) {
-        const id = assignees[task.key];
-        const agent = id ? everyone.find((a) => a.id === id) ?? created.get(id) : undefined;
-        if (agent && permissionOf(agent) !== permOf(task)) await applyPermission(agent, permOf(task));
-      }
-      const settled: RunPolicy = {
-        ...presetPolicy(preset, policy),
-        budget: {
-          max_usd: capOf(maxUsd),
-          max_minutes: capOf(maxMinutes),
-          max_tokens: maxTokens.trim() ? Math.round(Number(maxTokens) * 1000) : null,
+      if (!current()) throw new Error(submissionScopeChanged);
+      const outcome = await approvePlanSequence({
+        repo: run.repo,
+        node: runNode,
+        readSources: readGateSources,
+        ...(leadRef ? { lead: leadRef } : {}),
+        tasks,
+        reviewers: {
+          choices: reviewers,
+          create: async (choice) => {
+            const request = { ...reviewRequest(run, choice), role: "reviewer" as const };
+            const key = JSON.stringify(request);
+            const cached = reviewTemplates.current.get(key);
+            if (cached && everyone.some((a) => a.id === cached && !a.archived_at && accountNodeId(a) === runNode && a.model === choice.model
+              && a.plugin === choice.plugin && accountOf(a) === choice.account && (effortOf(a.config) ?? "") === (choice.effort ?? ""))) return cached;
+            const agent = await api.createAgent(request);
+            reviewTemplates.current.set(key, agent.id);
+            return agent.id;
+          },
         },
-      };
-      return await api.approveRun(run.id, {
-        policy: settled,
-        max_parallel: run.in_place ? null : capOf(maxParallel),
-        assignees,
-        ...(overrides && { reviewers: overrides }),
+        findExisting: ({ plugin, model, account, node }) =>
+          everyone.find(
+            (a) =>
+              a.id !== run.planner &&
+              accountNodeId(a) === (node ?? "") &&
+              a.plugin === plugin &&
+              a.model === model &&
+              accountOf(a) === account &&
+              wsKey(a.cwd) === wsKey(run.repo),
+          ),
+        findAgentById: (id) => everyone.find((a) => a.id === id),
+        createAgent: (req) => api.createAgent(req),
+        applyPermission: (agent, permission) => applyPermission(agent, permission),
+        approveRun: (assignees, overrides) => {
+          const settled: RunPolicy = {
+            ...presetPolicy(preset, policy),
+            budget: {
+              max_usd: capOf(maxUsd),
+              max_minutes: capOf(maxMinutes),
+              max_tokens: maxTokens.trim() ? Math.round(Number(maxTokens) * 1000) : null,
+            },
+          };
+          return api.approveRun(run.id, {
+            policy: settled,
+            max_parallel: run.in_place ? null : capOf(maxParallel),
+            assignees,
+            ...(overrides && { reviewers: overrides }),
+          });
+        },
       });
+      if (!current()) throw new Error(submissionScopeChanged);
+      if (!outcome.ok) throw new Error(outcome.error);
+      return outcome.run;
     } catch (err) {
+      if (!current()) throw new Error(submissionScopeChanged);
       // A task the hub will not assign (`task "a": Cursor: ...`): its reason goes on that row.
+      if (err instanceof ApiError && err.status === 409) requestCatalogRefresh();
       setRefused(refusedTasks(errorText(err), run.plan.map((t) => t.key)));
       throw err;
     }
@@ -1232,8 +1269,6 @@ export function usePlanApproval(run: Run, busy: boolean) {
 
   const pick = (task: PlannedTask) => {
     const value = pickOf(task);
-    const selectedModel = parseModelPick(value);
-    const offered = new Set((plugins.data ?? []).flatMap((p) => reasoningModels(p, p.models, selectedModel?.plugin === p.name ? selectedModel.model : undefined).map((m) => modelPickValue(p.name, m))));
     const set = (v: string) => {
       setPicks({ ...picks, [task.key]: v });
       setReasoning((prev) => { const next = { ...prev }; delete next[task.key]; return next; });
@@ -1292,20 +1327,21 @@ export function usePlanApproval(run: Run, busy: boolean) {
       },
       ...(teammates.length ? [{ kind: "header", key: "h-team", label: "队友" } satisfies MenuItem] : []),
       ...teammateItems,
-      ...workerGroups.flatMap((group): MenuItem[] => [
+        ...workerGroups.flatMap((group): MenuItem[] => [
         { kind: "header", key: `h-${group.key}`, label: t("plan.newWorkerFamily", { family: group.label }) },
-        ...group.options.filter((o) => offered.has(modelPickValue(o.plugin, o.model))).map((option): MenuItem => {
-          const v = modelPickValue(option.plugin, option.model);
+        ...group.options.map((option): MenuItem => {
+          const v = modelPickValue(option.plugin, option.model, option.account, runNode);
           const optPlugin = pluginInfoOf(option.plugin);
           return {
             kind: "item",
             key: v,
             label: usesVariantReasoning(optPlugin) ? `${prettyModel(cursorMode(option.model).base)} · ${vendorLabel(option.plugin, optPlugin)}` : workerModelLabel(option, workerOptions, accounts, plugins.data),
-            sub: option.blocked ? t(option.blocked.key) : option.model,
-            ...(option.blocked ? { subDir: "ltr" as const } : {}),
+            sub: option.refreshError ?? (option.blocked ? t(option.blocked.key) : option.modelInfo ? modelSubText(option.modelInfo) : option.model),
+            searchText: [v, option.plugin, option.modelInfo ? modelSearchText(option.modelInfo) : ""].join(" "),
+            ...(option.blocked || option.refreshError ? { subDir: "ltr" as const } : {}),
             icon: <VendorMark plugin={optPlugin ?? option.plugin} size={14} />,
             on: value === v,
-            disabled: !!option.blocked,
+            disabled: !!option.blocked || !!option.refreshError,
             onPick: () => set(v),
           };
         }),
@@ -1314,10 +1350,17 @@ export function usePlanApproval(run: Run, busy: boolean) {
     // The trigger shows the pick: a teammate's face and name, a new model's vendor and model.
     const chosen = value.startsWith("agent:") ? everyone.find((a) => a.id === value.slice("agent:".length)) : undefined;
     const model = parseModelPick(value);
-    const option = model && workerOptions.find((o) => o.plugin === model.plugin && o.model === model.model);
+    const option = model && workerOptions.find((o) => o.plugin === model.plugin && o.model === model.model && (o.account ?? "") === (model.account ?? ""));
     const template = chosen ?? (!value ? fallback : undefined);
     const plugin = pluginInfoOf(model?.plugin ?? template?.plugin);
     const setting = reasoning[task.key] ?? { model: model?.model ?? template?.model ?? null, effort: template ? effortOf(template.config) ?? "" : "" };
+    const reasoningAccount = chosen ? accountOf(chosen) : template ? accountOf(template) : (model?.account ?? option?.account);
+    const reasoningPlugin = reasoningPluginForTask(
+      template,
+      plugin?.name ?? model?.plugin,
+      reasoningAccount,
+    );
+    const problem = taskProblem(task) ?? reviewProblem(task);
     const icon = chosen ? (
       <Avatar agent={chosen} size={16} />
     ) : model ? (
@@ -1325,10 +1368,24 @@ export function usePlanApproval(run: Run, busy: boolean) {
     ) : fallback ? (
       <Avatar agent={fallback} size={16} />
     ) : undefined;
-    const label = chosen ? sessionLabel(chosen) : model ? usesVariantReasoning(plugin) ? `${prettyModel(cursorMode(model.model).base)} · ${vendorLabel(model.plugin, plugin)}` : (option ? workerModelLabel(option, workerOptions, accounts, plugins.data) : prettyModel(model.model)) : autoLabel;
+    const boundAccount = model?.bound && model.account
+      ? accounts.find((a) => a.account.id === model.account)?.account.label || model.account
+      : undefined;
+    const modelLabel = model
+      ? usesVariantReasoning(plugin)
+        ? `${prettyModel(cursorMode(model.model).base)} · ${vendorLabel(model.plugin, plugin)}`
+        : option
+          ? workerModelLabel(option, workerOptions, accounts, plugins.data)
+          : prettyModel(model.model)
+      : autoLabel;
+    const label = chosen
+      ? sessionLabel(chosen)
+      : boundAccount
+        ? `${modelLabel} · ${boundAccount}`
+        : modelLabel;
     const chosenWhy = whyOf(template);
     // The hub's reason for refusing this task, read off the failed approval's message.
-    const refusal = refused[task.key] || reviewProblem(task);
+    const refusal = refused[task.key];
     const plannedReviewer = task.reviewer ? everyone.find((a) => isAgent(a, task.reviewer!)) : undefined;
     const original = task.reviewer ? (plannedReviewer ? sessionLabel(plannedReviewer) : task.reviewer) : defaultReviewLabel;
     const review = Object.hasOwn(reviewers, task.key) ? reviewers[task.key] : undefined;
@@ -1369,8 +1426,9 @@ export function usePlanApproval(run: Run, busy: boolean) {
             <span className="plan-refused-text">{refusal}</span>
           </span>
         )}
-        {task.fresh || model ? <ReasoningPicks plugin={plugin} model={setting.model} effort={setting.effort} onChange={(model, effort) => setReasoning({ ...reasoning, [task.key]: { model, effort } })} />
+        {task.fresh || model ? <ReasoningPicks plugin={reasoningPlugin} model={setting.model} effort={setting.effort} onChange={(model, effort) => setReasoning({ ...reasoning, [task.key]: { model, effort } })} />
           : <span className="small muted" title="该任务复用原会话及其推理设置，可在原会话的输入框旁调整">沿用会话推理设置</span>}
+        {problem && <span className="small danger" role="alert" style={{ display: "block" }}>{problem}</span>}
         <span className="who-label">审核</span>
         {reviewSupport.show ? (
           <ReviewerPicker catalog={reviewModels} sessions={reviewOptions(task)} value={review ?? undefined}
@@ -1385,6 +1443,8 @@ export function usePlanApproval(run: Run, busy: boolean) {
     );
   };
   const capsText = budgetText({ max_usd: capOf(maxUsd), max_minutes: capOf(maxMinutes), max_tokens: maxTokens.trim() ? Number(maxTokens) * 1000 : null });
+  const vendorRefreshError = workerOptions.find((option) => option.refreshError)?.refreshError
+    ?? reviewModels.find((entry) => entry.refreshError)?.refreshError;
 
   const settings = (
       <div className="plan-settings">
@@ -1394,6 +1454,23 @@ export function usePlanApproval(run: Run, busy: boolean) {
             ? <button className="ghost small" disabled={busy} onClick={() => setReviewers({})}>放弃审核人调整，沿用原计划</button>
             : "当前沿用计划中的审核人。"}
         </div>}
+        {catalogRefresh.pending && <div className="small dim" role="status">模型目录刷新中，请稍候…</div>}
+        {catalogRefresh.phase === "failed" && (
+          <div className="small danger" role="alert">
+            {catalogRefreshBlockReason(catalogRefresh)}{" "}
+            <button type="button" className="ghost small" onClick={() => void requestCatalogRefresh()}>
+              重试刷新模型目录
+            </button>
+          </div>
+        )}
+        {vendorRefreshError && !catalogRefresh.pending && catalogRefresh.phase !== "failed" && (
+          <div className="small danger" role="alert">
+            {vendorRefreshError}{" "}
+            <button type="button" className="ghost small" onClick={() => void retryVendorCatalog()}>
+              重新同步官方源
+            </button>
+          </div>
+        )}
         <div className="row">
           <span className="muted small">托管</span>
           <div className="segmented">
@@ -1435,7 +1512,12 @@ export function usePlanApproval(run: Run, busy: boolean) {
       </div>
   );
 
-  return { pick, settings, approve, ready: !!agents.data && !run.plan.some(reviewProblem) };
+  return {
+    pick,
+    settings,
+    approve,
+    ready: !!agents.data && run.plan.every((task) => !taskProblem(task) && !reviewProblem(task)),
+  };
 }
 
 export function SpecView({ spec }: { spec: TaskSpec }) {

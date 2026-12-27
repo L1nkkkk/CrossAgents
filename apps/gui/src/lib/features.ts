@@ -12,7 +12,7 @@ import { useSyncExternalStore } from "react";
  * Entry names the hub lists. Stable ids, also spelled out in `crates/api-types/src/lib.rs`
  * (`FEATURES`); the GUI ignores names it does not know, so a newer hub can add some.
  */
-export const FEATURES = ["git", "lessons", "work", "apply", "devices", "link", "plan_reviewers"] as const;
+export const FEATURES = ["git", "lessons", "work", "apply", "devices", "link", "plan_reviewers", "vendor_models_v1"] as const;
 export type Feature = (typeof FEATURES)[number];
 
 /** How an entry is named to a person, in the old-hub notice and the version tooltip. */
@@ -24,6 +24,7 @@ export const FEATURE_LABELS: Record<Feature, string> = {
   devices: "设备",
   link: "内置打洞",
   plan_reviewers: "逐任务选择审核人",
+  vendor_models_v1: "模型包更新",
 };
 
 /**

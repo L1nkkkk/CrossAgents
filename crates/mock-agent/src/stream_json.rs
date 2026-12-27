@@ -160,6 +160,12 @@ impl Mock {
             "set_model" => {
                 if let Some(model) = request["model"].as_str() {
                     *self.model.lock().await = model.to_owned();
+                    // Opt in from a private test cwd. The CLI has applied the
+                    // change, but its caller is still waiting for the reply.
+                    if std::path::Path::new("mock-delay-model").exists() {
+                        std::fs::write("mock-applied-model", model).unwrap();
+                        tokio::time::sleep(Duration::from_millis(1200)).await;
+                    }
                 }
                 self.answer(id, json!({})).await;
             }
@@ -381,6 +387,11 @@ fn close_stdin() {
 pub async fn run(args: Vec<String>) {
     let resumed = flag(&args, "--resume").is_some() && flag(&args, "--fork-session").is_none();
     let cwd = std::env::current_dir().unwrap_or_default();
+    // Only tests that create this log in their private cwd opt in.
+    let mut users = std::fs::OpenOptions::new()
+        .append(true)
+        .open(cwd.join("mock-turns.jsonl"))
+        .ok();
     if resumed && cwd.join("mock-no-resume").exists() {
         eprintln!("No conversation found to resume in {}", cwd.display());
         std::process::exit(1);
@@ -470,6 +481,10 @@ pub async fn run(args: Vec<String>) {
                 tokio::spawn(async move { mock.control(&message).await });
             }
             Some("user") => {
+                if let Some(log) = &mut users {
+                    use std::io::Write;
+                    writeln!(log, "{line}").unwrap();
+                }
                 let stuck = mock.stdin_stuck;
                 if stuck {
                     // Close stdin before the spawned turn emits "working", so any steer sent

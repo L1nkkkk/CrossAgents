@@ -252,6 +252,12 @@ models = ["fast", "smart"]
 
 > **Windows 代理提示**：Claude Code 默认不读取 Windows 系统代理。当 `hub` 环境中未设置 `HTTPS_PROXY` 时，会自动读取 Windows 系统代理并注入给子进程（本机回环地址除外）。
 
+## 更新官方模型包
+
+首次使用需部署支持模型包的 Hub 和带回退权限的桌面版。到「设置 → 智能体 → 厂商源与热修补」同步官方源，在「模型包」核对厂商、当前版、候选版和阻塞原因，再点「安装」或「更新」。同步只更新候选。等待账号重读后，在目标节点和登录下核对模型、档位及能力。列表为空或已保存的选择失效时，请检查登录和限制并手动重选。
+
+包切换保留已运行的会话和轮次。新建或主动换模按新目录校验。需要撤回时，在同一行核对目标后点「回退」，可断源执行一次。重启后继续使用本地验证通过的版本，再安装前要重新同步。详见[部署、发布和故障处理](docs/VENDOR-MODEL-UPDATES.md#8-部署与日常操作)。
+
 ## 从源码构建与开发
 
 ### 环境要求
@@ -293,13 +299,18 @@ npm --prefix apps/gui test
 
 若修改了 `crates/api-types` 中的前后端共享数据结构，运行 `cargo test -p crossagents-api-types -j 4` 会自动将最新的 TypeScript 类型定义重新生成到 `bindings/` 目录。
 
+改模型包时先跑[离线签名演练](scripts/model-overlay.md)，再在独立检出中跑[双登录和长轮切换](scripts/live-models.md)。前者校验索引与载荷，后者验证经 Hub 发给模拟 CLI 的真实 ID 和档位。按 [AGENTS.md](AGENTS.md) 通过执行器串行运行 Windows Cargo 命令，每次加 `-j 4`。完整命令与证据见[集成回归](docs/VENDOR-MODEL-UPDATES.md#9-集成回归与合入条件)。
+
 ### 选择发布方式
+
+首次部署模型包能力需要原生发布。之后仅修改已有内置厂商的模型 ID、名称、别名、移除项、逐模型档位、窗口和图片声明时，走[官方签名数据更新](docs/VENDOR-MODEL-UPDATES.md#8-部署与日常操作)。驱动、鉴权、协议或权限变化仍需发布相应原生组件。
 
 只调整页面、样式或使用已有接口的交互时，先用 `node scripts/release.mjs --ui-only 1 --dry-run` 演练。正式发布时按当前桌面版本选择递增编号。改动原生能力、桥接协议或权限时，需要用 `node scripts/release.mjs` 发布桌面版。Hub 的 API 和兼容性另行验证。具体步骤见[发布指南](docs/UI-UPDATES.md#选择发布方式)。
 
 ## 深入了解设计文档
 
 - [桌面界面独立更新](docs/UI-UPDATES.md) 介绍如何发布纯前端资源、确认刷新和离线回退。
+- [Codex 推理档位包](docs/CODEX-EFFORTS-UPDATE.md) 介绍如何演练签名数据包、验证旧客户端兼容性和离线回退。
 - [总体架构设计 (DESIGN.md)](docs/DESIGN.md)：微内核控制面与执行面分离、状态机与协议设计
 - [平等 Agent 与项目工作区 (AGENT-WORKSPACE.md)](docs/AGENT-WORKSPACE.md)：去固定角色化、职责指派与侧栏信息架构
 - [会话优先与工作流设计 (SESSION-FIRST.md)](docs/SESSION-FIRST.md)：日常对话（Chat）与多轮协同工作（Work）的衔接

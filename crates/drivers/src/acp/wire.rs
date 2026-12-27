@@ -346,6 +346,14 @@ pub fn split_effort_suffix(wanted: &str) -> Option<(&str, &str)> {
 }
 
 impl SelectOption {
+    pub fn resolve_model(&self, wanted: &str, exact: bool) -> Option<&SelectValue> {
+        if exact {
+            self.values.iter().find(|v| v.value == wanted)
+        } else {
+            self.resolve(wanted)
+        }
+    }
+
     /// Exact (case-insensitive) match on value or name first, then substring, then base model
     /// after stripping a trailing effort suffix (e.g. `gemini-4-neon-medium` → `gemini-4-neon`).
     pub fn resolve(&self, wanted: &str) -> Option<&SelectValue> {
@@ -409,6 +417,10 @@ mod tests {
         assert_eq!(model.id, "model");
         assert_eq!(model.values.len(), 2);
         assert_eq!(model.resolve("haiku").unwrap().value, "claude-haiku-5-5");
+        for input in ["haiku", "CLAUDE-HAIKU-5-5", "claude-haiku-5-5-medium"] {
+            assert!(model.resolve_model(input, true).is_none());
+        }
+        assert!(model.resolve_model("claude-haiku-5-5", true).is_some());
         assert_eq!(model.resolve("DEFAULT").unwrap().value, "default");
         assert_eq!(
             model.resolve("claude-haiku-5-5-medium").unwrap().value,
