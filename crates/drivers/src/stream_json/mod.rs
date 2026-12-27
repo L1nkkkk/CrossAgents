@@ -680,6 +680,11 @@ impl Shared {
             ))),
             Err(_) => {
                 self.pending.lock().expect("pending lock").remove(&id);
+                // The CLI may have switched before the reply was lost.
+                // The Hub must stop trusting the previous image permission.
+                if subtype == "set_model" {
+                    return Err(CoreError::OutcomeUnknown(format!("{subtype}: no answer")));
+                }
                 Err(CoreError::Agent(format!("{subtype}: no answer")))
             }
         }
@@ -2242,6 +2247,19 @@ mod interrupt_tests {
         assert!(writing.await.unwrap().is_err());
         assert!(ended.await.is_err());
         assert!(process.exit_info().is_some());
+    }
+
+    #[tokio::test]
+    async fn an_unanswered_model_change_has_unknown_outcome() {
+        let (shared, _, _) = setup_io(None, Box::new(tokio::io::sink()), None);
+        let result = shared
+            .control(
+                json!({"subtype":"set_model","model":"text-only"}),
+                Duration::from_millis(10),
+            )
+            .await;
+        assert!(matches!(result, Err(CoreError::OutcomeUnknown(_))));
+        assert!(shared.pending.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

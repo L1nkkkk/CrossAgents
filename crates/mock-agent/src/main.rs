@@ -337,8 +337,42 @@ impl RpcHandler for MockAgent {
     }
 }
 
+/// Antigravity keeps a child alive between prompts. A slow turn produces
+/// output but never a result, so only the driver's interrupt can end it.
+async fn antigravity() {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let args: Vec<_> = std::env::args().collect();
+    if args.iter().any(|a| a == "models") {
+        println!("mock-vision\nmock-text");
+        return;
+    }
+    let Some(model) = args.windows(2).find(|p| p[0] == "--model").map(|p| &p[1]) else {
+        return;
+    };
+    let mut lines = BufReader::new(tokio::io::stdin()).lines();
+    while let Ok(Some(line)) = lines.next_line().await {
+        if line.contains("[slow]") {
+            println!(
+                "{}",
+                json!({"event":"step_update","step_update":{
+                    "state":"ACTIVE","step_type":"agent_response","text_delta":format!("working {model}")
+                }})
+            );
+            std::future::pending::<()>().await;
+        }
+        println!(
+            "{}",
+            json!({"event":"result","result":{"status":"SUCCESS","response":format!("echo {model}")}})
+        );
+    }
+}
+
 #[tokio::main]
 async fn main() {
+    if std::env::args().nth(1).as_deref() == Some("antigravity") {
+        antigravity().await;
+        return;
+    }
     if std::env::args().nth(1).as_deref() == Some("app-server") {
         app_server::run().await;
         return;

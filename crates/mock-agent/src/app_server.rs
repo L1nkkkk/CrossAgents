@@ -5,8 +5,10 @@
 //! Each turn answers `echo(model=<m>,effort=<e>): <text>` after acting on these markers:
 //!
 //! - `[slow]`      keep the turn running until interrupted
+//! - `[start-reply MS]` delay only the RPC reply, not the turn or its notifications
 //! - `[sleep MS]`  keep the turn running for MS milliseconds
 //! - `[checkpoints]` emit three checkpoints, each waiting for `checkpoint-N` in `CODEX_HOME`
+//! - `[hold-interrupt]` acknowledge an interrupt but wait at the checkpoint before completing
 //! - `[tool]`      ask for command approval, then say `permission=<decision>`; `[tool CMD]`
 //!   asks about the command CMD
 //! - `[write P=C]` write file P (relative to the thread's cwd), report a file change and diff
@@ -242,6 +244,10 @@ impl MockAppServer {
             },
         );
         drop(active);
+        let reply_delay = text
+            .split_once("[start-reply ")
+            .and_then(|(_, rest)| rest.split_once(']'))
+            .and_then(|(ms, _)| ms.parse::<u64>().ok());
         tokio::spawn({
             let this = self.clone();
             let turn_id = turn_id.clone();
@@ -250,6 +256,9 @@ impl MockAppServer {
                     .await
             }
         });
+        if let Some(ms) = reply_delay {
+            tokio::time::sleep(Duration::from_millis(ms)).await;
+        }
         Ok(json!({ "turn": { "id": turn_id, "status": "inProgress", "items": [] } }))
     }
 
@@ -323,11 +332,21 @@ impl MockAppServer {
             .unwrap_or_default();
         let mut status = "completed";
 
+        let checkpoint = |step: usize| async move {
+            let gate = self.home.join(format!("checkpoint-{step}"));
+            while !gate.is_file() {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        };
         if text.contains("[slow]") {
             self.say(tid, uid, "working ").await;
             tokio::select! {
                 _ = interrupt.notified() => status = "interrupted",
                 _ = tokio::time::sleep(Duration::from_secs(600)) => {}
+            }
+            if status == "interrupted" && text.contains("[hold-interrupt]") {
+                self.say(tid, uid, "interrupt received ").await;
+                let _ = tokio::time::timeout(Duration::from_secs(60), checkpoint(0)).await;
             }
         }
         if let Some(ms) = text
@@ -351,15 +370,17 @@ impl MockAppServer {
                     &format!("checkpoint={step} pid={pid} thread={tid} turn={uid}\n"),
                 )
                 .await;
-                let gate = self.home.join(format!("checkpoint-{step}"));
-                let advance = async {
-                    while !gate.is_file() {
-                        tokio::time::sleep(Duration::from_millis(25)).await;
-                    }
-                };
+                let advance = checkpoint(step);
+                tokio::pin!(advance);
                 status = tokio::select! {
-                    _ = interrupt.notified() => "interrupted",
-                    result = tokio::time::timeout(Duration::from_secs(60), advance) => {
+                    _ = interrupt.notified() => {
+                        if text.contains("[hold-interrupt]") {
+                            self.say(tid, uid, "interrupt received ").await;
+                            let _ = tokio::time::timeout(Duration::from_secs(60), &mut advance).await;
+                        }
+                        "interrupted"
+                    },
+                    result = tokio::time::timeout(Duration::from_secs(60), &mut advance) => {
                         if result.is_ok() { "completed" } else { "failed" }
                     }
                 };
@@ -595,6 +616,15 @@ struct Handler(Arc<MockAppServer>);
 impl RpcHandler for Handler {
     async fn request(&self, method: &str, params: Value) -> Result<Value, RpcError> {
         let server = &self.0;
+        // Only tests that create this file in their private CODEX_HOME opt in.
+        if matches!(method, "turn/start" | "turn/steer" | "turn/interrupt")
+            && let Ok(mut log) = std::fs::OpenOptions::new()
+                .append(true)
+                .open(server.home.join("mock-turns.jsonl"))
+        {
+            use std::io::Write;
+            writeln!(log, "{}", json!({"method": method, "params": params})).unwrap();
+        }
         match method {
             "initialize" => Ok(json!({
                 "userAgent": "crossagents-mock-app-server/0", "codexHome": server.home.display().to_string(),

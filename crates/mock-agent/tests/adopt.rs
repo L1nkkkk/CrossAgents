@@ -4,6 +4,10 @@
 //! over: its turn is closed as `interrupted`.
 
 mod common;
+#[path = "adopt/images.rs"]
+mod images;
+#[path = "adopt/lifecycle.rs"]
+mod lifecycle;
 
 use std::time::Duration;
 
@@ -217,6 +221,9 @@ async fn a_turn_whose_host_died_is_interrupted_without_the_built_in_node() {
 async fn takes_over(plugin: &str, model: &str, echo: &str, builtin_node: bool) {
     let _serial = SERIAL.lock().await;
     let t = start(tempfile::tempdir().unwrap(), builtin_node).await;
+    if plugin == "codex" {
+        test_login(&t).await;
+    }
     let name = "worker";
     add(&t, name, plugin, model).await;
 
@@ -312,6 +319,7 @@ async fn takes_over(plugin: &str, model: &str, echo: &str, builtin_node: bool) {
 async fn host_died_is_interrupted(builtin_node: bool) {
     let _serial = SERIAL.lock().await;
     let t = start(tempfile::tempdir().unwrap(), builtin_node).await;
+    test_login(&t).await;
     add_codex(&t).await;
     let mut w = t.watch().await;
     let sent = t.send("cx", "[slow]").await;
@@ -429,6 +437,8 @@ async fn image_is_rejected(t: &TestHub) {
 async fn adoption_keeps_the_open_time_image_limit_for_the_same_thread_and_process() {
     let _serial = SERIAL.lock().await;
     let t = start(tempfile::tempdir().unwrap(), true).await;
+    // Keep both model discovery and the mock thread in the temporary account.
+    test_login(&t).await;
     publish_models(
         &t,
         "codex",

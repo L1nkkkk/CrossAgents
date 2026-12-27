@@ -40,6 +40,9 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 /// already ended, which a stop racing the turn's end can send.
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Set by the hub only on adoption, after matching the thread and message.
+pub const ADOPT_INTERRUPT_TARGET: &str = "_codex_adopt_interrupt_target";
+
 /// The `codex-native` driver for one Profile.
 pub struct CodexNativeDriver {
     name: String,
@@ -358,13 +361,8 @@ impl Driver for CodexNativeDriver {
             return Ok(None);
         }
         let settings = settings_for(&spec);
-        let session = CodexSession::adopt(
-            server,
-            session_id.to_owned(),
-            &spec,
-            settings,
-            turn_running,
-        );
+        let session =
+            CodexSession::adopt(server, session_id.to_owned(), &spec, settings, turn_running);
         session.refresh_skills().await;
         Ok(Some(Box::new(session)))
     }
@@ -649,6 +647,8 @@ struct ThreadSink {
     permission: PermissionPolicy,
     permissions: Option<Arc<dyn PermissionHandler>>,
     turn: Mutex<TurnState>,
+    /// Wakes a pending interrupt when a notification or reply supplies its target.
+    interrupt_ready: Notify,
     requests: Mutex<Option<u64>>,
     /// The thread's `total` just before this session's first model call: what the thread had
     /// used before the session began (a resumed thread has a history). Taken from the first
@@ -664,6 +664,8 @@ struct TurnState {
     waiter: Option<oneshot::Sender<TurnEnd>>,
     /// `interrupt` came before the turn id did.
     interrupt_requested: bool,
+    /// Cancellation only. Steers still need an ID from this live connection.
+    adopted_interrupt_target: Option<String>,
     /// Messages steered into the turn that the model has not read yet.
     steers: Vec<MessageId>,
 }
@@ -728,6 +730,30 @@ impl ThreadSink {
     fn steer_failed(&self, message_id: MessageId, failure: &SteerWriteFailure) {
         if matches!(failure, SteerWriteFailure::Refused(_)) {
             self.turn().steers.retain(|steer| *steer != message_id);
+        }
+    }
+
+    /// A reply may race both turn/started and turn/completed. Only an explicit
+    /// refusal before either notification can release the waiter here.
+    fn start_reply(&self, reply: Result<Value, RpcError>) -> Result<(), CoreError> {
+        let mut turn = self.turn();
+        if turn.waiter.is_none() || turn.active.is_some() {
+            return Ok(());
+        }
+        match reply {
+            Ok(response) => {
+                if let Some(id) = wire::turn_started_id(&response) {
+                    turn.active = Some(id.to_owned());
+                    if turn.interrupt_requested {
+                        self.interrupt_ready.notify_one();
+                    }
+                }
+                Ok(())
+            }
+            Err(err) => {
+                turn.waiter = None;
+                Err(CoreError::Agent(format!("{}: {err}", method::TURN_START)))
+            }
         }
     }
 
@@ -799,6 +825,7 @@ impl RpcHandler for ServerHandler {
 fn route(router: &Router, sink: &ThreadSink, method: &str, params: &Value) {
     {
         let mut turn = sink.turn();
+        let awaiting_id = turn.active.is_none() && turn.interrupt_requested;
         if method == method::TURN_STARTED
             && let Some(id) = wire::turn_started_id(params)
         {
@@ -811,6 +838,11 @@ fn route(router: &Router, sink: &ThreadSink, method: &str, params: &Value) {
         {
             // A turn taken over mid-way: its id comes with its next item.
             turn.active = Some(id.to_owned());
+        }
+        if awaiting_id && turn.active.is_some() {
+            // Do not await a control RPC on the notification reader. A permit
+            // survives an interrupt that raced the start of the wait.
+            sink.interrupt_ready.notify_one();
         }
     }
     for kind in wire::translate(method, params) {
@@ -866,8 +898,6 @@ pub struct CodexSession {
     closed: AtomicBool,
     /// The turn a previous hub started, taken over with the process.
     adopted: Mutex<Option<oneshot::Receiver<TurnEnd>>>,
-    /// `adopted_turn` is waiting for that turn.
-    adopted_waiting: AtomicBool,
 }
 
 impl CodexSession {
@@ -919,6 +949,10 @@ impl CodexSession {
         }
         *session.sink.requests.lock().expect("requests lock") = None;
         if turn_running {
+            session.sink.turn().adopted_interrupt_target = spec.agent.config
+                [ADOPT_INTERRUPT_TARGET]
+                .as_str()
+                .map(str::to_owned);
             *session.adopted.lock().expect("adopted lock") = Some(rx);
         }
         session
@@ -935,6 +969,7 @@ impl CodexSession {
             events: spec.events.clone(),
             permission: spec.permission,
             permissions: spec.permissions.clone(),
+            interrupt_ready: Notify::new(),
             requests: Mutex::new(Some(0)),
             usage_base: Mutex::new(None),
             turn: Mutex::new(TurnState {
@@ -959,7 +994,6 @@ impl CodexSession {
             skills: Mutex::new(None),
             closed: AtomicBool::new(false),
             adopted: Mutex::new(None),
-            adopted_waiting: AtomicBool::new(false),
         }
     }
 
@@ -1074,36 +1108,35 @@ impl DriverSession for CodexSession {
             effort.as_deref(),
             matched.as_ref().map(|(s, body)| (s, body.as_str())),
         );
-        let response = match self.server.request(method::TURN_START, params).await {
-            Ok(response) => response,
-            Err(err) => {
-                self.sink.end_turn();
-                return Err(err);
+        // A missing acknowledgement cannot establish that Codex rejected
+        // the input. Keep listening for a late reply, but let completion,
+        // cancellation and session loss proceed independently of that RPC.
+        let start = async {
+            let request = self.server.peer.request(method::TURN_START, params);
+            tokio::pin!(request);
+            match tokio::time::timeout(REQUEST_TIMEOUT, &mut request).await {
+                Ok(reply) => reply,
+                Err(_) => {
+                    self.sink.emit(
+                        SessionEventKind::Warning {
+                            message:
+                                "Codex turn/start 回执超时，仍在等待本轮结果，排队消息将继续保留。"
+                                    .into(),
+                        },
+                        None,
+                    );
+                    request.await
+                }
             }
         };
-        if let Some(id) = wire::turn_started_id(&response) {
-            let interrupt = {
-                let mut turn = self.sink.turn();
-                // Unless the turn already finished.
-                if turn.waiter.is_some() && turn.active.is_none() {
-                    turn.active = Some(id.to_owned());
-                }
-                turn.waiter.is_some() && std::mem::take(&mut turn.interrupt_requested)
-            };
-            if interrupt {
-                self.send_interrupt(id).await?;
-            }
+        let turn = self.wait_for_turn(rx);
+        tokio::pin!(turn);
+        tokio::select! {
+            biased;
+            end = &mut turn => return end,
+            reply = start => self.sink.start_reply(reply)?,
         }
-        let end = rx.await.map_err(|_| {
-            CoreError::Agent(
-                "the turn ended without a result (session closed or app-server exited)".into(),
-            )
-        })?;
-        self.refresh_limits().await;
-        Ok(TurnOutcome {
-            stop_reason: wire::stop_reason(&end.status),
-            turn_id: Some(end.turn_id),
-        })
+        turn.await
     }
 
     /// `turn/steer` into the running turn. `expectedTurnId` makes Codex refuse a message
@@ -1149,25 +1182,25 @@ impl DriverSession for CodexSession {
     async fn interrupt(&self) -> Result<(), CoreError> {
         let active = {
             let mut turn = self.sink.turn();
-            if turn.active.is_none() && turn.waiter.is_some() {
+            if turn.waiter.is_none() && turn.active.is_none() {
+                return Ok(());
+            }
+            let target = turn
+                .active
+                .clone()
+                .or_else(|| turn.adopted_interrupt_target.clone());
+            if target.is_none() {
                 turn.interrupt_requested = true;
             }
-            turn.active.clone()
+            target
         };
         match active {
             Some(turn_id) => self.send_interrupt(&turn_id).await,
+            // prompt_with or adopted_turn will interrupt once the id arrives.
             None => {
-                // A turn taken over from a previous hub whose id never showed: Codex cannot
-                // be asked to stop it, so stop waiting for it.
-                if self.adopted_waiting.load(Ordering::SeqCst) {
-                    let waiter = self.sink.turn().waiter.take();
-                    if let Some(waiter) = waiter {
-                        let _ = waiter.send(TurnEnd {
-                            turn_id: String::new(),
-                            status: "interrupted".into(),
-                        });
-                    }
-                }
+                self.sink.emit(SessionEventKind::Warning {
+                    message: "取消请求待投递：尚未确认 Codex 轮次 ID，收到后会自动取消，无需重复操作。排队消息将在当前轮次结束后投递".into(),
+                }, None);
                 Ok(())
             }
         }
@@ -1267,25 +1300,46 @@ impl DriverSession for CodexSession {
 
     async fn adopted_turn(&self) -> Option<Result<TurnOutcome, CoreError>> {
         let rx = self.adopted.lock().expect("adopted lock").take()?;
-        self.adopted_waiting.store(true, Ordering::SeqCst);
-        let result = match rx.await {
-            Ok(end) => {
-                self.refresh_limits().await;
-                Ok(TurnOutcome {
-                    stop_reason: wire::stop_reason(&end.status),
-                    turn_id: (!end.turn_id.is_empty()).then_some(end.turn_id),
-                })
-            }
-            Err(_) => Err(CoreError::Agent(
-                "the turn ended without a result (codex app-server exited)".into(),
-            )),
-        };
-        self.adopted_waiting.store(false, Ordering::SeqCst);
-        Some(result)
+        Some(self.wait_for_turn(rx).await)
     }
 }
 
 impl CodexSession {
+    async fn wait_for_turn(
+        &self,
+        mut rx: oneshot::Receiver<TurnEnd>,
+    ) -> Result<TurnOutcome, CoreError> {
+        // A busy thread can merge turn/start into the old turn. Neither a
+        // cancellation request nor its RPC reply releases the inbox. Only
+        // turn/completed (or loss of the session) settles this waiter.
+        let end = loop {
+            tokio::select! {
+                biased;
+                end = &mut rx => break end,
+                _ = self.sink.interrupt_ready.notified() => {
+                    // A permit can outlive the turn that supplied it.
+                    let target = {
+                        let mut turn = self.sink.turn();
+                        turn.active.clone().filter(|_| std::mem::take(&mut turn.interrupt_requested))
+                    };
+                    if let Some(id) = target && let Err(error) = self.send_interrupt(&id).await {
+                        tracing::warn!(%error, "could not interrupt Codex turn; waiting for completion");
+                    }
+                }
+            }
+        };
+        let end = end.map_err(|_| {
+            CoreError::Agent(
+                "the turn ended without a result (session closed or app-server exited)".into(),
+            )
+        })?;
+        self.refresh_limits().await;
+        Ok(TurnOutcome {
+            stop_reason: wire::stop_reason(&end.status),
+            turn_id: Some(end.turn_id),
+        })
+    }
+
     /// Reads every limit and the reset credits (per-call updates carry only the limit in
     /// use) and reports them. Best effort: an older Codex without the call is fine.
     async fn refresh_limits(&self) {
@@ -1323,11 +1377,35 @@ mod tests {
             events,
             permission: PermissionPolicy::default(),
             permissions: None,
+            interrupt_ready: Notify::new(),
             turn: Mutex::new(TurnState::default()),
             requests: Mutex::new(Some(0)),
             usage_base: Mutex::new(None),
         };
         (sink, rx)
+    }
+
+    #[test]
+    fn only_an_unstarted_turn_can_be_rejected_by_its_start_reply() {
+        let (sink, _events) = sink();
+        let refused = || Err(RpcError::invalid_params("refused"));
+        let (tx, mut rx) = oneshot::channel();
+        sink.turn().waiter = Some(tx);
+        assert!(sink.start_reply(refused()).is_err());
+        assert!(sink.turn().waiter.is_none());
+        assert_eq!(rx.try_recv(), Err(oneshot::error::TryRecvError::Closed));
+
+        let router = Router::default();
+        let (tx, mut rx) = oneshot::channel();
+        sink.turn().waiter = Some(tx);
+        let event = json!({"turn": {"id": "original", "status": "completed"}});
+        route(&router, &sink, method::TURN_STARTED, &event);
+        sink.start_reply(refused()).unwrap();
+        assert_eq!(sink.turn().active.as_deref(), Some("original"));
+        route(&router, &sink, method::TURN_COMPLETED, &event);
+        sink.start_reply(Ok(event)).unwrap();
+        assert!(sink.turn().active.is_none());
+        assert_eq!(rx.try_recv().unwrap().turn_id, "original");
     }
 
     /// One `thread/tokenUsage/updated` notification, as Codex sends it: `[input, cached, output,
@@ -1447,6 +1525,7 @@ mod tests {
             events,
             permission: PermissionPolicy::default(),
             permissions: None,
+            interrupt_ready: Notify::new(),
             requests: Mutex::new(Some(0)),
             usage_base: Mutex::new(None),
             turn: Mutex::new(TurnState {
@@ -1489,7 +1568,10 @@ mod tests {
             { "slug": "legacy", "visibility": "list", "priority": 11 }
         ]});
         std::fs::write(home.path().join("models_cache.json"), cache.to_string()).unwrap();
-        assert_eq!(cached_models(home.path()), ["first", "later", "fixed", "legacy"]);
+        assert_eq!(
+            cached_models(home.path()),
+            ["first", "later", "fixed", "legacy"]
+        );
         assert_eq!(
             cached_model_efforts(home.path(), "first"),
             Some(vec![

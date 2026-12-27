@@ -5,6 +5,12 @@ use super::*;
 use crossagents_core::driver::VERIFIED_MODEL;
 use serde_json::{Value, json};
 
+pub(super) enum CodexDefault<'a> {
+    Saved,
+    Launch,
+    Live(&'a Live),
+}
+
 #[derive(Clone)]
 pub(super) struct SessionModel {
     pub plugin: String,
@@ -14,7 +20,7 @@ pub(super) struct SessionModel {
     pub image: bool,
     // Persisted only on switches. An adopter can then finish the previous
     // turn on its original model. Message IDs prevent stale matches.
-    started: Option<(MessageId, Option<String>)>,
+    started: Option<(MessageId, Option<String>, bool)>,
 }
 
 pub(super) fn verified(agent: &Agent) -> bool {
@@ -71,7 +77,7 @@ impl Runtime {
                 .as_str()
                 .map(str::to_owned);
             return self
-                .select_codex_default(agent, effort, None, thread.as_deref())
+                .select_codex_default(agent, effort, CodexDefault::Launch, thread.as_deref())
                 .await
                 .map(Some);
         }
@@ -84,7 +90,7 @@ impl Runtime {
         &self,
         agent: &mut Agent,
         effort: Option<&str>,
-        live: Option<&Live>,
+        source: CodexDefault<'_>,
         thread: Option<&str>,
     ) -> Result<bool, CoreError> {
         let (Some((accounts, choice)), Some(snapshot)) =
@@ -114,8 +120,14 @@ impl Runtime {
         let driver = self
             .plugins
             .local_driver(&agent.plugin, agent.driver.as_deref())?;
-        let id = match live {
-            Some(live) => {
+        let id = match source {
+            // Passive reads must not spawn an app-server to query the default.
+            // Revalidate its last confirmed ID against today's account/catalog.
+            CodexDefault::Saved => agent.config[VERIFIED_MODEL]["id"]
+                .as_str()
+                .ok_or_else(|| CoreError::Conflict("无法确认默认模型".into()))?
+                .to_owned(),
+            CodexDefault::Live(live) => {
                 if live.model.lock().await.login != account {
                     return Err(CoreError::Conflict(
                         "当前会话的登录已变化，请重新选择账号".into(),
@@ -123,7 +135,7 @@ impl Runtime {
                 }
                 live.session.default_model().await?
             }
-            None => {
+            CodexDefault::Launch => {
                 let env = match &self.setup {
                     Some(setup) => setup.environment(agent).await?,
                     None => Vec::new(),
@@ -171,12 +183,19 @@ impl SessionModel {
     }
 
     pub fn start_turn(&mut self, message: MessageId) -> Self {
-        if self.started.as_ref().is_none_or(|(id, _)| *id != message) {
-            self.started = Some((message, self.id.clone()));
+        if self.started.as_ref().is_none_or(|(id, ..)| *id != message) {
+            self.started = Some((message, self.id.clone(), self.image));
         }
         let mut turn = self.clone();
-        turn.id = turn.started.take().unwrap().1;
+        (_, turn.id, turn.image) = turn.started.take().unwrap();
         turn
+    }
+
+    pub fn image_for(&self, running: Option<MessageId>) -> bool {
+        match &self.started {
+            Some((id, _, image)) if Some(*id) == running => *image,
+            _ => self.image,
+        }
     }
 
     pub fn needs_adoption_marker(&self) -> bool {
@@ -184,7 +203,7 @@ impl SessionModel {
     }
 
     pub fn retain_turn(&mut self, running: Option<MessageId>) {
-        if self.started.as_ref().map(|(id, _)| *id) != running {
+        if self.started.as_ref().map(|(id, ..)| *id) != running {
             self.started = None;
         }
     }
@@ -218,7 +237,14 @@ impl SessionModel {
             if let Some(login) = marker.get("account") {
                 model.login = login.as_str().map(str::to_owned);
             }
-            model.started = serde_json::from_value(marker["turn"].clone()).ok();
+            // Older switch markers only recorded the ID. Keep that target for
+            // error attribution, but never grant it the next model's permissions.
+            model.started = serde_json::from_value(marker["turn"].clone())
+                .ok()
+                .or_else(|| {
+                    let (message, id) = serde_json::from_value(marker["turn"].clone()).ok()?;
+                    Some((message, id, false))
+                });
             // Only the adoption spec changes. Keep the saved preference implicit.
             agent.model = model.id.clone();
             agent.config["account"] = json!(model.login);

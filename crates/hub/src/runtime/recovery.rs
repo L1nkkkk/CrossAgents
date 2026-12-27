@@ -1,6 +1,48 @@
 //! Reconstruct outstanding deliveries and adopt surviving processes at startup.
 use super::*;
 
+impl Live {
+    pub(super) async fn remember_codex_turn(&self, message: MessageId, native: String) {
+        let Some(path) = self.codex_turn_file.clone() else {
+            return;
+        };
+        let thread = self.session.session_id().to_owned();
+        let saved = tokio::task::spawn_blocking(move || {
+            let bytes = serde_json::to_vec(&(thread, message, native))?;
+            crate::paths::write_atomic(&path, &bytes)
+        })
+        .await;
+        if !matches!(saved, Ok(Ok(()))) {
+            tracing::warn!(%message, ?saved, "could not save Codex cancellation target");
+        }
+    }
+}
+
+impl Runtime {
+    /// One replaceable cancellation target per hosted Codex agent. Keep it
+    /// out of model preferences and the host discovery glob (*.json).
+    pub(super) fn codex_turn_file(&self, id: AgentId) -> Option<PathBuf> {
+        Some(
+            crate::Paths::new(self.home.as_ref()?)
+                .runtimes()
+                .join(format!("{id}.turn")),
+        )
+    }
+
+    async fn codex_interrupt_target(
+        &self,
+        id: AgentId,
+        session: &str,
+        running: Option<MessageId>,
+    ) -> Option<String> {
+        let message = running?;
+        let bytes = tokio::fs::read(self.codex_turn_file(id)?).await.ok()?;
+        let (thread, saved, native): (String, MessageId, String) =
+            serde_json::from_slice(&bytes).ok()?;
+        (thread == session && saved == message && !native.is_empty()).then_some(native)
+    }
+}
+
 /// One agent's unfinished business in the event log.
 #[derive(Debug, Default)]
 pub(super) struct Unfinished {
@@ -311,7 +353,7 @@ impl Runtime {
         let (events_tx, events_rx) = mpsc::unbounded_channel();
         let (control_tx, control_rx) = mpsc::unbounded_channel();
         let generation = self.generation.fetch_add(1, Ordering::Relaxed);
-        let spec = SessionSpec {
+        let mut spec = SessionSpec {
             agent: agent.clone(),
             mcp_servers: Vec::new(),
             permission: permission.unwrap_or_else(|| permission_of(agent)),
@@ -321,6 +363,18 @@ impl Runtime {
             env,
             events: events_tx,
         };
+        if resolved.driver.kind() == crossagents_core::DriverKind::CODEX_NATIVE {
+            // Only the adoption spec carries this hint. Never trust a value
+            // supplied in agent config or use it as permission to steer.
+            let target = self
+                .codex_interrupt_target(agent.id, &session_id, running)
+                .await;
+            if !spec.agent.config.is_object() {
+                spec.agent.config = serde_json::json!({});
+            }
+            spec.agent.config[crossagents_drivers::codex_native::ADOPT_INTERRUPT_TARGET] =
+                target.into();
+        }
         let Some(session) = resolved
             .driver
             .adopt(&session_id, running.is_some(), spec)
@@ -341,7 +395,8 @@ impl Runtime {
             },
             diff_dir,
             running,
-            resolved.driver.capabilities().steer,
+            resolved.driver.kind(),
+            resolved.driver.capabilities(),
             model,
         )
         .await;

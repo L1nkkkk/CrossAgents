@@ -936,7 +936,7 @@ async fn start_chat(
         state.runtime.archive(&key, false).await?;
     }
     let text = req.text;
-    let mut attachments = store_uploads(&state, &key, uploads).await?;
+    let mut attachments = store_uploads(&state, &key, uploads, false).await?;
     let (session_refs, session_context) = crate::session_refs::resolve_for_delivery(
         state.store().as_ref(),
         &state.home,
@@ -2026,7 +2026,8 @@ async fn send_message(
         )
         .with_reason(QueuedReason::Archived));
     }
-    let mut attachments = store_uploads(&state, &key, uploads).await?;
+    let steer = req.now != Some(true) && req.steer == Some(true);
+    let mut attachments = store_uploads(&state, &key, uploads, steer).await?;
     let (session_refs, session_context) = crate::session_refs::resolve_for_delivery(
         state.store().as_ref(),
         &state.home,
@@ -2144,6 +2145,7 @@ async fn store_uploads(
     state: &AppState,
     key: &AgentKey,
     uploads: Vec<AttachmentUpload>,
+    steer: bool,
 ) -> ApiResult<Vec<Attachment>> {
     if uploads.is_empty() {
         return Ok(Vec::new());
@@ -2153,7 +2155,7 @@ async fn store_uploads(
     // ACP agent declares its kinds when its session starts.
     let support = state
         .runtime
-        .attachment_support(&agent)
+        .upload_support(&agent, steer)
         .await?
         .unwrap_or(AttachmentSupport::TEXT_ONLY);
     let driver = state
@@ -3460,6 +3462,7 @@ async fn create_run(
         &state,
         &AgentKey::Id(planner),
         req.attachments.unwrap_or_default(),
+        false,
     )
     .await?;
     let new = NewRun {
