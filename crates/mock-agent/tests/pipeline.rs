@@ -1079,6 +1079,61 @@ async fn a_manual_run_leaves_landing_to_the_person() {
 }
 
 #[tokio::test]
+async fn plan_reviewers_can_be_added_replaced_reset_or_left_unchanged() {
+    let repo = git_repo();
+    let t = TestHub::start_with(common::native_plugin).await;
+    t.add_agent_in("boss", Some("opus"), "planner", repo.path())
+        .await;
+    t.add_agent_in("coder", Some("haiku"), "worker", repo.path())
+        .await;
+    let critic = t
+        .add_agent_in("critic", Some("opus"), "reviewer", repo.path())
+        .await;
+    let peer = t.add_native("peer", "worker", repo.path()).await;
+    let mut w = t.watch().await;
+    let a = task("a", goal("[write a.txt=a]", "a"), &[]);
+    let mut plan = vec![a];
+    for key in ["b", "c", "d"] {
+        let mut item = task(key, goal("wait", "done"), &["a"]);
+        item["reviewer"] = json!("critic");
+        plan.push(item);
+    }
+    let id = start_run(&t, request(json!(plan)), json!({})).await;
+    w.until("approval", run_status_is(&id, RunStatus::AwaitingApproval))
+        .await;
+    let path = format!("/v1/runs/{id}/approve");
+    for invalid in [
+        json!({"missing":null}),
+        json!({"a":{"agent":"boss","fresh":false}}),
+        json!({"b":{"agent":"critic","fresh":false}}),
+    ] {
+        let resp = t.post(&path, json!({"reviewers":invalid})).await;
+        assert_eq!(resp.status(), 409);
+        assert_eq!(detail(&t, &id).await["tasks"], json!([]));
+    }
+    let resp = t
+        .post(
+            &path,
+            json!({"reviewers":{
+                "a":{"agent":"critic","fresh":true},
+                "b":{"agent":peer.id,"fresh":false},
+                "c":null
+            }}),
+        )
+        .await;
+    assert_eq!(resp.status(), 200, "{}", resp.text().await.unwrap());
+    let d = detail(&t, &id).await;
+    let tasks = d["tasks"].as_array().unwrap();
+    let row = |key: &str| tasks.iter().find(|t| t["key"] == key).unwrap();
+    assert_eq!(row("a")["reviewer_template"], json!(critic.id));
+    assert_eq!(row("a")["reviewer_fresh"], true);
+    assert_eq!(row("b")["reviewer_template"], json!(peer.id));
+    assert_eq!(row("b")["reviewer_fresh"], false);
+    assert_eq!(row("c")["reviewer_template"], Value::Null);
+    assert_eq!(row("d")["reviewer_template"], json!(critic.id));
+}
+
+#[tokio::test]
 async fn the_approval_settles_policy_caps_and_who_does_each_task() {
     let repo = git_repo();
     let t = setup(repo.path()).await;

@@ -1,12 +1,37 @@
 import type { AccountQuota } from "@bindings/AccountQuota";
 import type { PluginInfo } from "@bindings/PluginInfo";
 import type { Run } from "@bindings/Run";
+import type { PlanReviewer } from "@bindings/PlanReviewer";
 import type { SessionCandidate } from "@bindings/SessionCandidate";
 import { wsKey } from "./projectView.ts";
 import { newChatRequest, type ChatChoice } from "./sessionChoice.ts";
 import { pluginBlock } from "./workerModels.ts";
 
 export type Reviewer = { kind: "session"; id: string } | ({ kind: "model"; effort?: string } & ChatChoice);
+
+// Absent means preserve the plan (including reviewer_fresh). Null means run default.
+export type ReviewerOverrides = Partial<Record<string, Reviewer | null>>;
+export async function approvalReviewers(
+  keys: string[], choices: ReviewerOverrides,
+  create: (pick: Extract<Reviewer, { kind: "model" }>) => Promise<string>,
+) {
+  const entries: [string, PlanReviewer | null][] = [];
+  const templates = new Map<string, string>();
+  for (const key of keys) {
+    if (!Object.hasOwn(choices, key)) continue;
+    const pick = choices[key];
+    if (pick === undefined) continue;
+    if (!pick) entries.push([key, null]);
+    else if (pick.kind === "session") entries.push([key, { agent: pick.id, fresh: false }]);
+    else {
+      const signature = JSON.stringify([pick.plugin, pick.account, pick.model, pick.effort]);
+      const agent = templates.get(signature) ?? await create(pick);
+      templates.set(signature, agent);
+      entries.push([key, { agent, fresh: true }]);
+    }
+  }
+  return entries.length ? Object.fromEntries(entries) : undefined;
+}
 
 /** Keep a choice bound to its login, even if the account list changes while the menu is open. */
 export function reviewCatalog(plugins: PluginInfo[], accounts: AccountQuota[]) {

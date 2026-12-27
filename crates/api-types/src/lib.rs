@@ -176,7 +176,9 @@ pub const API_VERSION: &str = "v2";
 /// GUI hides what a hub does not list, and a hub built before this field sends no list at all,
 /// which the GUI reads as "an older hub" (`apps/gui/src/lib/features.ts`). Names are stable ids;
 /// adding one is not an API break (docs/API-AUTH.md §5), removing one is.
-pub const FEATURES: [&str; 6] = ["git", "lessons", "work", "apply", "devices", "link"];
+pub const FEATURES: [&str; 7] = [
+    "git", "lessons", "work", "apply", "devices", "link", "plan_reviewers",
+];
 
 /// Checks rerun in the person's directory after applying merged files.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -2930,6 +2932,14 @@ pub struct RunDetail {
     pub tasks: Vec<crossagents_core::Task>,
 }
 
+/// Use this session itself, or a new reviewer cloned from its model and login.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct PlanReviewer {
+    pub agent: String,
+    pub fresh: bool,
+}
+
 /// What the person settles with the approval (docs/tasks/W1.md §5.2). Every field is
 /// optional; an empty body approves the plan as it is.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, TS)]
@@ -2945,6 +2955,10 @@ pub struct ApproveRunRequest {
     #[serde(default)]
     #[ts(type = "Record<string, string | null> | null")]
     pub assignees: Option<std::collections::BTreeMap<String, Option<String>>>,
+    /// Missing keys keep the plan. Null entries restore the run's default reviewer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub reviewers: Option<std::collections::BTreeMap<String, Option<PlanReviewer>>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -4644,7 +4658,7 @@ mod tests {
         );
         assert_eq!(
             json["features"],
-            serde_json::json!(["git", "lessons", "work", "apply", "devices", "link"])
+            serde_json::json!(["git", "lessons", "work", "apply", "devices", "link", "plan_reviewers"])
         );
         // An older hub's `/v1/info`, without the field, still parses (that is the whole point).
         let old: HubInfo = serde_json::from_value(serde_json::json!({

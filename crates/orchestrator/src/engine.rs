@@ -124,6 +124,8 @@ pub struct Approval {
     pub max_parallel: Option<u32>,
     /// Who works on each task, by task key: a worker, or `None` for the run's default.
     pub assignees: Vec<(String, Option<AgentId>)>,
+    /// Missing keys keep the plan. None restores the run's reviewer.
+    pub reviewers: Vec<(String, Option<(AgentId, bool)>)>,
 }
 
 /// Locks by human card id. A plain mutex around the table, so a guard can clean up on drop.
@@ -1595,6 +1597,54 @@ impl Orchestrator {
             }
             run.plan[index].assignee = name;
         }
+        for (key, reviewer) in approval.reviewers {
+            let Some(index) = run.plan.iter().position(|t| t.key == key) else {
+                return Err(CoreError::Conflict(format!("the plan has no task {key:?}")));
+            };
+            let (name, fresh) = if let Some((id, fresh)) = reviewer {
+                let agent = self.store.get_agent(&AgentKey::Id(id)).await?;
+                let node = agent
+                    .node
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|n| !n.is_empty() && !n.eq_ignore_ascii_case("local"));
+                if node != run.node.as_deref()
+                    || agent.archived_at.is_some()
+                    || id == run.planner
+                    || Some(id) == run.origin_chat_id
+                {
+                    return Err(CoreError::Conflict(format!(
+                        "task {key:?}: {} 不可用作此任务的审核人",
+                        agent.name
+                    )));
+                }
+                if let Some(reason) = self
+                    .unusable_agent(&agent, Some(&run.config.policy))
+                    .await?
+                {
+                    return Err(CoreError::Conflict(format!(
+                        "task {key:?}: {}: {reason}",
+                        agent.name
+                    )));
+                }
+                if run.config.team.is_empty() {
+                    run.config.team = self.team_of(run).await?.into_iter().map(|a| a.id).collect();
+                }
+                if !run.config.team.contains(&id) {
+                    run.config.team.push(id);
+                }
+                (Some(agent.name), fresh)
+            } else {
+                (None, true)
+            };
+            let task = &mut run.plan[index];
+            if task.reviewer != name || task.reviewer_fresh != fresh {
+                let who = name.as_deref().unwrap_or("the run default");
+                changes.push(format!("#{key} reviewer: {who} (fresh: {fresh})"));
+            }
+            task.reviewer = name;
+            task.reviewer_fresh = fresh;
+        }
         Ok(changes)
     }
 
@@ -1609,6 +1659,17 @@ impl Orchestrator {
         }
         let now = Utc::now();
         let assignments = self.resolve_assignments(run, &run.plan).await?;
+        for (planned, (worker, reviewer)) in run.plan.iter().zip(&assignments) {
+            if !planned.reviewer_fresh
+                && !planned.fresh
+                && *reviewer == Some(worker.unwrap_or(run.config.worker))
+            {
+                return Err(CoreError::Conflict(format!(
+                    "task {:?}: 执行和审核不能复用同一个会话",
+                    planned.key
+                )));
+            }
+        }
         let mut who = Vec::new();
         for (planned, (worker_template, _)) in run.plan.iter().zip(&assignments) {
             let template = worker_template.unwrap_or(run.config.worker);

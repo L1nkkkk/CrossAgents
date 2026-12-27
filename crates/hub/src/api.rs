@@ -3428,10 +3428,19 @@ async fn approve_run(
         };
         assignees.push((task, worker));
     }
+    let mut reviewers = Vec::new();
+    for (task, choice) in req.reviewers.into_iter().flatten() {
+        let reviewer = match choice {
+            Some(pick) => Some((agent_id(&state, &pick.agent).await?, pick.fresh)),
+            None => None,
+        };
+        reviewers.push((task, reviewer));
+    }
     let approval = Approval {
         policy: req.policy,
         max_parallel: req.max_parallel,
         assignees,
+        reviewers,
     };
     state.orchestrator.approve(id, approval).await?;
     run_detail(&state, id).await

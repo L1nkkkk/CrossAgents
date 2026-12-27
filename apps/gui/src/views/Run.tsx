@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import type { Agent } from "@bindings/Agent";
 import type { Task } from "@bindings/Task";
 import type { Run } from "@bindings/Run";
@@ -62,14 +62,15 @@ import { accountOf, effortOf, prettyModel, vendorLabel } from "../lib/models";
 import { modelPickValue, parseModelPick, reasoningWorkerRequest, workerAgentRequest, workerModelGroups, workerModelLabel, workerTarget, type ReasoningChoice } from "../lib/workerModels";
 import { ReasoningPicks } from "../reasoningPicks";
 import { PermissionPicks, applyPermission } from "../permissionPicks";
-import { useOperation } from "../lib/features";
+import { useFeatureSupport, useOperation } from "../lib/features";
 import { bypassOnlyReasonOf, configWithPermission, permissionOf, type PermissionChoice } from "../lib/permission";
 import { cursorMode, reasoningModels, usesVariantReasoning } from "../lib/reasoning";
 import { refusedTasks, unusableOf } from "../lib/unusable";
 import { StateWord, TaskChanges } from "../parts";
 import { RunChanges, TaskReview } from "../review";
 import { WorkReviewDialog } from "../WorkReviewDialog";
-import { landingMessage } from "../lib/workReview";
+import { ReviewerPicker } from "../ReviewerPicker";
+import { approvalReviewers, landingMessage, reviewCatalog, reviewEntry, reviewRequest, type ReviewerOverrides, type Reviewer } from "../lib/workReview";
 import { InlineNeeds } from "../inlineask";
 import { RelayBanner } from "../relay";
 import { useQuestions } from "../questions";
@@ -932,7 +933,7 @@ export function PlanTasks({ run, pick }: { run: Run; pick?: (task: PlannedTask) 
                   <span className="muted">· 默认</span>
                 </span>
               )}
-              {reviewer && <Who agent={reviewer} label="审" />}
+              {!pick && reviewer && <Who agent={reviewer} label="审" />}
             </div>
             <details>
               <summary>规格</summary>
@@ -1023,6 +1024,10 @@ export function usePlanApproval(run: Run, busy: boolean) {
   // Per task: "" is the run's default worker, `agent:<id>` a teammate, `model:<plugin>/<model>`
   // a new worker on the model's own plugin and a login of it.
   const [picks, setPicks] = useState<Record<string, string>>({});
+  const reviewSupport = useFeatureSupport("plan_reviewers");
+  const [reviewers, setReviewers] = useState<ReviewerOverrides>({});
+  // A refused approval leaves the card open. Reuse only templates this card created.
+  const reviewTemplates = useRef(new Map<string, string>());
   /** The hub's refusal of the approval, by task key: shown on the task's own row. */
   const [refused, setRefused] = useState<Record<string, string>>({});
   const [reasoning, setReasoning] = useState<Record<string, ReasoningChoice>>({});
@@ -1048,6 +1053,9 @@ export function usePlanApproval(run: Run, busy: boolean) {
       (run.config.team.includes(a.id) || wsKey(a.cwd) === wsKey(run.repo)),
   );
   const accounts = (quota.data?.accounts ?? []).filter((a) => accountNodeId(a) === runNode);
+  const reviewModels = reviewCatalog(plugins.data ?? [], accounts);
+  const defaultReview = everyone.find((a) => a.id === run.config.reviewer);
+  const defaultReviewLabel = defaultReview ? "默认 · " + sessionLabel(defaultReview) : run.config.reviewer ? "默认审核人" : "不指定审核人";
   const leadRef = lead ? { plugin: lead.plugin, account: accountOf(lead) } : undefined;
   // Every installed plugin's models, by family; a plugin with no signed-in login stays listed
   // but disabled, with the reason.
@@ -1128,13 +1136,51 @@ export function usePlanApproval(run: Run, busy: boolean) {
     return agent.id;
   }
 
+  const reviewOptions = (task: PlannedTask) => teammates.map((agent) => {
+    const candidate = candidates.data?.find((s) => s.agent.id === agent.id);
+    const blocked = agent.id === assigneeOf(task)?.id ? "已选作本任务执行人"
+      : !candidate ? "仅限当前项目可用的会话"
+      : unusableOf(candidate) || candidate.busy_with ||
+        (candidate.reason === "cannot_move" ? "无法在任务目录恢复，请改选模型"
+          : !candidate.can_use || candidate.state === "busy" ? "此会话暂不可用" : undefined);
+    return { agent, blocked };
+  });
+  const reviewProblem = (task: PlannedTask) => {
+    const choice = Object.hasOwn(reviewers, task.key) ? reviewers[task.key] : undefined;
+    if (choice === undefined) return;
+    if (!reviewSupport.show) return "请更新 Hub 后再指定审核人";
+    if (!choice) return;
+    if (choice.kind === "session") {
+      const session = reviewOptions(task).find((s) => s.agent.id === choice.id);
+      return session ? session.blocked : "审核会话已不可用，请重新选择";
+    }
+    const entry = reviewEntry(reviewModels, choice);
+    if (!entry || entry.blocked) return "审核模型或账号已不可用，请重新选择";
+  };
   async function approve(): Promise<RunDetail> {
     setRefused({});
     const made = new Map<string, string>();
     const created = new Map<string, Agent>();
     const assignees: Record<string, string | null> = {};
     try {
+      for (const task of run.plan) {
+        const problem = reviewProblem(task);
+        if (problem) throw new Error(`task "${task.key}": ${problem}`);
+      }
+      if (Object.keys(reviewers).length && !(await api.info()).features?.includes("plan_reviewers")) {
+        throw new Error("当前 Hub 无法保存审核人选择，请更新 Hub 后再批准。");
+      }
       for (const task of run.plan) assignees[task.key] = await workerOf(task, made, created, permOf(task));
+      const overrides = await approvalReviewers(run.plan.map((task) => task.key), reviewers, async (choice) => {
+        const request = { ...reviewRequest(run, choice), role: "reviewer" as const };
+        const key = JSON.stringify(request);
+        const cached = reviewTemplates.current.get(key);
+        if (cached && everyone.some((a) => a.id === cached && !a.archived_at && a.model === choice.model
+          && a.plugin === choice.plugin && accountOf(a) === choice.account && (effortOf(a.config) ?? "") === (choice.effort ?? ""))) return cached;
+        const agent = await api.createAgent(request);
+        reviewTemplates.current.set(key, agent.id);
+        return agent.id;
+      });
       // The row's choice has to reach the agent itself before the run starts; a new worker
       // already carries it in its create body, so only a difference is written here.
       for (const task of run.plan) {
@@ -1154,6 +1200,7 @@ export function usePlanApproval(run: Run, busy: boolean) {
         policy: settled,
         max_parallel: run.in_place ? null : capOf(maxParallel),
         assignees,
+        ...(overrides && { reviewers: overrides }),
       });
     } catch (err) {
       // A task the hub will not assign (`task "a": Cursor: ...`): its reason goes on that row.
@@ -1281,7 +1328,19 @@ export function usePlanApproval(run: Run, busy: boolean) {
     const label = chosen ? sessionLabel(chosen) : model ? usesVariantReasoning(plugin) ? `${prettyModel(cursorMode(model.model).base)} · ${vendorLabel(model.plugin, plugin)}` : (option ? workerModelLabel(option, workerOptions, accounts, plugins.data) : prettyModel(model.model)) : autoLabel;
     const chosenWhy = whyOf(template);
     // The hub's reason for refusing this task, read off the failed approval's message.
-    const refusal = refused[task.key];
+    const refusal = refused[task.key] || reviewProblem(task);
+    const plannedReviewer = task.reviewer ? everyone.find((a) => isAgent(a, task.reviewer!)) : undefined;
+    const original = task.reviewer ? (plannedReviewer ? sessionLabel(plannedReviewer) : task.reviewer) : defaultReviewLabel;
+    const review = Object.hasOwn(reviewers, task.key) ? reviewers[task.key] : undefined;
+    const setReview = (choice?: Reviewer | null) => {
+      setReviewers((prev) => {
+        const next = { ...prev };
+        if (choice === undefined) delete next[task.key];
+        else next[task.key] = choice;
+        return next;
+      });
+      setRefused((prev) => { const next = { ...prev }; delete next[task.key]; return next; });
+    };
     if (busy)
       return (
         <span className="who-pick">
@@ -1292,7 +1351,7 @@ export function usePlanApproval(run: Run, busy: boolean) {
         </span>
       );
     return (
-      <span className="who-pick" data-task={task.key}>
+      <div className="who-pick" data-task={task.key}>
         <ChipMenu icon={icon} label={label} title={chosenWhy ?? "执行者"} items={items} align="right" searchable menuClassName="who-pick-menu" />
         {/* 危险操作怎么处理, for this task's assignee; a guard run with bypass says so here. */}
         <PermissionPicks
@@ -1312,13 +1371,29 @@ export function usePlanApproval(run: Run, busy: boolean) {
         )}
         {task.fresh || model ? <ReasoningPicks plugin={plugin} model={setting.model} effort={setting.effort} onChange={(model, effort) => setReasoning({ ...reasoning, [task.key]: { model, effort } })} />
           : <span className="small muted" title="该任务复用原会话及其推理设置，可在原会话的输入框旁调整">沿用会话推理设置</span>}
-      </span>
+        <span className="who-label">审核</span>
+        {reviewSupport.show ? (
+          <ReviewerPicker catalog={reviewModels} sessions={reviewOptions(task)} value={review ?? undefined}
+            onChange={setReview} plan={{
+              original: task.reviewer ? original + (task.reviewer_fresh ? "（新会话）" : "（本人）") : original,
+              label: review === null ? defaultReviewLabel : task.reviewer || run.config.reviewer ? original : "选择审核人",
+              reset: () => setReview(), fallback: task.reviewer ? defaultReviewLabel : undefined,
+              useDefault: () => setReview(null), isDefault: review === null,
+            }} />
+        ) : <span className="small muted">{original}</span>}
+      </div>
     );
   };
   const capsText = budgetText({ max_usd: capOf(maxUsd), max_minutes: capOf(maxMinutes), max_tokens: maxTokens.trim() ? Number(maxTokens) * 1000 : null });
 
   const settings = (
       <div className="plan-settings">
+        {reviewSupport.known && !reviewSupport.show && <div className="small muted">
+          更新 Hub 后可逐项选择审核模型或会话。
+          {Object.keys(reviewers).length
+            ? <button className="ghost small" disabled={busy} onClick={() => setReviewers({})}>放弃审核人调整，沿用原计划</button>
+            : "当前沿用计划中的审核人。"}
+        </div>}
         <div className="row">
           <span className="muted small">托管</span>
           <div className="segmented">
@@ -1360,7 +1435,7 @@ export function usePlanApproval(run: Run, busy: boolean) {
       </div>
   );
 
-  return { pick, settings, approve, ready: !!agents.data };
+  return { pick, settings, approve, ready: !!agents.data && !run.plan.some(reviewProblem) };
 }
 
 export function SpecView({ spec }: { spec: TaskSpec }) {

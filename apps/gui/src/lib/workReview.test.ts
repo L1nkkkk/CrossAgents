@@ -3,11 +3,24 @@ import { test } from "node:test";
 import type { AccountQuota } from "@bindings/AccountQuota";
 import type { PluginInfo } from "@bindings/PluginInfo";
 import type { SessionCandidate } from "@bindings/SessionCandidate";
-import { landingMessage, reviewCatalog, reviewEntry, reviewPrompt, reviewRequest, reviewSessions } from "./workReview.ts";
+import { approvalReviewers, landingMessage, reviewCatalog, reviewEntry, reviewPrompt, reviewRequest, reviewSessions } from "./workReview.ts";
 
 const run = { title: "更新策略", repo: "C:/project", base_branch: "main", branch: "crossagents/123", node: "node-2" };
 const model = { kind: "model", plugin: "codex", model: "special", account: "team", effort: "high" } as const;
 const plugin = { name: "codex", models: ["default"] } as PluginInfo;
+test("approval preserves omitted choices, resets defaults and distinguishes real sessions from models", async () => {
+  const calls: string[] = [];
+  const choices = await approvalReviewers(["untouched", "reset", "session", "new", "copy", "other"], {
+    reset: null, session: { kind: "session", id: "chosen" }, new: model, copy: model,
+    other: { ...model, effort: "low" }, gone: model,
+  }, async pick => { calls.push(pick.effort!); return "template-" + calls.length; });
+  assert.deepEqual(calls, ["high", "low"]);
+  assert.deepEqual(choices, {
+    reset: null, session: { agent: "chosen", fresh: false }, new: { agent: "template-1", fresh: true },
+    copy: { agent: "template-1", fresh: true }, other: { agent: "template-2", fresh: true },
+  });
+  assert.equal(await approvalReviewers(["untouched"], {}, async () => assert.fail()), undefined);
+});
 function login(id: string, logged_in: boolean) {
   return { account: { id, provider: "codex" }, models: [{ id: "special" }], status: { logged_in } } as AccountQuota;
 }

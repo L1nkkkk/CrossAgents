@@ -827,6 +827,30 @@ export const SCENARIOS: Scenario[] = [
       script: [{ at: 900, act: () => document.querySelector<HTMLButtonElement>('.who-pick[data-task="a"] .chip-pick')?.click() }],
     };
   } },
+  { key: "plan-reviewers", label: "批计划：逐项选审核人", hint: "未指定、已指定、忙碌会话和按账号选择模型", build: () => {
+    const scene = SCENARIOS.find((s) => s.key === "plan-picker")!.build();
+    const run = scene.state.runs[0].run;
+    run.plan = run.plan.map((task, i) => i === 1 ? { ...task, reviewer: "Sam" } : task);
+    const row = (key: string) => document.querySelector<HTMLElement>(`.plan-dock [data-task="${key}"]`);
+    const trigger = (key: string) => row(key)?.querySelector<HTMLButtonElement>('button[title="审核模型或会话"]');
+    const items = () => Array.from(document.querySelectorAll<HTMLElement>('.menu-options[aria-label="审核模型或会话"] .menu-item'));
+    let worker: string | null | undefined;
+    return { ...scene, script: [
+      { at: 950, act: () => {
+        if (!trigger("b")?.textContent?.includes("Sam")) throw new Error("planned reviewer missing");
+        worker = row("a")?.querySelector(".chip-pick")?.textContent;
+        trigger("a")?.click();
+      } },
+      { at: 1300, act: () => {
+        if (items().find((b) => b.textContent?.includes("Mia"))?.getAttribute("aria-disabled") !== "true") throw new Error("busy reviewer offered");
+        items().find((b) => b.textContent?.includes("Sam"))?.click();
+      } },
+      { at: 1700, act: () => {
+        if (!trigger("a")?.textContent?.includes("Sam") || row("a")?.querySelector(".chip-pick")?.textContent !== worker) throw new Error("reviewer choice changed worker");
+        trigger("b")?.click();
+      } },
+    ] };
+  } },
   { key: "plan", label: "计划待审批", hint: "run 页：中间只有主导的对话和待审批的 Plan；右侧栏是计划、run 信息、策略与预算", build: () => oauthRun("plan") },
   { key: "unusable-cursor", label: "Cursor 在守卫 run 里用不了", hint: "Windows 上的 Cursor 不能跑守卫会话：Plan 的候选里它置灰、点不了，副行写着 hub 的原因；指派给它的任务在审批被拒绝后，原因就写在那一行", build: () => {
     const scene = oauthRun("plan");
