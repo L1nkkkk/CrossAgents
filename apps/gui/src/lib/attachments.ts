@@ -242,10 +242,13 @@ export function refusal(
 }
 
 /** What a picker should offer: only the kinds the agent takes, plus our extensions. */
-export function acceptFor(support?: AttachmentSupport | null): string {
-  if (!support) return ALL_ACCEPT;
+export function acceptFor(support?: AttachmentSupport | null, allowImages = true): string {
+  if (!support) {
+    if (allowImages) return ALL_ACCEPT;
+    return ALL_ACCEPT.split(",").filter((mime) => !IMAGE_MIMES.includes(mime)).join(",");
+  }
   const mimes: string[] = [];
-  if (support.image) mimes.push(...IMAGE_MIMES);
+  if (support.image && allowImages) mimes.push(...IMAGE_MIMES);
   if (support.pdf) mimes.push("application/pdf");
   if (support.text) {
     mimes.push(
@@ -259,6 +262,18 @@ export function acceptFor(support?: AttachmentSupport | null): string {
     );
   }
   return mimes.join(",");
+}
+
+/** Only an explicit `image: false` on the same-scope model restricts images; unknown stays unknown. */
+export function imageRestriction(
+  files: readonly { name: string; mime: string }[],
+  model: { name?: string; id?: string; image?: boolean } | undefined,
+): string | undefined {
+  if (model?.image !== false) return undefined;
+  const images = files.filter((file) => isImage(file.mime));
+  if (!images.length) return undefined;
+  const label = model.name?.trim() || model.id || "当前模型";
+  return `模型「${label}」不支持图片，${images.map((file) => file.name).join("、")} 发不了。请去掉图片或更换支持图片的模型后再发送。`;
 }
 
 /** Why some kinds cannot be sent, when the agent takes only part of them; else undefined. */

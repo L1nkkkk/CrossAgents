@@ -2,7 +2,7 @@ import type { PluginInfo } from "@bindings/PluginInfo";
 import { Icon } from "./components";
 import { ChipMenu, type MenuItem } from "./menu";
 import { effortLabel, effortLevels, vendorLabel } from "./lib/models";
-import { cursorModeLabel, cursorVariantsOrdered, isVariantsOnly, usesVariantReasoning } from "./lib/reasoning";
+import { cursorModeLabel, cursorVariantsOrdered, emptyEffortClearChoice, isVariantsOnly, usesVariantReasoning } from "./lib/reasoning";
 
 /** Native effort is config; variant-reasoning plugins encode modes as real model IDs from the offered catalog. */
 export function ReasoningPicks({ plugin, model, effort = "", variantsOnly = false, onChange }: {
@@ -10,6 +10,14 @@ export function ReasoningPicks({ plugin, model, effort = "", variantsOnly = fals
   onChange: (model: string | null, effort: string) => void;
 }) {
   if (!plugin) return null;
+  const clear = emptyEffortClearChoice(plugin, model, effort);
+  if (clear) {
+    return (
+      <button type="button" className="ghost small" onClick={() => onChange(clear.model, clear.effort)}>
+        清除档位「{effort}」
+      </button>
+    );
+  }
   if (usesVariantReasoning(plugin)) {
     if (model) {
       // Only IDs the CLI offered: each menu item is a real variant of this base model.

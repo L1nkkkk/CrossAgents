@@ -7,6 +7,7 @@ import {
   IMAGE_MAX_SIDE,
   acceptFor,
   bytes,
+  imageRestriction,
   kindOf,
   mediaKindOfPath,
   mimeOf,
@@ -109,4 +110,23 @@ test("a partial agent says what it misses", () => {
   assert.equal(supportNote(undefined), undefined);
   assert.equal(supportNote(ALL, "claude-native"), undefined);
   assert.match(supportNote({ image: false, pdf: false, text: false }, "mock")!, /什么文件都不收/);
+});
+
+test("only an explicit model image=false refuses held images, while unknown and text stay allowed", () => {
+  const image = [{ name: "shot.png", mime: "image/png" }];
+  const text = [{ name: "notes.txt", mime: "text/plain" }];
+  assert.equal(imageRestriction(image, { id: "demo-a", name: "Demo A", image: true }), undefined);
+  assert.equal(imageRestriction(image, { id: "demo-a", name: "Demo A" }), undefined);
+  const why = imageRestriction(image, { id: "demo-a", name: "Demo A", image: false });
+  assert.match(why ?? "", /Demo A/);
+  assert.match(why ?? "", /不支持图片/);
+  assert.match(why ?? "", /shot\.png/);
+  assert.match(why ?? "", /去掉图片|更换/);
+  assert.equal(imageRestriction(text, { id: "demo-a", name: "Demo A", image: false }), undefined);
+  // A model-image limit masks only image choices in the picker, never PDF/text.
+  const accept = acceptFor(ALL, false);
+  assert.equal(accept.includes("image/png"), false);
+  assert.equal(accept.includes("application/pdf"), true);
+  assert.equal(accept.includes("text/*"), true);
+  assert.equal(acceptFor(ALL, true).includes("image/png"), true);
 });

@@ -5,6 +5,13 @@ import { effortLabel, effortLevels } from "./models.ts";
 /** Metadata describing how a plugin exposes reasoning levels (or bare mode, or absent on older hubs). */
 export type ReasoningSource = Pick<PluginInfo, "reasoning_mode"> | ReasoningMode | undefined | null;
 
+/** Only an explicit empty report for this model rules out every effort. Clearing is
+ * a new selection on the same model, never an edit to the original agent. */
+export function emptyEffortClearChoice(plugin: Pick<PluginInfo, "efforts_by_model">, model: string | null, effort: string) {
+  if (!model || !effort || plugin.efforts_by_model?.[model]?.length !== 0) return undefined;
+  return { model, effort: "" };
+}
+
 /** How this plugin expresses reasoning modes; defaults to `"effort_flag"` when metadata is absent. */
 export function reasoningModeOf(source: ReasoningSource): ReasoningMode {
   if (!source) return "effort_flag";

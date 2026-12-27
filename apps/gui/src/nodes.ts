@@ -1,11 +1,12 @@
 // Execution nodes: the centre hub machine plus any connected (or known offline) remote nodes.
 // Shared across Sidebar, Home composer, Session header, and Devices page.
 
-import { useCallback, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
 import type { RemoteNodeInfo } from "@bindings/RemoteNodeInfo";
 import { api } from "./api";
 import { useHubData, usePlugins } from "./hub";
 import { useConnectionState } from "./lib/useConnection";
+import { registerCatalogReader } from "./lib/catalogSync";
 import { CENTRE_MACHINE } from "./lib/sidebarTree";
 
 export type NodeOs = "windows" | "macos" | "linux" | undefined;
@@ -78,6 +79,13 @@ export function useNodePlugins(nodeId?: string | null) {
     (e) => e.type === "node.changed" || e.type === "plugin.changed" || e.type === "device.revoked",
     () => !!remoteId,
   );
+  useEffect(() => {
+    if (!remoteId) return;
+    return registerCatalogReader({
+      name: `node-plugins:${remoteId}`,
+      reload: () => remote.reload(),
+    });
+  }, [remoteId, remote.reload]);
   return remoteId ? remote : local;
 }
 

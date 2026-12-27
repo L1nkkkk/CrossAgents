@@ -10,7 +10,7 @@ import { Icon, ImageThumb } from "./components";
 import { MediaCard } from "./MediaCard";
 
 export { ImageThumb };
-import { IMAGE_SEND_BYTES, acceptFor, bytes, isImage, kindOf, mimeOf, refusal, shrinkPlan, shrunkName, supportNote } from "./lib/attachments";
+import { IMAGE_SEND_BYTES, acceptFor, bytes, imageRestriction, isImage, kindOf, mimeOf, refusal, shrinkPlan, shrunkName, supportNote } from "./lib/attachments";
 
 /** A file in the composer: what goes to the hub, and a preview for images. */
 export type Held = AttachmentUpload & { key: number; size: number; preview?: string };
@@ -78,22 +78,33 @@ async function shrink(file: File): Promise<File> {
   }
 }
 
-/** The composer's files: add (checked against the hub's limits and the agent's kinds), remove, clear. */
-export function useHeld(onError: (why: string | undefined) => void, support?: AttachmentSupport | null, driver?: string | null) {
+/** The composer's files: add (checked against the hub's limits, the agent's kinds and the model's explicit image limit), remove, clear. */
+export function useHeld(
+  onError: (why: string | undefined) => void,
+  support?: AttachmentSupport | null,
+  driver?: string | null,
+  model?: { id?: string; name?: string; image?: boolean },
+) {
   const [held, setHeld] = useState<Held[]>([]);
   const input = useRef<HTMLInputElement>(null);
   const canAttach = !support || support.image || support.pdf || support.text;
-  const note = supportNote(support, driver);
+  const imagesAllowed = model?.image !== false;
+  const note = imagesAllowed ? supportNote(support, driver) : `当前模型「${model?.name?.trim() || model?.id || ""}」不支持图片`;
 
   async function add(picked: File[]) {
     if (!picked.length) return;
     const files = await Promise.all(picked.map(shrink));
-    const why = refusal(
-      held,
-      files.map((f) => ({ name: f.name, mime: mimeOf(f.name, f.type), size: f.size })),
-      support,
-      driver,
-    );
+    const why =
+      imageRestriction(
+        files.map((f) => ({ name: f.name || "粘贴的图片.png", mime: mimeOf(f.name, f.type) })),
+        model,
+      ) ??
+      refusal(
+        held,
+        files.map((f) => ({ name: f.name, mime: mimeOf(f.name, f.type), size: f.size })),
+        support,
+        driver,
+      );
     onError(why);
     if (why) return;
     try {
@@ -109,6 +120,13 @@ export function useHeld(onError: (why: string | undefined) => void, support?: At
     clear: () => setHeld([]),
     restore: (files: Held[]) => setHeld(files),
     remove: (key: number) => setHeld((h) => h.filter((f) => f.key !== key)),
+    /** Removes only the submitted files, keeping ones added while a request was in flight. */
+    removeMany: (keys: readonly number[]) =>
+      setHeld((h) => {
+        if (!keys.length) return h;
+        const drop = new Set(keys);
+        return h.filter((f) => !drop.has(f.key));
+      }),
     onPaste: (e: ClipboardEvent) => {
       const files = [...e.clipboardData.files];
       if (files.length) {
@@ -141,7 +159,7 @@ export function useHeld(onError: (why: string | undefined) => void, support?: At
           type="file"
           multiple
           hidden
-          accept={acceptFor(support)}
+          accept={acceptFor(support, imagesAllowed)}
           onChange={(e) => {
             void add([...(e.target.files ?? [])]);
             e.target.value = "";

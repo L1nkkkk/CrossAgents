@@ -1,14 +1,27 @@
-import { useRef, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { RefreshCw } from "lucide-react";
 import type { VendorSourcesResponse } from "@bindings/VendorSourcesResponse";
 import type { VendorSwitchOutcome } from "@bindings/VendorSwitchOutcome";
 import type { VendorSwitchStatus } from "@bindings/VendorSwitchStatus";
 import { ApiError, api, errorText } from "../api";
 import { ErrorBox } from "../components";
-import { useHubData, usePlugins } from "../hub";
+import { useHubData, usePlugins, waitForSourceRefresh } from "../hub";
+import { useFeatureSupport } from "../lib/features";
 import { vendorLabel } from "../lib/models";
 import {
+  beginCatalogSourceAction,
+  catalogRefreshBlockReason,
+  endCatalogSourceAction,
+  finishCatalogRefresh,
+  requestCatalogRefresh,
+  runCatalogRefresh,
+  subscribeCatalogSourceFinished,
+  useCatalogRefresh,
+} from "../lib/catalogSync";
+import {
   codexVendorActions,
+  modelOverlaySummary,
+  modelOverlaySurface,
   pluginApprovalFingerprint,
   vendorActionError,
   vendorOutcomeLabel,
@@ -105,41 +118,91 @@ export function VendorSourcesSection() {
         throw err;
       }),
     [],
-    (e) => e.type === "plugin.changed",
+    (e) => e.type === "plugin.changed" || e.type.startsWith("account."),
   );
-  const inFlight = useRef(false);
+  const feature = useFeatureSupport("vendor_models_v1");
+  const catalogRefresh = useCatalogRefresh();
   const [busyKey, setBusyKey] = useState<string>();
   const [actionError, setActionError] = useState<string>();
   const [operation, setOperation] = useState<VendorSwitchOutcome>();
+  // A source write finished while this mount was showing an older snapshot: keep candidate
+  // writes disabled until the new /vendor-sources read actually arrives (or its retry succeeds).
+  const [snapshotStale, setSnapshotStale] = useState(false);
+  const ownAction = useRef(false);
   const [addingSource, setAddingSource] = useState(false);
   const [srcId, setSrcId] = useState("");
   const [srcName, setSrcName] = useState("");
   const [srcUrl, setSrcUrl] = useState("");
   const [srcPubkey, setSrcPubkey] = useState("");
 
-  async function runAction(key: string, action: () => Promise<unknown>, refreshPlugins = false) {
-    if (inFlight.current) return;
-    inFlight.current = true;
+  const reloadSources = useCallback(async () => {
+    const result = await sources.reload();
+    if (result.ok) setSnapshotStale(false);
+    return result;
+  }, [sources.reload]);
+
+  // A page mounted while another (or a previous) mount's source write was in flight re-reads
+  // its candidates as soon as that shared write finishes, even without any SSE event. The old
+  // candidate snapshot stays disabled until that read confirms the new one; a read failure
+  // keeps the retry path visible.
+  useEffect(() => subscribeCatalogSourceFinished(() => {
+    if (ownAction.current) return;
+    setSnapshotStale(true);
+    void (async () => {
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const result = await reloadSources();
+        if (!result.aborted) break;
+      }
+    })();
+  }), [reloadSources]);
+  useEffect(() => {
+    if (sources.loading) setSnapshotStale(false);
+  }, [sources.loading]);
+
+  async function runAction(key: string, action: () => Promise<unknown>, refreshCatalog = true) {
+    // The mutex and readiness probe live in the shared coordinator, so a second mount of
+    // settings cannot supersede an install/rollback that is still waiting on its POST.
+    const token = beginCatalogSourceAction(key, waitForSourceRefresh);
+    if (token === undefined) return;
+    ownAction.current = true;
     setBusyKey(key);
     setActionError(undefined);
     try {
-      await action();
+      const result = await action();
+      if (result && typeof result === "object" && "operation" in result) {
+        const outcome = (result as VendorSourcesResponse).operation;
+        if (outcome) setOperation(outcome);
+      }
     } catch (err) {
-      setActionError(vendorActionError(errorText(err), err instanceof ApiError ? err.status : undefined));
+      const status = err instanceof ApiError ? err.status : undefined;
+      setActionError(vendorActionError(errorText(err), status));
     } finally {
-      if (refreshPlugins) plugins.reload();
-      // Keep the controls locked until we have re-read the Hub, including after a rejected write.
-      await sources.reload();
-      inFlight.current = false;
-      setBusyKey(undefined);
+      // Keep the controls locked until the actual picker readers (quota, plugins, node plugins)
+      // have re-read the new generation. This run is owned by catalogSync, so unmounting this
+      // settings page or replaying effects in StrictMode cannot skip or cancel it; a generic
+      // refresh requested meanwhile merges into this action rather than replacing its epoch.
+      try {
+        if (refreshCatalog) {
+          await runCatalogRefresh(token, { ready: waitForSourceRefresh });
+        } else {
+          finishCatalogRefresh(token);
+        }
+      } finally {
+        try {
+          await reloadSources();
+        } catch {
+          // The page shows its own load error; pickers are already unlocked/failed above.
+        }
+        endCatalogSourceAction(token);
+        ownAction.current = false;
+        // The page's own busy state always ends with its own action, even if it was unmounted.
+        setBusyKey(undefined);
+      }
     }
   }
 
   function changeVendor(key: string, action: () => Promise<VendorSourcesResponse>) {
-    return runAction(key, async () => {
-      const result = await action();
-      if (result.operation) setOperation(result.operation);
-    }, true);
+    return runAction(key, action, true);
   }
 
   function submitSource(event: FormEvent) {
@@ -164,9 +227,20 @@ export function VendorSourcesSection() {
   const gatedPlugins = (plugins.data ?? []).filter((p) => p.trust);
   const catalog = sources.data;
   const rows = catalog ? vendorRows(catalog) : [];
-  const busy = Boolean(busyKey);
-  const syncing = busyKey === "sync";
-  const vendorActionsDisabled = busy || Boolean(sources.error);
+  // A source write begun by an earlier mount keeps its key in the shared coordinator; the
+  // re-opened settings page must still show it busy and refuse a second write.
+  const activeKey = busyKey ?? catalogRefresh.sourceKey;
+  const busy = Boolean(activeKey);
+  const snapshotPending = snapshotStale && !busy;
+  const syncing = activeKey === "sync";
+  const vendorActionsDisabled = busy || snapshotPending || Boolean(sources.error);
+  // Model-package operations need both the Hub's explicit end-to-end feature and the state
+  // fields; ordinary vendor actions and Codex efforts remain independent of this gate.
+  const visibleModelOverlays = modelOverlaySurface(catalog, feature) ?? [];
+  const showModelOverlays = modelOverlaySurface(catalog, feature) !== undefined;
+  const refreshFailure = catalogRefreshBlockReason(catalogRefresh);
+  const vendorStatusUnconfirmed = !catalogRefresh.vendorStatus.confirmed;
+  const vendorStatusError = vendorStatusUnconfirmed ? catalogRefresh.vendorStatus.error : undefined;
 
   return (
     <>
@@ -179,14 +253,14 @@ export function VendorSourcesSection() {
             <button
               className="ghost small"
               onClick={() => setAddingSource((v) => !v)}
-              disabled={busy || !catalog}
+              disabled={vendorActionsDisabled || !catalog}
             >
               {addingSource ? "取消添加" : "添加自定义源"}
             </button>
             <button
               className="ghost"
               onClick={() => void runAction("sync", () => api.syncVendorSources())}
-              disabled={busy || !catalog}
+              disabled={vendorActionsDisabled || !catalog}
               title="从已启用的厂商源拉取最新 index.json 并校验签名"
             >
               <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
@@ -203,11 +277,33 @@ export function VendorSourcesSection() {
             从独立厂商源在线安装新厂商适配，或对内置厂商做热修补（如网关域名、模型列表、探测路径），无需升级主程序。官方源默认校验 Minisign 签名。
           </p>
           <ErrorBox error={actionError} />
+          {catalogRefresh.phase === "failed" || vendorStatusError ? (
+            <div className="row">
+              <ErrorBox error={refreshFailure} />
+              <button
+                className="ghost small"
+                type="button"
+                disabled={busy}
+                onClick={() => void requestCatalogRefresh({ ready: waitForSourceRefresh })}
+              >
+                重试刷新模型目录
+              </button>
+            </div>
+          ) : vendorStatusUnconfirmed ? (
+            <div className="setting-hint" role="status">
+              正在确认厂商模型状态，确认新候选前暂不可创建或换模。
+            </div>
+          ) : null}
           <ErrorBox error={sources.error && `无法刷新厂商状态。${sources.error}`} />
           {sources.error && (
-            <button className="ghost small" disabled={busy} onClick={() => void sources.reload()}>
+            <button className="ghost small" disabled={busy} onClick={() => void reloadSources()}>
               刷新厂商状态
             </button>
+          )}
+          {snapshotPending && (
+            <div className="setting-hint" role="status">
+              正在读取最新厂商状态，确认新候选前暂不可执行安装或更新。
+            </div>
           )}
 
           {addingSource && (
@@ -253,8 +349,8 @@ export function VendorSourcesSection() {
               </div>
               <div className="setting-line">
                 <span className="setting-hint">仅支持 https:// 地址（本机调试允许 http://127.0.0.1）。</span>
-                <button className="primary small" type="submit" disabled={busy}>
-                  {busyKey === "save-source" ? "保存中…" : "保存源"}
+                <button className="primary small" type="submit" disabled={vendorActionsDisabled}>
+                  {activeKey === "save-source" ? "保存中…" : "保存源"}
                 </button>
               </div>
             </form>
@@ -280,7 +376,7 @@ export function VendorSourcesSection() {
                 <div className="row">
                   <button
                     className="ghost small"
-                    disabled={busy || !src.enabled}
+                    disabled={vendorActionsDisabled || !src.enabled}
                     onClick={() => void runAction("sync", () => api.syncVendorSources(src.id))}
                   >
                     同步
@@ -288,7 +384,7 @@ export function VendorSourcesSection() {
                   {!src.official && (
                     <button
                       className="ghost small"
-                      disabled={busy}
+                      disabled={vendorActionsDisabled}
                       onClick={() => void runAction(`rm-source:${src.id}`, () => api.removeVendorSource(src.id))}
                     >
                       删除
@@ -305,7 +401,7 @@ export function VendorSourcesSection() {
                 <CodexEffortsRow
                   status={catalog.codex_efforts}
                   operation={operation}
-                  busyKey={busyKey}
+                  busyKey={activeKey}
                   disabled={vendorActionsDisabled}
                   changeVendor={changeVendor}
                 />
@@ -357,7 +453,7 @@ export function VendorSourcesSection() {
                             api.installVendor({ source_id: entry.source_id, name: entry.name }),
                           )}
                         >
-                          {busyKey === installKey
+                          {activeKey === installKey
                             ? "应用中…"
                             : canUpdate
                               ? "更新"
@@ -372,7 +468,7 @@ export function VendorSourcesSection() {
                           disabled={vendorActionsDisabled || !uninstall}
                           onClick={() => uninstall && void changeVendor(uninstallKey, () => api.uninstallVendor(uninstall))}
                         >
-                          {busyKey === uninstallKey
+                          {activeKey === uninstallKey
                             ? "移除中…"
                             : entry?.is_builtin
                               ? "移除热修"
@@ -389,6 +485,99 @@ export function VendorSourcesSection() {
             <p className="setting-hint">
               还没有同步到目录条目，点击右上角「同步厂商源」拉取可用厂商与热修补。
             </p>
+          )}
+
+          {showModelOverlays && (
+            <div className="setting-card">
+              <div className="setting-line">
+                <div className="model-name">
+                  <div className="setting-label">模型包</div>
+                  <div className="setting-hint">
+                    官方签名索引中的模型数据按厂商独立更新与回退。同步只刷新候选，安装或回退不会自动进行。
+                  </div>
+                </div>
+              </div>
+              {visibleModelOverlays.map((overlay) => {
+                const summary = modelOverlaySummary(overlay);
+                const plugin = plugins.data?.find((p) => p.name === overlay.name);
+                const installKey = `models-install:${overlay.name}`;
+                const rollbackKey = `models-rollback:${overlay.name}`;
+                return (
+                  <div className="setting-line" key={`model:${overlay.source_id}:${overlay.name}`}>
+                    <div className="model-name">
+                      <div className="setting-label">
+                        {vendorLabel(overlay.name, plugin)}
+                        <span className="chip small">模型包</span>
+                        <span className="chip small mono">{overlay.name}</span>
+                      </div>
+                      <div className="setting-hint">
+                        版本：{summary.current}{summary.candidate ? ` · 候选 ${summary.candidate}` : " · 暂无候选"}
+                      </div>
+                      <div className="setting-hint">来源：{summary.sourceId}</div>
+                      <div className="setting-hint">回退目标：{summary.rollbackTarget}</div>
+                      <div className="setting-hint">{summary.changes}</div>
+                      {summary.blockedReason && <div className="setting-hint">无法应用：{summary.blockedReason}</div>}
+                      {summary.rollbackBlockedReason && (
+                        <div className="setting-hint">无法回退：{summary.rollbackBlockedReason}</div>
+                      )}
+                      {summary.notice && <div className="setting-hint">提示：{summary.notice}</div>}
+                      <div className={`setting-hint${summary.refreshFailed ? " danger" : ""}`} role="status">
+                        {summary.refresh}
+                      </div>
+                      {operation && operation.revision === overlay.status.revision && (
+                        <div className="setting-hint" role="status">{vendorOutcomeLabel(operation)}</div>
+                      )}
+                    </div>
+                    <div className="row">
+                      <button
+                        className="primary small"
+                        disabled={vendorActionsDisabled || !summary.actions.install}
+                        onClick={() => {
+                          const install = summary.actions.install;
+                          if (install) void changeVendor(installKey, () => api.installVendor(install));
+                        }}
+                      >
+                        {activeKey === installKey
+                          ? "应用中…"
+                          : overlay.status.current.kind === "official" ? "更新" : "安装"}
+                      </button>
+                      {overlay.status.rollback_target && (
+                        <button
+                          className="ghost small"
+                          disabled={vendorActionsDisabled || !summary.actions.rollback}
+                          onClick={() => {
+                            const rollback = summary.actions.rollback;
+                            if (rollback) void changeVendor(rollbackKey, () => api.rollbackVendor(rollback));
+                          }}
+                        >
+                          {activeKey === rollbackKey ? "回退中…" : "回退"}
+                        </button>
+                      )}
+                      {summary.refreshFailed && (
+                        <button
+                          className="ghost small"
+                          type="button"
+                          disabled={busy}
+                          title="重新同步官方源，让 Hub 再执行一次账号模型重读"
+                          onClick={() => void runAction(
+                            `models-sync:${overlay.name}`,
+                            () => api.syncVendorSources(overlay.source_id),
+                            true,
+                          )}
+                        >
+                          {activeKey === `models-sync:${overlay.name}` ? "同步中…" : "重新同步"}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+              {visibleModelOverlays.length === 0 && (
+                <p className="setting-hint">
+                  当前索引没有模型包候选。同步官方源后可在这里查看版本、变化摘要、阻塞原因和回退目标。
+                </p>
+              )}
+            </div>
           )}
         </section>
       )}
@@ -444,7 +633,7 @@ export function VendorSourcesSection() {
                           api.approvePlugin(p.name, approvalFingerprint), true,
                         )}
                       >
-                        {busyKey === `approve:${p.name}` ? "批准中…" : "批准启用"}
+                        {activeKey === `approve:${p.name}` ? "批准中…" : "批准启用"}
                       </button>
                     )}
                     {trust.fingerprint && (
@@ -453,7 +642,7 @@ export function VendorSourcesSection() {
                         disabled={busy}
                         onClick={() => void runAction(`revoke:${p.name}`, () => api.revokePlugin(p.name), true)}
                       >
-                        {busyKey === `revoke:${p.name}` ? "撤销中…" : "撤销"}
+                        {activeKey === `revoke:${p.name}` ? "撤销中…" : "撤销"}
                       </button>
                     )}
                     <button

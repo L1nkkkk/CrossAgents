@@ -1,6 +1,6 @@
 // Account quota at a glance, with management and usage history on demand.
 
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type FormEvent } from "react";
 import type { AccountProviderMeta } from "@bindings/AccountProviderMeta";
 import type { AccountQuota } from "@bindings/AccountQuota";
 import type { AccountUsageGroup } from "@bindings/AccountUsageGroup";
@@ -14,7 +14,7 @@ import type { TokenTotals } from "@bindings/TokenTotals";
 import { api, errorText } from "../api";
 import { DayColumns, RankBars, compact, dailySeries } from "../charts";
 import { ErrorBox, Field, Icon, VendorMark, ago, vendorName } from "../components";
-import { onHubEvent, useHubData, usePlugins } from "../hub";
+import { onHubEvent, quotaCatalog, useConnectionStatus, useHubData, usePlugins } from "../hub";
 import { accountNodeId, nodeHasCapability, pickDefaultCatalogNode, useNodes } from "../nodes";
 import type { RemoteNodeInfo } from "@bindings/RemoteNodeInfo";
 import { creditText, egressOf, level, planLabel, resetText, windowLabel, type Level } from "../lib/quota";
@@ -32,25 +32,27 @@ function quotaWindowActive() {
 }
 
 export function useQuota() {
-  // Even the sidebar's quota summary can start vendor CLIs through the hub.
-  const quota = useHubData(
-    () => api.quota(),
-    [],
-    (e) => e.type.startsWith("account.") || e.type === "node.changed" || e.type === "device.revoked",
-    quotaWindowActive,
-  );
+  // One shared quota/account-models snapshot for every picker and settings page; the refresh
+  // coordinator awaits this exact generation before releasing a catalog lock.
+  const quota = useSyncExternalStore(quotaCatalog.subscribe, quotaCatalog.snapshot);
+  const connection = useConnectionStatus();
+  const connected = connection === "connected";
+  const reload = useCallback(() => quotaCatalog.refresh(), []);
   useEffect(() => {
-    const reload = quota.reload;
-    const timer = setInterval(reload, REFRESH_MS);
-    window.addEventListener("focus", reload);
-    document.addEventListener("visibilitychange", reload);
+    if (!connected) return;
+    if (quotaWindowActive()) quotaCatalog.ensure();
+    const timer = setInterval(() => { if (quotaWindowActive()) void quotaCatalog.refresh(); }, REFRESH_MS);
+    const onFocus = () => { if (quotaWindowActive()) void quotaCatalog.refresh(); };
+    const onVisibility = () => { if (quotaWindowActive()) void quotaCatalog.refresh(); };
+    window.addEventListener("focus", onFocus);
+    document.addEventListener("visibilitychange", onVisibility);
     return () => {
       clearInterval(timer);
-      window.removeEventListener("focus", reload);
-      document.removeEventListener("visibilitychange", reload);
+      window.removeEventListener("focus", onFocus);
+      document.removeEventListener("visibilitychange", onVisibility);
     };
-  }, [quota.reload]);
-  return quota;
+  }, [connected]);
+  return { ...quota, reload };
 }
 
 type ViewLayout = "deck" | "list";
@@ -667,17 +669,25 @@ function AccountRow({
           )}
           {models.length > 0 && (
             <details className="account-models">
-              <summary>{models.length} 个可用模型</summary>
+              <summary>{models.length} 个可用模型{quota.model_revision ? ` · ${quota.model_revision.slice(0, 8)}` : ""}</summary>
               <div className="models">
                 {models.map((m) => (
-                  <span key={m.id} className="chip" title={m.description ?? undefined}>
+                  <span key={m.id} className="chip" title={[m.description, m.aliases?.length ? `别名 ${m.aliases.join(" / ")}` : undefined].filter(Boolean).join(" · ") || undefined}>
                     {cursor ? prettyModel(cursorMode(m.id).base) : m.name || m.id}
                     {m.context_window ? ` · ${Math.round(m.context_window / 1000)}k` : ""}
+                    {m.image === false ? " · 不支持图片" : ""}
+                    {m.efforts !== undefined && m.efforts.length === 0 ? " · 无推理档位" : ""}
                     {m.credit_multiplier != null && <span className="muted"> · ×{m.credit_multiplier}</span>}
                   </span>
                 ))}
               </div>
             </details>
+          )}
+          {quota.models_known === true && models.length === 0 && (
+            <p className="account-detail-note">已确认该登录当前没有可用模型。</p>
+          )}
+          {quota.models_known === false && models.length === 0 && (
+            <p className="account-detail-note">该登录尚未确认模型列表，当前显示可能不完整。</p>
           )}
           <div className="account-foot">
             <span>

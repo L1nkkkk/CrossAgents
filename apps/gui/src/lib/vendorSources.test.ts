@@ -8,7 +8,16 @@ import type { VendorSourcesResponse } from "@bindings/VendorSourcesResponse";
 import type { VendorSwitchStatus } from "@bindings/VendorSwitchStatus";
 import {
   codexVendorActions,
+  modelOverlayActions,
+  modelOverlayChangesLabel,
+  modelOverlayName,
+  modelOverlayPending,
+  modelOverlayRefreshLabel,
+  modelOverlaySummary,
+  modelOverlaySurface,
+  modelOverlays,
   pluginApprovalFingerprint,
+  selectionActionError,
   vendorActionError,
   vendorOutcomeLabel,
   vendorReleaseLabel,
@@ -189,4 +198,132 @@ test("third-party approval uses the pending fingerprint and supports legacy pend
   assert.equal(pluginApprovalFingerprint({ ...legacy, pending_fingerprint: "new-fingerprint" }), "new-fingerprint");
   assert.equal(pluginApprovalFingerprint({ ...legacy, status: "approved" }), undefined);
   assert.equal(pluginApprovalFingerprint(undefined), undefined);
+});
+
+test("model packages use models:<plugin>, install_token and revision, and blocked states stay disabled", () => {
+  const overlay = (status: VendorSwitchStatus) => ({
+    name: "codex",
+    source_id: "official",
+    status,
+    refresh: "ready" as const,
+  });
+  assert.deepEqual(modelOverlayActions(overlay({
+    current: builtIn,
+    candidate_version: "2.0.0",
+    install_token: "token-2",
+    revision: "rev-built-in",
+  })), {
+    install: { source_id: "official", name: "models:codex", install_token: "token-2" },
+    rollback: undefined,
+  });
+  assert.deepEqual(modelOverlayActions(overlay({
+    current: v2,
+    candidate_version: "3.0.0",
+    blocked_reason: "candidate payload has not been verified",
+    rollback_target: v1,
+    revision: "rev-2",
+  })), {
+    install: undefined,
+    rollback: { source_id: "official", name: "models:codex", revision: "rev-2" },
+  });
+  assert.deepEqual(modelOverlayActions(overlay({
+    current: v2,
+    rollback_target: v1,
+    rollback_blocked_reason: "rollback target failed verification",
+    revision: "rev-2",
+  })), { install: undefined, rollback: undefined });
+  assert.equal(modelOverlayName("claude"), "models:claude");
+});
+
+test("model package summary shows version, source, changes, refresh, notice and rollback target", () => {
+  const packed = {
+    name: "codex",
+    source_id: "official",
+    status: {
+      current: v1,
+      candidate_version: "2.0.0",
+      rollback_target: builtIn,
+      blocked_reason: "local Codex efforts apply",
+      rollback_blocked_reason: "no verified rollback release",
+      revision: "rev-1",
+    },
+    refresh: "failed" as const,
+    refresh_error: "signed out",
+    notice: "Local effort limits apply",
+    changes: { from: builtIn, to: v1, added: ["demo-a"], removed: ["demo-old"], changed: ["demo-fast"] },
+  };
+  const summary = modelOverlaySummary(packed);
+  assert.equal(summary.current, "v1.0.0");
+  assert.equal(summary.candidate, "v2.0.0");
+  assert.equal(summary.sourceId, "official");
+  assert.equal(summary.rollbackTarget, "内置");
+  assert.match(summary.changes, /内置 → v1\.0\.0/);
+  assert.match(summary.changes, /新增 demo-a/);
+  assert.match(summary.changes, /移除 demo-old/);
+  assert.match(summary.changes, /变更 demo-fast/);
+  assert.match(summary.changes, /账号最终可用性另算/);
+  assert.equal(summary.blockedReason, "local Codex efforts apply");
+  assert.equal(summary.rollbackBlockedReason, "no verified rollback release");
+  assert.equal(summary.notice, "Local effort limits apply");
+  assert.equal(summary.refresh, "账号模型重读失败：signed out");
+  assert.equal(summary.refreshFailed, true);
+  assert.equal(modelOverlayRefreshLabel("pending"), "正在重读账号模型…");
+  assert.equal(modelOverlayRefreshLabel("ready"), "账号模型已重读");
+  assert.match(modelOverlayChangesLabel(undefined), /尚未校验新载荷/);
+  assert.match(modelOverlayChangesLabel({ from: v1, to: v2, added: [], removed: [], changed: [] }), /无变化/);
+});
+
+test("an old Hub without model_overlays_v1 keeps the old catalog behavior", () => {
+  const old = catalog({ codex_efforts: { current: v1, revision: "r1" } });
+  assert.equal(old.model_overlays_v1, undefined);
+  assert.deepEqual(modelOverlays(old), []);
+  assert.equal(modelOverlayPending(old), false);
+  const pending = catalog({ model_overlays_v1: [{
+    name: "codex",
+    source_id: "official",
+    status: { current: v1 },
+    refresh: "pending",
+  }] });
+  assert.equal(modelOverlays(pending).length, 1);
+  assert.equal(modelOverlayPending(pending), true);
+  assert.equal(modelOverlayPending(undefined), false);
+});
+
+test("model packages need both the explicit Hub feature and the state fields", () => {
+  const packed: VendorSourcesResponse = catalog({
+    entries: [teamEntry],
+    codex_efforts: { current: v1, revision: "r1", candidate_version: "2.0.0", install_token: "codex-token" },
+    model_overlays_v1: [{
+      name: "codex",
+      source_id: "official",
+      status: {
+        current: builtIn,
+        candidate_version: "2.0.0",
+        install_token: "token-2",
+        revision: "rev-1",
+      },
+      refresh: "ready",
+    }],
+  });
+  // Hub sends model-package state/tokens but did not announce the full-chain capability: no
+  // model-package operations, while ordinary vendors and Codex efforts stay available.
+  assert.equal(modelOverlaySurface(packed, { show: false, disabled: false }), undefined);
+  assert.equal(modelOverlaySurface(packed, { show: true, disabled: true }), undefined);
+  assert.equal(vendorRows(packed).length, 1);
+  assert.ok(codexVendorActions(packed.codex_efforts!).install);
+  const surfaces = modelOverlaySurface(packed, { show: true, disabled: false });
+  assert.equal(surfaces?.length, 1);
+  assert.equal(modelOverlaySummary(surfaces![0]).actions.install?.name, "models:codex");
+  // A Hub that doesn't announce the feature but has no model package fields also shows nothing.
+  assert.equal(modelOverlaySurface(catalog({ entries: [teamEntry] }), { show: true, disabled: false }), undefined);
+});
+
+test("a 409 model switch asks to reselect without hiding the Hub's message", () => {
+  const hub = "模型目录已变化，请重新选择模型";
+  assert.match(selectionActionError(hub, 409), /重新选择/);
+  const plain = "model demo-a unavailable";
+  assert.match(selectionActionError(plain, 409), /重新选择/);
+  assert.ok(selectionActionError(plain, 409).includes(plain));
+  assert.equal(selectionActionError(plain, 403), plain);
+  assert.equal(selectionActionError(plain, 500), plain);
 });

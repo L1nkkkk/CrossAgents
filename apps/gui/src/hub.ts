@@ -5,10 +5,25 @@
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import type { Event as HubEvent } from "@bindings/Event";
 import type { PluginInfo } from "@bindings/PluginInfo";
-import { api, errorText, getBridge, refuseRequests } from "./api";
+import { ApiError, api, errorText, getBridge, refuseRequests } from "./api";
 import { ResourceCache } from "./lib/resourceCache";
 import { SessionCache } from "./lib/sessionCache";
 import { catalogEvent } from "./lib/catalogEvents";
+import {
+  beginVendorCatalogConnection,
+  beginVendorStatusRead,
+  currentCatalogRefresh,
+  publishVendorStatus,
+  registerCatalogReader,
+  requestCatalogRefresh,
+  retryVendorCatalogSync,
+  vendorStatusResultFromSnapshot,
+  waitForOverlayRefresh,
+  type CatalogReadResult,
+  type VendorSourcesRefreshSnapshot,
+  type VendorStatusReadResult,
+} from "./lib/catalogSync";
+import { setConnectionScope } from "./lib/connectionScope";
 
 export type { HubEvent };
 
@@ -49,10 +64,15 @@ function setStatus(next: ConnectionStatus) {
 function setTransport(next: ConnectionStatus) {
   clearTimeout(pluginRefresh);
   pluginRefresh = undefined;
+  clearTimeout(vendorSourcesRefresh);
+  vendorSourcesRefresh = undefined;
   // A reconnect may reach a restarted or different hub. Discard old in-flight reads too.
   if (next !== "connected") {
     connectionEpoch++;
     pluginCatalog.reset();
+    quotaCatalog.reset();
+    vendorSourcesCatalog.reset();
+    beginVendorCatalogConnection(connectionEpoch);
   }
   transport = next;
   const mine = ++checks;
@@ -98,6 +118,7 @@ function dispatch(data: string) {
 export function startEvents() {
   if (started) return;
   started = true;
+  beginVendorCatalogConnection(connectionEpoch);
   // A CLI installed or removed in a terminal has no hub event. Re-read on return
   // to the window; this does not force CLI version or quota probes.
   window.addEventListener("focus", schedulePlugins);
@@ -113,8 +134,12 @@ export function startEvents() {
       if (identity !== next) {
         identity = next;
         mode = state.mode;
+        setConnectionScope(next);
         connectionEpoch++;
         pluginCatalog.reset();
+        quotaCatalog.reset();
+        vendorSourcesCatalog.reset();
+        beginVendorCatalogConnection(connectionEpoch);
         setTransport(transport);
       }
     };
@@ -200,10 +225,75 @@ export function useVersionMismatch(): VersionMismatch | undefined {
 }
 
 
-export type Loaded<T> = { data?: T; error?: string; loading: boolean; reload: () => void };
+export type Loaded<T> = { data?: T; error?: string; loading: boolean; reload: () => Promise<CatalogReadResult> };
 
 const pluginCatalog = new ResourceCache(() => api.listPlugins().then((r) => r.plugins));
+/** One shared quota/account-models snapshot for every picker and settings page. */
+export const quotaCatalog = new ResourceCache(() => api.quota());
+type VendorStatusLoad = VendorStatusReadResult | { kind: "skipped" };
+
+/**
+ * The shared vendor-source status snapshot read on the first connection, reconnect and model
+ * catalog events. Each read carries a connection/request token so a late response from an old
+ * connection or older request cannot overwrite the current status. A 404 or a response without
+ * `model_overlays_v1` is an old Hub (legacy, no overlays); any other failure is kept as an
+ * unconfirmed error instead of being disguised as legacy.
+ */
+const vendorSourcesCatalog = new ResourceCache<VendorStatusLoad>(async () => {
+  if (status !== "connected") return { kind: "skipped" };
+  const token = beginVendorStatusRead();
+  try {
+    const data = await api.vendorSources();
+    const result = vendorStatusResultFromSnapshot(data);
+    publishVendorStatus(token, result);
+    return result;
+  } catch (err) {
+    if (err instanceof ApiError && err.status === 404) {
+      const result: VendorStatusReadResult = { kind: "legacy" };
+      publishVendorStatus(token, result);
+      return result;
+    }
+    const error = errorText(err);
+    const result: VendorStatusReadResult = { kind: "error", error };
+    publishVendorStatus(token, result);
+    return result;
+  }
+}, 30_000);
+
+/**
+ * Waits until the Hub's async account/model re-read settles for the active model package.
+ * Shared by settings and generic catalog retries, independent of any settings page mount.
+ * A failed vendor re-read is recorded per vendor/generation instead of failing every vendor.
+ * The wait uses the same guarded connection/sequence publisher as the shared read.
+ */
+export async function waitForSourceRefresh(): Promise<CatalogReadResult> {
+  return waitForOverlayRefresh(async (): Promise<VendorSourcesRefreshSnapshot> => {
+    try {
+      return await api.vendorSources();
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 404) return {};
+      throw err;
+    }
+  });
+}
+
+/**
+ * Retries a failed vendor account-model refresh with one real manual sync, then waits for the
+ * Hub's background re-read and the pickers' reload. The caller never retries automatically.
+ */
+export function retryVendorCatalog(): Promise<CatalogReadResult> {
+  return retryVendorCatalogSync(
+    () => api.syncVendorSources("official"),
+    waitForSourceRefresh,
+    { sourceKey: "sync:official" },
+  );
+}
 let pluginRefresh: ReturnType<typeof setTimeout> | undefined;
+let quotaRefresh: ReturnType<typeof setTimeout> | undefined;
+let vendorSourcesRefresh: ReturnType<typeof setTimeout> | undefined;
+function quotaWindowActive() {
+  return typeof document === "undefined" || (document.visibilityState === "visible" && document.hasFocus());
+}
 function schedulePlugins() {
   if (status !== "connected") return;
   // Coalesce a burst without starving refreshes under a continuous quota event stream.
@@ -213,17 +303,117 @@ function schedulePlugins() {
     if (status === "connected") void pluginCatalog.refresh();
   }, 250);
 }
+function scheduleQuota() {
+  if (status !== "connected") return;
+  if (quotaRefresh !== undefined) return;
+  quotaRefresh = setTimeout(() => {
+    quotaRefresh = undefined;
+    if (status === "connected" && quotaWindowActive()) void quotaCatalog.refresh();
+  }, 250);
+}
+function scheduleVendorSources() {
+  if (status !== "connected") return;
+  if (vendorSourcesRefresh !== undefined) return;
+  vendorSourcesRefresh = setTimeout(() => {
+    vendorSourcesRefresh = undefined;
+    if (status === "connected") void vendorSourcesCatalog.refresh();
+  }, 250);
+}
 onHubEvent((event) => {
   const change = catalogEvent(event.type);
   if (change) {
     if (change === "reset") pluginCatalog.reset();
     schedulePlugins();
+    scheduleVendorSources();
+  }
+  if (
+    event.type.startsWith("account.") ||
+    event.type === "plugin.changed" ||
+    event.type === "node.changed" ||
+    event.type === "device.revoked"
+  ) {
+    scheduleQuota();
+    scheduleVendorSources();
   }
 });
 // First usable connection has no event burst to debounce. Start immediately; mounts
 // join this read, and reconnect/identity resets have already discarded the old list.
-statusListeners.add(() => { if (status === "connected") pluginCatalog.ensure(); });
+statusListeners.add(() => {
+  if (status !== "connected") return;
+  pluginCatalog.ensure();
+  if (quotaWindowActive()) quotaCatalog.ensure();
+  // Every usable connection (first connect and reconnects alike) starts a fresh read of the
+  // vendor-source terminal state; the cache also discards any older-connection response.
+  void vendorSourcesCatalog.refresh();
+});
 const refreshPlugins = () => status === "connected" ? pluginCatalog.refresh() : Promise.resolve();
+
+function catalogRevisionConflict(): boolean {
+  const plugins = pluginCatalog.snapshot().data;
+  const accounts = quotaCatalog.snapshot().data?.accounts;
+  if (!plugins || !accounts) return false;
+  return accounts.some((account) => {
+    if (!account.model_revision) return false;
+    const plugin = plugins.find((p) => p.name === account.account.provider);
+    return !!plugin?.model_revision && plugin.model_revision !== account.model_revision;
+  });
+}
+
+registerCatalogReader({
+  name: "quota",
+  reload: async () => {
+    if (status !== "connected") return { ok: false, error: "尚未连接 Hub" };
+    await quotaCatalog.forceRefresh();
+    if (quotaCatalog.snapshot().loading) return { ok: false, aborted: true };
+    const error = quotaCatalog.snapshot().error;
+    return error ? { ok: false, error } : { ok: true };
+  },
+  stale: catalogRevisionConflict,
+});
+registerCatalogReader({
+  name: "plugins",
+  reload: async () => {
+    if (status !== "connected") return { ok: false, error: "尚未连接 Hub" };
+    await pluginCatalog.forceRefresh();
+    if (pluginCatalog.snapshot().loading) return { ok: false, aborted: true };
+    const error = pluginCatalog.snapshot().error;
+    return error ? { ok: false, error } : { ok: true };
+  },
+  stale: catalogRevisionConflict,
+});
+
+// Whenever plugin and account revisions disagree after plain event reads, explicitly re-read
+// both generations once instead of leaving the picker on stale data.
+let reconciling = false;
+function reconcileCatalogRevisions() {
+  if (reconciling || !catalogRevisionConflict()) return;
+  if (currentCatalogRefresh().phase !== "idle") return;
+  reconciling = true;
+  void requestCatalogRefresh().finally(() => {
+    reconciling = false;
+  });
+}
+pluginCatalog.subscribe(reconcileCatalogRevisions);
+quotaCatalog.subscribe(reconcileCatalogRevisions);
+
+export type CatalogResourceSnapshots = {
+  plugins?: PluginInfo[];
+  pluginsError?: string;
+  accounts?: import("@bindings/AccountQuota").AccountQuota[];
+  quotaError?: string;
+};
+
+/** The live plugin/quota snapshots for the current connection, for post-await revalidation. */
+export function catalogResourceSnapshots(): CatalogResourceSnapshots {
+  const plugins = pluginCatalog.snapshot();
+  const quota = quotaCatalog.snapshot();
+  return {
+    ...(plugins.data !== undefined ? { plugins: plugins.data } : {}),
+    ...(plugins.error ? { pluginsError: plugins.error } : {}),
+    ...(quota.data?.accounts !== undefined ? { accounts: quota.data.accounts } : {}),
+    ...(quota.error ? { quotaError: quota.error } : {}),
+  };
+}
 
 /** Latest cached `PluginInfo` for `name` when already loaded, for non-hook label/icon helpers. */
 export function cachedPlugin(name: string): PluginInfo | undefined {
@@ -258,16 +448,26 @@ export function useHubData<T>(
   const generation = useRef(0);
   const applied = useRef(0);
 
-  const reload = useCallback(async () => {
-    if (status !== "connected" || canLoadRef.current?.() === false) return;
+  const reload = useCallback(async (): Promise<CatalogReadResult> => {
+    if (status !== "connected") return { ok: false, error: "尚未连接 Hub" };
+    if (canLoadRef.current?.() === false) return { ok: true };
     const mine = ++generation.current;
     const epoch = connectionEpoch;
     const fresh = () => status === "connected" && epoch === connectionEpoch && mine > applied.current && ((applied.current = mine), true);
     try {
       const data = await load();
-      if (fresh()) setState({ data, loading: false });
+      if (fresh()) {
+        setState({ data, loading: false });
+        return { ok: true };
+      }
+      return { ok: false, aborted: true };
     } catch (err) {
-      if (fresh()) setState((s) => ({ data: s.data, error: errorText(err), loading: false }));
+      const text = errorText(err);
+      if (fresh()) {
+        setState((s) => ({ data: s.data, error: text, loading: false }));
+        return { ok: false, error: text };
+      }
+      return { ok: false, aborted: true };
     }
   }, deps);
 

@@ -5,7 +5,8 @@ import type { AccountStatus } from "@bindings/AccountStatus";
 import type { Capabilities } from "@bindings/Capabilities";
 import type { PluginInfo } from "@bindings/PluginInfo";
 import { hasKey, t } from "./i18n.ts";
-import { modelPickValue, parseModelPick, pluginBlock, reasoningWorkerRequest, workerAgentRequest, workerModelGroups, workerModelLabel, workerTarget } from "./workerModels.ts";
+import { modelPickValue, parseModelPick, pluginBlock, reasoningWorkerRequest, retainedWorkerChoice, workerAgentRequest, workerModelGroups, workerModelLabel, workerPickTarget, workerScopeKey, workerSelectionProblem, workerTarget } from "./workerModels.ts";
+import { accountCatalogView, validateSelection } from "./accountCatalog.ts";
 
 const plugin = (name: string, models: string[], extra: Partial<PluginInfo> = {}): PluginInfo => ({
   name,
@@ -124,14 +125,168 @@ test("a model offered by two plugins carries its plugin in the label", () => {
   assert.equal(workerModelLabel(single[0], single), "Glm 5.3");
 });
 
-test("picks carry plugin and model, and malformed ones are refused", () => {
+test("picks carry plugin, model, login and node, and malformed ones are refused", () => {
   assert.deepEqual(parseModelPick(modelPickValue("with", "deepseek/v4")), { plugin: "with", model: "deepseek/v4" });
+  const bound = parseModelPick(modelPickValue("with", "deepseek/v4", "work", "node-2"));
+  assert.deepEqual(bound, { plugin: "with", model: "deepseek/v4", account: "work", node: "node-2", bound: true });
+  const local = parseModelPick(modelPickValue("with", "glm-5.3", undefined, ""));
+  assert.deepEqual(local, { plugin: "with", model: "glm-5.3", bound: true });
   assert.equal(parseModelPick("model:"), undefined);
   assert.equal(parseModelPick("model:with/"), undefined);
   assert.equal(parseModelPick("agent:a1"), undefined);
 });
 
+test("a selected Worker keeps its original login and node when that login goes offline", () => {
+  const info = plugin("codex", ["demo-a"], {
+    model_revision: "rev-2",
+    model_details: [{ id: "demo-a", name: "Demo A", description: null, context_window: null }],
+  });
+  const login = (id: string, logged_in: boolean): AccountQuota => ({
+    ...account(id, "codex", logged_in),
+    node: "node-2",
+    models_known: true,
+    model_revision: "rev-2",
+    models: [{ id: "demo-a", name: "Demo A", description: null, context_window: null }],
+  });
+  const pick = parseModelPick(modelPickValue("codex", "demo-a", "first", "node-2"))!;
+  // The original login is gone; another login offers the same real model ID.
+  const afterRemoval = [login("second", true)];
+  const target = workerPickTarget(pick, afterRemoval, { plugin: "codex", account: "second" }, "node-2");
+  assert.deepEqual(target, { plugin: "codex", model: "demo-a", account: "first", node: "node-2" });
+  const problem = workerSelectionProblem(info, target.account, target.model, undefined, afterRemoval, "node-2");
+  assert.equal(problem?.code, "missing-login");
+  assert.match(problem?.reason ?? "", /first.*重新选择/);
+  // Logged out (but still listed) is also an explicit reason; never silently use second.
+  const afterLogout = [login("first", false), login("second", true)];
+  const logoutProblem = workerSelectionProblem(info, target.account, target.model, undefined, afterLogout, "node-2");
+  assert.equal(logoutProblem?.code, "missing-login");
+  assert.match(logoutProblem?.reason ?? "", /退出登录/);
+  assert.equal(workerPickTarget(pick, afterLogout, { plugin: "codex", account: "second" }, "node-2").account, "first");
+  // The create request carries the bound node and login, never the replacement login.
+  const request = workerAgentRequest(target, "C:/repo");
+  assert.equal((request.config as Record<string, unknown>).account, "first");
+  assert.equal(request.node, "node-2");
+});
+
+test("a manual default Worker choice survives a catalog refresh that removes its model", () => {
+  const before = plugin("codex", ["demo-a", "worker-a", "worker-b"], {
+    efforts: ["low", "high"],
+    model_revision: "rev-1",
+    model_details: [
+      { id: "demo-a", name: "Demo A", description: null, context_window: null },
+      { id: "worker-a", name: "Worker A", description: null, context_window: null, efforts: ["low", "high"] },
+      { id: "worker-b", name: "Worker B", description: null, context_window: null, efforts: ["low", "high"] },
+    ],
+  });
+  const quota = (models: string[], revision: string): AccountQuota => ({
+    ...account("work", "codex", true),
+    models_known: true,
+    model_revision: revision,
+    models: models.map((id) => ({ id, name: id, description: null, context_window: null })),
+  });
+  const scope = workerScopeKey({
+    node: "",
+    workspace: "C:/repo",
+    session: "",
+    workerId: "",
+    plugin: "codex",
+    account: "work",
+    leadKind: "model",
+    leadId: "codex:work",
+  });
+  const draft = { key: scope, choice: { model: "worker-a", effort: "high" } };
+  // Catalog A: the choice is valid. Catalog B removes worker-a and offers worker-b instead.
+  const viewA = accountCatalogView(before, quota(["demo-a", "worker-a", "worker-b"], "rev-1"))!;
+  assert.equal(validateSelection(viewA, "worker-a", "high"), undefined);
+  // A catalog refresh does not alter the user-selected scope, so the original model/effort stays.
+  const sameScope = workerScopeKey({
+    node: "",
+    workspace: "C:/repo",
+    session: "",
+    workerId: "",
+    plugin: "codex",
+    account: "work",
+    leadKind: "model",
+    leadId: "codex:work",
+  });
+  const retained = retainedWorkerChoice(draft, sameScope)!;
+  assert.deepEqual(retained, { model: "worker-a", effort: "high" });
+  const after = plugin("codex", ["demo-a", "worker-b"], {
+    efforts: ["low", "high"],
+    model_revision: "rev-2",
+    model_details: [
+      { id: "demo-a", name: "Demo A", description: null, context_window: null },
+      { id: "worker-b", name: "Worker B", description: null, context_window: null, efforts: ["low", "high"] },
+    ],
+  });
+  const viewB = accountCatalogView(after, quota(["demo-a", "worker-b"], "rev-2"))!;
+  const problem = validateSelection(viewB, retained.model, retained.effort);
+  assert.equal(problem?.code, "missing-model");
+  assert.match(problem?.reason ?? "", /worker-a.*重新选择/);
+  // Changing the active scope (worker/lead) clears the retained choice instead.
+  const otherScope = workerScopeKey({ ...{ plugin: "codex", account: "work" }, leadId: "codex:other" });
+  assert.equal(retainedWorkerChoice(draft, otherScope), undefined);
+});
+
 test("every key this module can return is in the dictionary", () => {
   const keys = ["worker.notLoggedIn", "worker.notInstalled", "worker.unknownPick", "plan.newWorkerFamily"];
   assert.deepEqual(keys.filter((k) => !hasKey(k)), []);
+});
+
+test("worker groups respect a known empty login and remote node scoping", () => {
+  const info = plugin("codex", ["demo-a", "demo-b"], { model_revision: "rev-2", efforts: ["low", "high"] });
+  const empty = {
+    ...account("empty", "codex", true),
+    models_known: true,
+    model_revision: "rev-2",
+    node: "local",
+    models: [],
+  } as AccountQuota;
+  assert.deepEqual(workerModelGroups([info], [empty], undefined, ""), []);
+
+  const remote = {
+    ...account("remote", "codex", true),
+    models_known: true,
+    model_revision: "rev-2",
+    node: "node-2",
+    models: [{ id: "demo-b", name: "Demo B", description: null, context_window: null, aliases: ["demo-fast"] }],
+  } as AccountQuota;
+  // The local empty login is not replaced by the remote login's model.
+  assert.deepEqual(workerModelGroups([info], [empty, remote], undefined, ""), []);
+  const groups = workerModelGroups([info], [empty, remote], undefined, "node-2");
+  assert.deepEqual(groups.flatMap((g) => g.options.map((o) => `${o.plugin}/${o.model}/${o.account}`)), ["codex/demo-b/remote"]);
+  assert.equal(groups.flatMap((g) => g.options)[0].modelInfo?.name, "Demo B");
+});
+
+test("worker selection validation rejects removed models, removed logins and unsupported efforts", () => {
+  const info = plugin("codex", ["demo-a"], { model_revision: "rev-2", efforts: ["low", "high"] });
+  const login: AccountQuota = {
+    ...account("work", "codex", true),
+    models_known: true,
+    model_revision: "rev-2",
+    models: [{ id: "demo-a", name: "Demo A", description: null, context_window: null }],
+  };
+  assert.equal(workerSelectionProblem(info, "work", "demo-a", "high", [login]), undefined);
+  assert.equal(workerSelectionProblem(info, "work", "demo-a", "", [login]), undefined);
+  assert.equal(workerSelectionProblem(info, "work", "demo-a", "xhigh", [login])?.code, "unsupported-effort");
+  const noEffort = { ...login, models: [{ ...login.models[0], efforts: [] }] };
+  assert.equal(workerSelectionProblem(info, "work", "demo-a", "high", [noEffort])?.code, "unsupported-effort");
+  assert.equal(workerSelectionProblem(info, "gone", "demo-a", "", [login])?.code, "missing-login");
+  assert.equal(workerSelectionProblem(info, "work", "demo-gone", "", [login])?.code, "missing-model");
+  // An old Hub without models_known keeps the fallback; a known empty login does not.
+  const old = { ...login, models_known: undefined, models: [] };
+  assert.equal(workerSelectionProblem(info, "work", "demo-a", "", [old]), undefined);
+  const empty = { ...login, models_known: true, models: [] };
+  assert.equal(workerSelectionProblem(info, "work", "demo-a", "", [empty])?.code, "empty-catalog");
+});
+
+test("worker model groups expose a failed vendor's refresh error only for that vendor", () => {
+  const codex = plugin("codex", ["demo-a"], { model_revision: "rev-1" });
+  const claude = plugin("claude", ["demo-c"], { model_revision: "rev-2" });
+  const groups = workerModelGroups([codex, claude], [], undefined, "", {
+    vendorError: (info) => info.name === "codex" ? "厂商「codex」重读失败：signed out" : undefined,
+  });
+  const options = groups.flatMap((group) => group.options);
+  assert.match(options.find((option) => option.plugin === "codex")?.refreshError ?? "", /signed out/);
+  assert.equal(options.find((option) => option.plugin === "claude")?.refreshError, undefined);
 });

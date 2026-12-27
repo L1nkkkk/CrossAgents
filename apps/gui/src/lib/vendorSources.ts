@@ -1,4 +1,7 @@
 import type { InstallVendorRequest } from "@bindings/InstallVendorRequest";
+import type { ModelOverlayChanges } from "@bindings/ModelOverlayChanges";
+import type { ModelOverlayStatus } from "@bindings/ModelOverlayStatus";
+import type { ModelRefresh } from "@bindings/ModelRefresh";
 import type { PluginInfo } from "@bindings/PluginInfo";
 import type { RollbackVendorRequest } from "@bindings/RollbackVendorRequest";
 import type { UninstallVendorRequest } from "@bindings/UninstallVendorRequest";
@@ -107,4 +110,91 @@ export function vendorActionError(message: string, status?: number): string {
   return status === 409
     ? `操作冲突，版本或安装信息可能已过期。请核对刷新后的厂商状态再试。Hub 返回：${message}`
     : message;
+}
+
+/** Official signed model packages use the `models:<plugin>` selector, never a bare slug. */
+export function modelOverlayName(plugin: string): string {
+  return `models:${plugin}`;
+}
+
+export function modelOverlayActions(overlay: Pick<ModelOverlayStatus, "name" | "source_id" | "status">) {
+  const { candidate_version, install_token, revision, rollback_target } = overlay.status;
+  const name = modelOverlayName(overlay.name);
+  return {
+    install: candidate_version && install_token && !overlay.status.blocked_reason
+      ? { source_id: overlay.source_id, name, install_token } satisfies InstallVendorRequest
+      : undefined,
+    rollback: rollback_target && revision && !overlay.status.rollback_blocked_reason
+      ? { source_id: overlay.source_id, name, revision } satisfies RollbackVendorRequest
+      : undefined,
+  };
+}
+
+export function modelOverlays(catalog: VendorSourcesResponse): ModelOverlayStatus[] {
+  return catalog.model_overlays_v1 ?? [];
+}
+
+/**
+ * Model-package controls need both the Hub's explicit `vendor_models_v1` feature and the
+ * response fields. State alone (for example from a newer Hub that has not announced the full
+ * chain yet) must not expose operations.
+ */
+export function modelOverlaySurface(
+  catalog: VendorSourcesResponse | null | undefined,
+  feature: { show: boolean; disabled: boolean },
+): ModelOverlayStatus[] | undefined {
+  if (!catalog || catalog.model_overlays_v1 === undefined) return undefined;
+  if (!feature.show || feature.disabled) return undefined;
+  return catalog.model_overlays_v1;
+}
+
+export function modelOverlayPending(catalog: VendorSourcesResponse | undefined): boolean {
+  return modelOverlays(catalog ?? { sources: [], entries: [] }).some((overlay) => overlay.refresh === "pending");
+}
+
+export function modelOverlayChangesLabel(changes: ModelOverlayChanges | undefined): string {
+  if (!changes) return "差异：尚未校验新载荷，同步并安装后显示上次切换的实际差异。";
+  const parts = [`${vendorReleaseLabel(changes.from)} → ${vendorReleaseLabel(changes.to)}`];
+  if (changes.added.length) parts.push(`新增 ${changes.added.join("、")}`);
+  if (changes.removed.length) parts.push(`移除 ${changes.removed.join("、")}`);
+  if (changes.changed.length) parts.push(`变更 ${changes.changed.join("、")}`);
+  if (parts.length === 1) parts.push("模型与字段无变化");
+  return `差异：${parts.join("；")}（包数据差异，账号最终可用性另算）`;
+}
+
+export function modelOverlayRefreshLabel(refresh: ModelRefresh, error?: string): string {
+  switch (refresh) {
+    case "pending": return "正在重读账号模型…";
+    case "ready": return "账号模型已重读";
+    case "failed": return `账号模型重读失败${error ? `：${error}` : ""}`;
+  }
+}
+
+/** What the model-package row shows, kept pure so old-Hub and blocked states are testable. */
+export function modelOverlaySummary(overlay: ModelOverlayStatus) {
+  const { status, refresh, refresh_error, changes, notice } = overlay;
+  const actions = modelOverlayActions(overlay);
+  return {
+    name: overlay.name,
+    sourceId: overlay.source_id,
+    current: vendorReleaseLabel(status.current),
+    candidate: status.candidate_version ? `v${status.candidate_version}` : undefined,
+    rollbackTarget: status.rollback_target ? vendorReleaseLabel(status.rollback_target) : "暂无",
+    blockedReason: status.blocked_reason,
+    rollbackBlockedReason: status.rollback_blocked_reason,
+    changes: modelOverlayChangesLabel(changes),
+    refresh: modelOverlayRefreshLabel(refresh, refresh_error),
+    refreshFailed: refresh === "failed",
+    refreshPending: refresh === "pending",
+    notice,
+    actions,
+  };
+}
+
+/** A 409 on a model/agent write keeps the saved choice and asks the person to reselect. */
+export function selectionActionError(message: string, status?: number): string {
+  if (status !== 409) return message;
+  return message.includes("重新选择")
+    ? message
+    : `模型目录或账号状态已变化，请重新选择。Hub 返回：${message}`;
 }

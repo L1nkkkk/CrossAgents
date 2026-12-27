@@ -2,22 +2,61 @@ import type { AccountQuota } from "@bindings/AccountQuota";
 import type { PluginInfo } from "@bindings/PluginInfo";
 import type { Run } from "@bindings/Run";
 import type { SessionCandidate } from "@bindings/SessionCandidate";
+import {
+  findModel,
+  loginGroups,
+  validateSelection,
+  type CatalogView,
+  type SelectionProblem,
+} from "./accountCatalog.ts";
+import { prettyModel } from "./models.ts";
 import { wsKey } from "./projectView.ts";
 import { newChatRequest, type ChatChoice } from "./sessionChoice.ts";
+import { selectionActionError } from "./vendorSources.ts";
 import { pluginBlock } from "./workerModels.ts";
 
 export type Reviewer = { kind: "session"; id: string } | ({ kind: "model"; effort?: string } & ChatChoice);
 
+/**
+ * Catalog refresh locks apply only when creating a new review session. Sending a review into
+ * an existing session uses the project/session path and stays available while an unrelated
+ * vendor catalog is refreshing or failed.
+ */
+export function reviewCreationBlocked(pick: Reviewer | undefined, refreshBlocked: boolean): boolean {
+  return pick?.kind === "model" && refreshBlocked;
+}
+
+export type ReviewCatalogEntry = {
+  plugin: PluginInfo;
+  login?: AccountQuota["account"];
+  blocked?: ReturnType<typeof pluginBlock>;
+  /** A vendor-scoped background account/model re-read failure for this plugin generation. */
+  refreshError?: string;
+  /** The node/login-scoped catalog this group was built from. */
+  view: CatalogView;
+};
+
+export type ReviewCatalogOptions = {
+  /** Resolves the current generation's vendor refresh failure, if any. */
+  vendorError?: (plugin: PluginInfo) => string | undefined;
+};
+
 /** Keep a choice bound to its login, even if the account list changes while the menu is open. */
-export function reviewCatalog(plugins: PluginInfo[], accounts: AccountQuota[]) {
+export function reviewCatalog(
+  plugins: PluginInfo[],
+  accounts: AccountQuota[],
+  options: ReviewCatalogOptions = {},
+): ReviewCatalogEntry[] {
   return plugins.flatMap((plugin) => {
-    const own = accounts.filter((a) => a.account.provider === plugin.name);
-    return (own.length ? own : [undefined]).map((login) => {
-      const ids = login?.models.map((m) => m.id).filter((id) => !plugin.shown || plugin.shown.includes(id));
-      const models = !plugin.models_pinned && ids?.length ? ids : plugin.models;
-      return { plugin: { ...plugin, models }, login: login?.account, blocked: pluginBlock(plugin, login ? [login] : []) };
-    });
-  }).filter((entry) => entry.plugin.models.length);
+    const refreshError = options.vendorError?.(plugin);
+    return loginGroups(plugin, accounts).map((group) => ({
+      plugin: group.view.reasoning,
+      login: group.login,
+      blocked: pluginBlock(plugin, group.quota ? [group.quota] : []),
+      view: group.view,
+      ...(refreshError ? { refreshError } : {}),
+    }));
+  });
 }
 
 export type ReviewCatalog = ReturnType<typeof reviewCatalog>;
@@ -26,6 +65,50 @@ export function reviewEntry(catalog: ReviewCatalog, pick: Reviewer | undefined) 
   if (pick?.kind !== "model") return undefined;
   return catalog.find(({ plugin, login }) =>
     plugin.name === pick.plugin && login?.id === pick.account && plugin.models.includes(pick.model));
+}
+
+/**
+ * Validates a saved or picked reviewer model against its exact login and catalog generation.
+ * A removed model, removed login or unsupported effort stays as the original text and asks
+ * for a new selection; it never falls back to another login or auto-clears the effort.
+ */
+export function reviewProblem(catalog: ReviewCatalog, pick: Reviewer | undefined): SelectionProblem | undefined {
+  if (pick?.kind !== "model") return undefined;
+  const candidates = catalog.filter((group) => group.plugin.name === pick.plugin);
+  if (!candidates.length) {
+    return {
+      code: "missing-model",
+      reason: `审核模型「${pick.model}」所属的厂商「${pick.plugin}」已不可用，请重新选择审核模型或会话。`,
+      model: pick.model,
+    };
+  }
+  const target = pick.account
+    ? candidates.find((group) => group.login?.id === pick.account)
+    : candidates.find((group) => !group.login);
+  if (!target) {
+    return {
+      code: "missing-login",
+      reason: `默认审核人已保存的登录「${pick.account ?? "默认登录"}」已不可用，请重新选择账号和审核模型。`,
+      model: pick.model,
+    };
+  }
+  if (target.refreshError) {
+    return {
+      code: "stale-catalog",
+      reason: `${target.refreshError} 请重新选择审核模型或会话。`,
+      model: pick.model,
+    };
+  }
+  return validateSelection(target.view, pick.model, pick.effort);
+}
+
+/** The original saved/picked model name, even after it disappeared from the catalog. */
+export function reviewModelLabel(catalog: ReviewCatalog, pick: Reviewer | undefined): string | undefined {
+  if (pick?.kind !== "model") return undefined;
+  const group = catalog.find((entry) =>
+    entry.plugin.name === pick.plugin && (pick.account ? entry.login?.id === pick.account : !entry.login));
+  const model = group ? findModel(group.view, pick.model) : undefined;
+  return model?.name ?? prettyModel(pick.model);
 }
 
 /** A branch review is a chat in the existing repo. It never moves a session into a worktree. */
@@ -43,6 +126,23 @@ export function reviewRequest(run: Pick<Run, "repo" | "title" | "node">, pick: E
     ...newChatRequest(pick, `审核 ${run.title}`, run.repo, pick.effort),
     ...(run.node ? { node: run.node } : {}),
   };
+}
+
+/** A creation conflict leaves the dialog's selection intact. A /chat conflict on an
+ * existing session concerns the session claim and must not suggest changing the model. */
+export async function createReviewSession(
+  run: Pick<Run, "repo" | "title" | "node">,
+  pick: Extract<Reviewer, { kind: "model" }>,
+  createAgent: (request: ReturnType<typeof reviewRequest>) => Promise<{ id: string }>,
+  refresh: () => void,
+): Promise<string> {
+  try {
+    return (await createAgent(reviewRequest(run, pick))).id;
+  } catch (err) {
+    if (!(err instanceof Error && "status" in err && err.status === 409)) throw err;
+    refresh();
+    throw new Error(selectionActionError(err.message, err.status), { cause: err });
+  }
 }
 
 export function reviewPrompt(run: Pick<Run, "title" | "base_branch" | "branch" | "repo">, focus: string) {

@@ -83,3 +83,36 @@ test("returning to an expired catalog revalidates while retaining usable models"
   await new Promise((done) => setImmediate(done));
   assert.deepEqual(cache.snapshot().data, ["updated"]);
 });
+
+test("forceRefresh waits for a read that starts after the call, not the old in-flight flight", async () => {
+  const reads = [deferred<string[]>(), deferred<string[]>()];
+  let calls = 0;
+  const cache = new ResourceCache(() => reads[calls++].promise);
+  const old = cache.refresh();
+  let forcedDone = false;
+  const forced = cache.forceRefresh().then(() => { forcedDone = true; });
+  reads[0].resolve(["generation-A"]);
+  await old;
+  await new Promise((done) => setImmediate(done));
+  // The pre-action response arrived, but the forced refresh is still waiting for its own read.
+  assert.equal(forcedDone, false);
+  assert.equal(calls, 2);
+  reads[1].resolve(["generation-B"]);
+  await forced;
+  assert.equal(forcedDone, true);
+  assert.deepEqual(cache.snapshot().data, ["generation-B"]);
+});
+
+test("forceRefresh reports a failed read in the snapshot and a later retry clears it", async () => {
+  let fail = true;
+  const cache = new ResourceCache(async () => {
+    if (fail) throw new Error("hub offline");
+    return ["fresh"];
+  });
+  await cache.forceRefresh();
+  assert.match(cache.snapshot().error ?? "", /hub offline/);
+  fail = false;
+  await cache.forceRefresh();
+  assert.equal(cache.snapshot().error, undefined);
+  assert.deepEqual(cache.snapshot().data, ["fresh"]);
+});

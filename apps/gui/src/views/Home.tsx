@@ -4,11 +4,12 @@ import type { ImportableSession } from "@bindings/ImportableSession";
 import type { PluginInfo } from "@bindings/PluginInfo";
 import type { SessionCandidate } from "@bindings/SessionCandidate";
 import { api, ApiError, errorText } from "../api";
-import { HeldFiles, useHeld } from "../attach";
+import { HeldFiles, useHeld, type Held } from "../attach";
+import { imageRestriction } from "../lib/attachments";
 import { sendMessage } from "../outbox";
 import { navigate } from "../App";
 import { Avatar, BrandMark, ErrorBox, Field, Icon, VendorMark, agentLine, agentTitle, displayName, hueOf, relationText, sessionLabel, useAgents } from "../components";
-import { useHubData } from "../hub";
+import { catalogResourceSnapshots, retryVendorCatalog, useHubData, waitForSourceRefresh } from "../hub";
 import { CENTRE_MACHINE } from "../lib/sidebarTree";
 import { accountNodeId, agentMachineKey, nodeHasCapability, normalizeNodeOs, selectNode, useNodePlugins, useNodes, useSelectedNode } from "../nodes";
 import { OsIcon } from "../osIcon";
@@ -19,19 +20,53 @@ import { modelDisplay } from "../lib/modelDisplay";
 import { favoriteKey, toggleFavorite, useModelFavorites } from "../lib/modelFavorites";
 import { cursorMode, modelReasoningOf, reasoningModels, usesVariantReasoning } from "../lib/reasoning";
 import { ReasoningPicks } from "../reasoningPicks";
-import { reasoningWorkerRequest, type ReasoningChoice } from "../lib/workerModels";
+import { importedWorkerSelectionProblem, retainedWorkerChoice, workerScopeKey, workSubmitPreflight, type ReasoningChoice } from "../lib/workerModels";
+import { leadEffortWrite, submitWorkSequence, workVendorPlugins, type SubmitLead, type SubmitReviewer } from "../lib/workSubmitFlow";
+import { captureDraft, retainSubmittedDraft, type DraftSnapshot, type RetainedDraft } from "../lib/draftSnapshot";
+import { homeChoicesForDraft, homeEffortDraft, runHomeLeadingCandidate, type HomeModelChoices } from "../lib/homeFlow";
+import { captureSubmissionScope, selectionGateHasReadProblem, selectionGateProblem, submissionScopeChanged } from "../lib/selectionGate";
 import { effortOf, prettyModel, shortModelLabel, vendorLabel, workerModelFor, accountOf } from "../lib/models";
-import { chatBody, defaultAccountFor, newChatRequest, resolveChoiceAccount, runSessionFields, sessionStateKey, usabilityOf } from "../lib/sessionChoice";
+import { chatBody, newChatRequest, resolveChoiceAccount, runSessionFields, sessionStateKey, usabilityOf } from "../lib/sessionChoice";
 import { bypassOnlyReasonOf, configWithPermission, permissionOf, type PermissionChoice } from "../lib/permission";
 import { PermissionPicks, applyPermission } from "../permissionPicks";
 import * as draft from "../lib/draft";
 import { useQuota } from "./Quota";
 import { ReviewerPicker } from "../ReviewerPicker";
-import { reviewCatalog, reviewEntry, type Reviewer } from "../lib/workReview";
+import { reviewCatalog, reviewEntry, reviewProblem, type Reviewer } from "../lib/workReview";
+import { selectionActionError } from "../lib/vendorSources";
+import {
+  boundModelImage,
+  catalogForAgent,
+  findModel,
+  firstOfferedModel,
+  loginGroups,
+  modelCandidateScope,
+  modelSearchText,
+  modelSubText,
+  rememberConfirmedModel,
+  resolveMentionModelQuery,
+  resolveScopedModelQuery,
+  validateModelCandidate,
+  validateSelection,
+  type CatalogModel,
+  type CatalogView,
+  type ModelCandidateScope,
+  type ScopedCatalogGroup,
+  type ScopedModelHit,
+  type ScopedModelQuery,
+  type SelectionProblem,
+} from "../lib/accountCatalog";
+import {
+  catalogRefreshBlockReason,
+  currentCatalogRefresh,
+  requestCatalogRefresh,
+  useCatalogRefresh,
+  vendorCatalogBlockReason,
+} from "../lib/catalogSync";
 import { PRESETS, presetPolicy, type Preset } from "../lib/policy";
 import { ChipMenu, type MenuItem } from "../menu";
 import { mentionsFor, sessionMentionsFor, useMention } from "../mention";
-import { HeldSessionRefs, useSessionRefs } from "../sessionRef";
+import { HeldSessionRefs, useSessionRefs, type HeldSessionRef } from "../sessionRef";
 import { QuestionCards } from "../questions";
 import { RemoteDirPicker } from "../RemoteDirPicker";
 import { CHATS, homeOf, isChat, selectWorkspace, useSelectedWorkspace, useWorkspaces, wsKey, wsName } from "../workspace";
@@ -49,8 +84,8 @@ type Lead = { kind: "agent"; name: string } | ({ kind: "model" } & Choice);
 /** A model to run on, and which login of its vendor pays for it (absent: the default one). */
 type Choice = { plugin: string; model: string; account?: string };
 
-/** The config a new agent on `choice` starts with: its account and reasoning effort. */
-const configFor = (choice: Choice, effort?: string) => ({ ...(choice.account ? { account: choice.account } : {}), ...(effort ? { effort } : {}) });
+/** A candidate hit bound to the connection/node/login/catalog generation it was found in. */
+type PendingModelHit = ScopedModelHit & { scope?: ModelCandidateScope };
 
 /** A chat with one agent, or a run a lead plans and a team carries out. */
 type Mode = "chat" | "run";
@@ -174,9 +209,12 @@ export function HomeView({
   }, []);
   const [chatPick, setChatPick] = useState<Choice | undefined>(() => load(CHAT_MODEL_KEY, undefined, (v) => !!v && typeof v === "object"));
   // The reasoning effort picked in the composer, for a chat's agent or a run's lead.
-  const [effortPick, setEffortState] = useState<string>(() => load(EFFORT_KEY, "", (v) => typeof v === "string"));
+  const [leadEffort, setEffortState] = useState(() =>
+    homeEffortDraft(load<string | undefined>(EFFORT_KEY, undefined, (v) => typeof v === "string")),
+  );
+  const effortPick = leadEffort.value;
   const setEffort = (e: string) => {
-    setEffortState(e);
+    setEffortState(homeEffortDraft(e));
     save(EFFORT_KEY, e);
   };
   // Logins per vendor on the active execution node: with more than one, the model menus also say which login pays.
@@ -184,17 +222,97 @@ export function HomeView({
   const nodeAccounts = (quota.data?.accounts ?? []).filter((a) =>
     isRemoteNode ? accountNodeId(a) === activeNodeId : !accountNodeId(a),
   );
-  const accountsOf = (plugin: string) => nodeAccounts.filter((a) => a.account.provider === plugin);
-  /**
-   * One login's models (what it reported), else the vendor's; a list set in config.toml
-   * wins. Narrowed to the models picked in settings, unless that leaves this login none.
-   */
-  const modelsFor = (p: PluginInfo, account?: string): string[] => {
-    if (p.models_pinned || !account) return p.models;
-    const own = nodeAccounts.find((a) => a.account.id === account)?.models.map((m) => m.id) ?? [];
-    const picked = p.shown ? own.filter((m) => p.shown!.includes(m)) : own;
-    return picked.length ? picked : p.models;
+  const catalogRefresh = useCatalogRefresh();
+  const accountsLoaded = quota.data !== undefined;
+  const pluginsDataReady = plugins.data !== undefined;
+  const catalogDataReady = accountsLoaded && pluginsDataReady;
+  // The unified readiness gate for every new model write (chat, Work lead/worker/reviewer,
+  // `/model`, `@`). Both snapshots for this connection/node must be loaded without a read
+  // failure and generations must agree; existing sessions do not wait on this gate.
+  const gateSources = {
+    plugins: plugins.data,
+    ...(plugins.error ? { pluginsError: plugins.error } : {}),
+    accounts: quota.data?.accounts,
+    ...(quota.error ? { quotaError: quota.error } : {}),
+    refresh: catalogRefresh,
+    node: activeNodeId,
   };
+  const liveCatalog = useRef(gateSources);
+  liveCatalog.current = gateSources;
+  const captureScope = () => captureSubmissionScope(activeNodeId, () => liveCatalog.current.node);
+  const gateProblem = (
+    plugin?: string,
+    refresh: typeof catalogRefresh = catalogRefresh,
+    sources: typeof gateSources = gateSources,
+  ): string | undefined => selectionGateProblem({ ...sources, refresh }, plugin);
+  const liveGate = (plugin?: string): string | undefined =>
+    selectionGateProblem({ ...liveCatalog.current, refresh: currentCatalogRefresh() }, plugin);
+  /** Post-await gate sources: global hub snapshots for the centre, latest render data remotely. */
+  const freshGateSources = (): typeof gateSources => {
+    const snap = liveCatalog.current.node ? liveCatalog.current : catalogResourceSnapshots();
+    return {
+      plugins: snap.plugins,
+      ...(snap.pluginsError ? { pluginsError: snap.pluginsError } : {}),
+      accounts: snap.accounts,
+      ...(snap.quotaError ? { quotaError: snap.quotaError } : {}),
+      refresh: currentCatalogRefresh(),
+      node: liveCatalog.current.node,
+    };
+  };
+  const accountsOf = (plugin: string) => nodeAccounts.filter((a) => a.account.provider === plugin);
+  const pluginInfoOf = (name?: string) => (name ? plugins.data?.find((p) => p.name === name) : undefined);
+  /**
+   * One node/login-scoped catalog view. An explicit saved login is never silently replaced with
+   * another one; a known empty list stays empty and never falls back to the plugin aggregate.
+   */
+  const catalogView = (plugin: PluginInfo | undefined, account?: string, agentName = ""): CatalogView | undefined =>
+    plugin
+      ? catalogForAgent(
+          plugin,
+          { name: agentName, plugin: plugin.name, node: activeNodeId },
+          account,
+          nodeAccounts,
+          { accountsLoaded },
+        )
+      : undefined;
+  const viewForChoice = (pluginName: string, account?: string): CatalogView | undefined =>
+    catalogView(pluginInfoOf(pluginName), account);
+  const validateChoice = (
+    pluginName: string,
+    account: string | undefined,
+    model: string | null | undefined,
+    effort: string | undefined,
+  ): SelectionProblem | undefined =>
+    catalogDataReady
+      ? validateSelection(viewForChoice(pluginName, account), model, effort)
+      : undefined;
+  const validateAgent = (agent: Agent | undefined): SelectionProblem | undefined =>
+    agent && catalogDataReady && agent.plugin !== "external"
+      ? validateSelection(
+          catalogForAgent(
+            pluginInfoOf(agent.plugin),
+            agent,
+            accountOf(agent),
+            nodeAccounts,
+            { accountsLoaded },
+          ),
+          agent.model,
+          effortOf(agent.config),
+        )
+      : undefined;
+  /** First pickable model on this node, honouring each login's authoritative/known-empty set. */
+  const firstOfferedChoice = (): Choice | undefined =>
+    accountsLoaded ? firstOfferedModel(plugins.data ?? [], quota.data?.accounts ?? [], activeNodeId) : undefined;
+  /** Every pickable node/login group as a flat list for exact/ambiguous `/model` queries. */
+  const scopedGroups = (): ScopedCatalogGroup[] =>
+    (plugins.data ?? []).flatMap((p) =>
+      loginGroups(p, accountsOf(p.name), activeNodeId).map((group) => ({
+        plugin: p.name,
+        ...(group.login ? { account: group.login.id } : {}),
+        view: group.view,
+      })),
+    );
+  const resolveChoiceQuery = (query: string) => resolveScopedModelQuery(scopedGroups(), query);
   const accountLabel = (id?: string) => {
     const a = nodeAccounts.find((x) => x.account.id === id);
     return a ? a.account.label || a.account.id : undefined;
@@ -207,9 +325,12 @@ export function HomeView({
   // half-written request with its screenshots should not go with it (lib/draft.ts).
   const kept = useRef(draft.read(DRAFT));
   const [request, setRequest] = useState(kept.current?.text ?? "");
+  const liveRequest = useRef(request);
+  liveRequest.current = request;
   const [title, setTitle] = useState(kept.current?.title ?? "");
   const [draftNote, setDraftNote] = useState<string>();
   const [picked, setPicked] = useState<Lead | undefined>(() => load<Lead | undefined>(LEAD_KEY, undefined, (v) => !!v && typeof v === "object"));
+  const [modelChoices, setModelChoices] = useState<HomeModelChoices<PendingModelHit>>();
   const [worker, setWorker] = useState("");
   // 危险操作怎么处理, for the chat's agent or the run's default worker. Left alone it follows
   // whoever is chosen (a new chat or an auto-picked worker follows the run / default).
@@ -234,6 +355,28 @@ export function HomeView({
   const files = useHeld(setError);
   const sessionRefs = useSessionRefs(setError);
   const ref = useRef<HTMLTextAreaElement>(null);
+  const liveTitle = useRef(title);
+  liveTitle.current = title;
+  const liveFiles = useRef<Held[]>(files.held);
+  liveFiles.current = files.held;
+  const liveRefs = useRef<HeldSessionRef[]>(sessionRefs.held);
+  liveRefs.current = sessionRefs.held;
+  /** The composer's live state, for snapshot-bound clearing after an async send/switch. */
+  const captureCurrent = () => captureDraft(liveRequest.current, liveFiles.current, liveRefs.current);
+  /** Applies a successful submit to what is still in the composer, removing only sent pieces. */
+  const applyRetained = (retained: RetainedDraft<Held, HeldSessionRef>) => {
+    liveRequest.current = retained.text;
+    liveFiles.current = retained.files;
+    liveRefs.current = retained.refs;
+    setRequest(retained.text);
+    if (retained.removedFileKeys.length) files.removeMany(retained.removedFileKeys);
+    if (retained.removedRefs.length) sessionRefs.removeMany(retained.removedRefs);
+    setDraftNote(undefined);
+    if (!retained.text.trim() && retained.files.length === 0) draft.forget(DRAFT);
+    else draft.write(DRAFT, { text: retained.text, title: liveTitle.current, held: retained.files });
+  };
+  const finishSent = (snapshot: DraftSnapshot<Held, HeldSessionRef>) =>
+    applyRetained(retainSubmittedDraft(snapshot, captureCurrent()));
 
   // The files come back once, after `useHeld` exists; the text was restored above.
   useEffect(() => {
@@ -252,14 +395,6 @@ export function HomeView({
     return () => clearTimeout(timer);
   }, [request, title, files.held]);
 
-  /** Sent: the draft is done with. */
-  const sent = () => {
-    draft.forget(DRAFT);
-    setDraftNote(undefined);
-    files.clear();
-    sessionRefs.clear();
-  };
-
   // The delegation level carries over, 全托管 included (docs/tasks/W1.md §7).
   const setPreset = (p: Preset) => {
     setPresetState(p);
@@ -270,10 +405,107 @@ export function HomeView({
     setImportPick(undefined);
     setPicked(lead);
     save(LEAD_KEY, lead);
+    setWorkerReasoning(undefined);
+  };
+  /** Binds candidate hits to the connection/node/login/catalog generation that produced them. */
+  const bindModelCandidates = (hits: readonly ScopedModelHit[]): PendingModelHit[] =>
+    hits.map((hit) => ({
+      ...hit,
+      scope: modelCandidateScope(viewForChoice(hit.plugin, hit.account)),
+    }));
+  /** Confirms a `/model` choice: only this confirmed real ID is remembered and submitted. */
+  const commitChatChoice = (choice: Choice, candidate?: PendingModelHit, source?: string) => {
+    if (source !== undefined && liveRequest.current !== source) {
+      // The draft changed after these candidates were produced: never act on the old choice.
+      setModelChoices(undefined);
+      setError("草稿已修改，原模型候选已失效，请重新输入并选择模型。");
+      return;
+    }
+    const blocked = gateProblem(choice.plugin, currentCatalogRefresh());
+    if (blocked) {
+      setError(blocked);
+      return;
+    }
+    const currentView = viewForChoice(choice.plugin, choice.account);
+    const problem = candidate
+      ? validateModelCandidate(
+          {
+            plugin: candidate.plugin,
+            ...(candidate.account ? { account: candidate.account } : {}),
+            model: candidate.model.id,
+            scope: candidate.scope,
+          },
+          currentView,
+        )
+      : validateSelection(currentView, choice.model, undefined);
+    if (problem) {
+      // Keep the previous saved choice and the draft untouched until the person reselects.
+      setError(problem.reason);
+      return;
+    }
+    rememberConfirmedModel(currentView, choice.model);
+    setChatPick(choice);
+    save(CHAT_MODEL_KEY, choice);
+    setRequest("");
+    setModelChoices(undefined);
+  };
+  /** A candidate click: `/model` saves the confirmed choice; `@` sends with it immediately. */
+  const chooseModelCandidate = async (hit: PendingModelHit) => {
+    if (!modelChoices) {
+      setError("模型候选已失效，请重新输入并确认要使用的模型。");
+      return;
+    }
+    const choice: Choice = {
+      plugin: hit.plugin,
+      model: hit.model.id,
+      ...(hit.account ? { account: hit.account } : {}),
+    };
+    if (modelChoices.leading) {
+      const current = captureScope();
+      const currentView = viewForChoice(choice.plugin, choice.account);
+      const choiceEffort = choice.plugin === chatModel?.plugin ? effort : undefined;
+      const snapshot = captureCurrent();
+      let createdAgent: Agent | undefined;
+      // Confirmation binds the candidate to the exact draft that opened it; editing the draft
+      // or a failed create (including 409) keeps the draft and asks the person to reselect.
+      const outcome = await runHomeLeadingCandidate({
+        choices: modelChoices,
+        draft: liveRequest.current,
+        hit,
+        gateProblem: liveGate(choice.plugin),
+        currentView,
+        ...(choiceEffort !== undefined ? { effort: choiceEffort } : {}),
+        snapshot,
+        readCurrent: captureCurrent,
+        create: async (confirmed, text) => {
+          const result = await createNewChat(confirmed, text, snapshot);
+          if (result.ok) createdAgent = result.agent;
+          return result;
+        },
+      });
+      if (!current()) return setError(submissionScopeChanged);
+      if (outcome.outcome !== "sent") {
+        if (outcome.error) setError(outcome.error);
+        return;
+      }
+      if (outcome.retained) applyRetained(outcome.retained);
+      setModelChoices(undefined);
+      if (createdAgent) {
+        if (onStarted) onStarted({ kind: "session", id: createdAgent.id });
+        else navigate("s", createdAgent.id);
+      }
+      return;
+    }
+    commitChatChoice(choice, hit, modelChoices.source);
   };
 
   const planners = here.filter((a) => a.role === "planner");
-  const offered = (plugins.data ?? []).filter((p) => p.models.length > 0);
+  const offered = accountsLoaded
+    ? (plugins.data ?? []).filter((p) =>
+        loginGroups(p, accountsOf(p.name), activeNodeId).some((group) =>
+          !!group.view && !group.view.stale && !group.view.loginMissing && group.view.models.length > 0))
+    : [];
+
   // The workspace whose sessions are offered: the picked one, or — for Work — the directory
   // the first planner works in, since a run starts there without picking a workspace chip.
   const baseLeadAgent = picked?.kind === "agent" ? planners.find((a) => a.name === picked.name) : planners[0];
@@ -330,63 +562,116 @@ export function HomeView({
   // its own setting, until the person picks one here.
   useEffect(() => setChatPerm(undefined), [chosenSession?.agent.id, chosenImport?.session_id]);
   const sessionUse = chosenSession ? usabilityOf(chosenSession) : undefined;
+  const chosenSessionProblem = validateAgent(chosenSession?.agent);
   // A picked session decides who leads; otherwise the remembered pick when it still exists
   // here, else the first planner, else the first model.
   const allAccounts = nodeAccounts;
+  /** Fill only a legacy choice with no explicit login; a saved login is never swapped. */
+  const savedChoice = (choice: Choice): Choice =>
+    choice.account ? choice : resolveChoiceAccount(choice, allAccounts);
+  const savedChoiceProblem = (choice: Choice, effort?: string): SelectionProblem | undefined => {
+    if (!catalogDataReady) return undefined;
+    const plugin = pluginInfoOf(choice.plugin);
+    if (!plugin) {
+      return {
+        code: "missing-model",
+        reason: `模型「${choice.model}」所属的厂商「${choice.plugin}」已不可用，请重新选择模型。`,
+        model: choice.model,
+      };
+    }
+    const resolved = savedChoice(choice);
+    if (choice.account) {
+      const view = catalogView(plugin, choice.account);
+      if (view?.loginMissing) {
+        return {
+          code: "missing-login",
+          reason: view.problem ?? `已保存的登录「${choice.account}」已不可用，请重新选择账号和模型。`,
+          model: choice.model,
+        };
+      }
+      return validateSelection(view, choice.model, effort);
+    }
+    return validateSelection(viewForChoice(choice.plugin, resolved.account), choice.model, effort);
+  };
+  const savedLeadModel = picked?.kind === "model" ? picked : undefined;
+  const savedLeadChoice = savedLeadModel ? savedChoice(savedLeadModel) : undefined;
+  const savedLeadProblem = savedLeadModel ? savedChoiceProblem(savedLeadModel, effortPick) : undefined;
   const lead: Lead | undefined = chosenSession
     ? { kind: "agent", name: chosenSession.agent.name }
     : picked?.kind === "agent" && planners.some((a) => a.name === picked.name)
       ? picked
-      : picked?.kind === "model" && offered.some((p) => p.name === picked.plugin && p.models.includes(picked.model))
-        ? resolveChoiceAccount(picked, allAccounts)
+      : savedLeadChoice
+        ? { kind: "model", ...savedLeadChoice }
         : planners[0]
           ? { kind: "agent", name: planners[0].name }
-          : offered[0]
-            ? resolveChoiceAccount({ kind: "model" as const, plugin: offered[0].name, model: offered[0].models[0] }, allAccounts)
-            : undefined;
+          : (() => {
+              const first = firstOfferedChoice();
+              return first ? { kind: "model" as const, ...first } : undefined;
+            })();
   const leadAgent = chosenSession?.agent ?? (lead?.kind === "agent" ? planners.find((a) => a.name === lead.name) : undefined);
-  const leadPlugin = leadAgent?.plugin ?? (lead?.kind === "model" ? lead.plugin : undefined);
-  const leadModel = leadAgent?.model ?? (lead?.kind === "model" ? lead.model : undefined);
+  const leadPlugin = chosenImport ? chosenImport.plugin : leadAgent?.plugin ?? (lead?.kind === "model" ? lead.plugin : undefined);
+  const leadModel = chosenImport ? chosenImport.model ?? "" : leadAgent?.model ?? (lead?.kind === "model" ? lead.model : undefined);
   const where = leadAgent?.cwd ?? cwd ?? (chosenImport?.cwd || undefined);
 
   // A session that leads must not also be the default worker. Any other may work or review:
   // a role says how a session was made, not what it may do (docs/AGENT-WORKSPACE.md §2.1).
   const team = here.filter((a) => a.id !== chosenSession?.agent.id && a.id !== leadAgent?.id && (!where || wsKey(a.cwd) === wsKey(where)));
   const workers = team;
-  const reviewerModels = mode === "run" ? reviewCatalog(plugins.data ?? [], nodeAccounts) : [];
+  const reviewerModels = mode === "run"
+    ? reviewCatalog(plugins.data ?? [], nodeAccounts, {
+        vendorError: (plugin) => vendorCatalogBlockReason(plugin.name, plugin.model_revision, catalogRefresh),
+      })
+    : [];
   const reviewerSession = reviewer?.kind === "session" ? team.find((a) => a.id === reviewer.id) : undefined;
   const reviewerModel = reviewEntry(reviewerModels, reviewer);
+  const reviewerProblem = mode === "run" ? reviewProblem(reviewerModels, reviewer) : undefined;
+  const reviewerValid =
+    !reviewer ||
+    !!reviewerSession ||
+    (!!reviewerModel && !reviewerModel.blocked && !reviewerProblem);
   useEffect(() => setReviewer(undefined), [activeNodeId, where]);
   // 自动 (none picked) is a worker on the lead's login and the cheaper sibling of its model, not whoever worked last.
   const chosenWorker = worker ? workers.find((a) => a.name === worker) : undefined;
   // A chat needs only a model: the remembered one if the hub still offers it, else the first.
-  const chatModel: Choice | undefined =
-    chatPick && offered.some((p) => p.name === chatPick.plugin && p.models.includes(chatPick.model))
-      ? resolveChoiceAccount(chatPick, allAccounts)
-      : offered[0]
-        ? resolveChoiceAccount<Choice>({ plugin: offered[0].name, model: offered[0].models[0] }, allAccounts)
-        : undefined;
-  const ready =
-    !busy &&
-    (mode === "chat" && (chosenImport || sessionRefs.held.length > 0) ? true : !!request.trim()) &&
-    (mode === "chat" ? !!chosenSession || !!chosenImport || !!chatModel : (!!lead || !!chosenImport) && !!where) &&
-    (!sessionUse || sessionUse.selectable);
+  const chatSavedResolved = chatPick ? savedChoice(chatPick) : undefined;
+  const defaultChatChoice = firstOfferedChoice();
+  const chatProblem: SelectionProblem | undefined = chatPick
+    ? savedChoiceProblem(chatPick, effortPick)
+    : defaultChatChoice
+      ? validateChoice(defaultChatChoice.plugin, defaultChatChoice.account, defaultChatChoice.model, effortPick)
+      : undefined;
+  const chatModel: Choice | undefined = chatPick
+    ? chatProblem
+      ? undefined
+      : chatSavedResolved
+    : defaultChatChoice;
+  const chatDisplayChoice: Choice | undefined = chatModel ?? (chatPick ? { ...chatSavedResolved! } : undefined);
   // Reasoning levels of the vendor and model picked: the chat's model, or the run's lead.
   // Variant-encoded models (Cursor / Antigravity) list their offered sibling variants in the
   // same model-menu footer as native effort flags, keeping the composer bar to one model chip.
-  const pluginInfoOf = (name?: string) => (name ? plugins.data?.find((p) => p.name === name) : undefined);
-  const activeChoice: Choice | undefined = mode === "chat" ? chatModel : lead?.kind === "model" ? lead : leadAgent?.model ? { plugin: leadAgent.plugin, model: leadAgent.model, account: accountOf(leadAgent) } : undefined;
-  const effortPlugin = pluginInfoOf(mode === "chat" ? chatModel?.plugin : leadPlugin);
-  const effortModel = mode === "chat" ? chatModel?.model : leadModel;
-  const effortWanted = effortPick || (mode === "run" && leadAgent ? effortOf(leadAgent.config) ?? "" : "");
-  const reasoningPool = effortPlugin
-    ? (() => {
-        const own = modelsFor(effortPlugin, activeChoice?.account);
-        return effortModel && own.includes(effortModel) ? own : effortPlugin.models;
-      })()
-    : [];
+  const activeChoice: Choice | undefined = mode === "chat"
+    ? chatDisplayChoice
+    : lead?.kind === "model"
+      ? lead
+      : leadAgent?.model
+        ? { plugin: leadAgent.plugin, model: leadAgent.model, account: accountOf(leadAgent) }
+        : undefined;
+  const effortPlugin = pluginInfoOf(mode === "chat" ? chatDisplayChoice?.plugin : leadPlugin);
+  const effortModel = mode === "chat" ? chatDisplayChoice?.model : leadModel;
+  const effortWanted = !leadEffort.explicit && mode === "run" && leadAgent ? effortOf(leadAgent.config) ?? "" : effortPick;
+  const effortCatalog = activeChoice
+    ? viewForChoice(activeChoice.plugin, activeChoice.account)
+    : effortPlugin
+      ? catalogView(effortPlugin, undefined)
+      : undefined;
+  const reasoningPool = effortCatalog ? effortCatalog.models.map((model) => model.id) : [];
+  const effortModelValid = !effortModel || !!findModel(effortCatalog, effortModel);
   const modelReasoning = modelReasoningOf(
-    chosenSession || chosenImport ? undefined : effortPlugin,
+    chosenSession || chosenImport
+      ? undefined
+      : effortModelValid
+        ? effortCatalog?.reasoning ?? effortPlugin
+        : undefined,
     reasoningPool,
     effortModel,
     effortWanted,
@@ -394,11 +679,202 @@ export function HomeView({
   const effortOn = modelReasoning.kind === "effort" ? modelReasoning.activeEffort : "";
   const effort = effortOn || undefined;
   const reasoningTag = modelReasoning.tag;
+  // A pending effort for an existing planner (not a picked session) is only written when it
+  // differs from the planner's saved effort; validate the value about to be written rather
+  // than the saved one. An existing/imported session keeps its binding.
+  const leadAgentEffortWrite =
+    !chosenSession && !chosenImport && lead?.kind === "agent"
+      ? leadEffortWrite(leadAgent, leadEffort)
+      : undefined;
+  const leadProblem: SelectionProblem | undefined = chosenSession || chosenImport
+    ? undefined
+    : leadAgent
+      ? leadAgentEffortWrite?.writes
+        ? validateSelection(
+            catalogForAgent(
+              pluginInfoOf(leadAgent.plugin),
+              leadAgent,
+              accountOf(leadAgent),
+              nodeAccounts,
+              { accountsLoaded },
+            ),
+            leadAgent.model,
+            leadAgentEffortWrite.wanted,
+          )
+        : validateAgent(leadAgent)
+      : lead?.kind === "model"
+        ? savedLeadModel
+          ? savedLeadProblem
+          : validateChoice(lead.plugin, lead.account, lead.model, effortPick)
+        : undefined;
+  const activeProblem: SelectionProblem | undefined =
+    mode === "chat"
+      ? chosenSession || chosenImport
+        ? undefined
+        : chatProblem
+      : leadProblem;
   const workerPlugin = pluginInfoOf(chosenWorker?.plugin ?? leadPlugin);
-  const workerModel = chosenWorker?.model ?? workerModelFor(workerPlugin?.models ?? [], leadModel ?? "");
-  const workerKey = JSON.stringify([chosenWorker?.id, workerPlugin?.name, workerModel]);
-  const workerOverride = workerReasoning?.key === workerKey ? workerReasoning.choice : undefined;
+  const workerAccount =
+    chosenWorker
+      ? accountOf(chosenWorker)
+      : chosenImport
+        ? chosenImport.account
+        : lead?.kind === "model"
+          ? lead.account
+          : leadAgent
+            ? accountOf(leadAgent)
+            : undefined;
+  const workerCatalog = catalogView(workerPlugin, workerAccount);
+  const workerModel = chosenWorker?.model ?? workerModelFor(workerCatalog?.models.map((model) => model.id) ?? [], leadModel ?? "");
+  const workerKey = workerScopeKey({
+    node: activeNodeId,
+    workspace: where ?? "",
+    session: chosenSession?.agent.id ?? chosenImport?.session_id,
+    workerId: chosenWorker?.id,
+    plugin: workerPlugin?.name,
+    account: workerAccount,
+    leadKind: lead?.kind,
+    leadId: lead?.kind === "model" ? `${lead.plugin}:${lead.account ?? ""}` : leadAgent?.id,
+  });
+  const workerOverride = retainedWorkerChoice(workerReasoning, workerKey);
   const workerSetting = workerOverride ?? { model: workerModel, effort: chosenWorker ? effortOf(chosenWorker.config) ?? "" : "" };
+  useEffect(() => setWorkerReasoning(undefined), [workerKey]);
+  // An imported session leads as its existing binding; the worker derived from it is still a
+  // new executor and must pass the current login/catalog checks (again after the async import).
+  const importedWorkerProblem: SelectionProblem | undefined =
+    mode !== "run" || !chosenImport || !catalogDataReady
+      ? undefined
+      : importedWorkerSelectionProblem({
+          lead: chosenImport,
+          plugins: plugins.data ?? [],
+          accounts: nodeAccounts,
+          node: activeNodeId,
+          chosenWorker,
+          workerOverride,
+        });
+  const workerProblem: SelectionProblem | undefined =
+    mode !== "run" || !catalogDataReady
+      ? undefined
+      : chosenImport
+        ? importedWorkerProblem
+        : !workerPlugin
+          ? undefined
+          : chosenWorker && !workerOverride
+            ? validateAgent(chosenWorker)
+            : !workerSetting.model
+              ? { code: "empty-catalog", reason: "默认执行会话没有可用的模型，请在选项里重新选择执行者或模型。" }
+              : validateSelection(workerCatalog, workerSetting.model, workerSetting.effort);
+  const workerReasoningPlugin = workerCatalog?.reasoning ?? workerPlugin;
+  const modelAt = (plugin?: string, account?: string, model?: string | null): CatalogModel | undefined =>
+    plugin && model ? findModel(viewForChoice(plugin, account), model) : undefined;
+  const leadingChat =
+    mode === "chat" && !chosenSession && !chosenImport && request.trim()
+      ? resolveLeadingModel(request.trim())
+      : undefined;
+  const leadingChatChoice: Choice | undefined =
+    leadingChat?.resolution.kind === "exact"
+      ? {
+          plugin: leadingChat.resolution.plugin,
+          model: leadingChat.resolution.model.id,
+          ...(leadingChat.resolution.account ? { account: leadingChat.resolution.account } : {}),
+        }
+      : undefined;
+  const leadingChatPending = leadingChat?.resolution.kind === "choose";
+  const chatFinalChoice: Choice | undefined = leadingChatChoice ?? (
+    chosenSession
+      ? { plugin: chosenSession.agent.plugin, model: chosenSession.agent.model ?? "", account: accountOf(chosenSession.agent) }
+      : chosenImport
+        ? { plugin: chosenImport.plugin, model: chosenImport.model ?? "", account: chosenImport.account }
+        : chatModel
+  );
+  const workLeadChoice: Choice | undefined = chosenSession
+    ? { plugin: chosenSession.agent.plugin, model: chosenSession.agent.model ?? "", account: accountOf(chosenSession.agent) }
+    : chosenImport
+      ? { plugin: chosenImport.plugin, model: chosenImport.model ?? "", account: chosenImport.account }
+      : lead?.kind === "model"
+        ? { plugin: lead.plugin, model: lead.model, account: lead.account }
+        : leadAgent
+          ? { plugin: leadAgent.plugin, model: leadAgent.model ?? "", account: accountOf(leadAgent) }
+          : undefined;
+  const attachmentChoice = mode === "chat" ? chatFinalChoice : workLeadChoice;
+  const attachmentModel = attachmentChoice
+    ? modelAt(attachmentChoice.plugin, attachmentChoice.account, attachmentChoice.model)
+    : undefined;
+  const attachmentPlugin = attachmentChoice ? pluginInfoOf(attachmentChoice.plugin) : undefined;
+  // Continuing a selected session keeps the capability bound to that session; only a new
+  // session or an explicit switch follows the current catalog's model image limit.
+  const sessionImage = chosenSession ? boundModelImage(chosenSession.agent.config) : undefined;
+  const attachmentImageLimited =
+    !leadingChatPending &&
+    (chosenSession
+      ? sessionImage === false || attachmentPlugin?.capabilities?.attachments?.image === false
+      : attachmentModel?.image === false ||
+        attachmentPlugin?.capabilities?.attachments?.image === false);
+  const attachmentProblem = attachmentImageLimited
+    ? imageRestriction(files.held, {
+        id: attachmentModel?.id ?? attachmentChoice?.model,
+        name: attachmentModel?.name ?? attachmentChoice?.model,
+        image: false,
+      })
+    : undefined;
+  // Vendors whose models a new chat or Work would create or switch to right now. A failed
+  // background re-read blocks only that vendor's new selections, never another vendor.
+  const startVendorPlugins = (): string[] => {
+    if (mode === "run") {
+      return workVendorPlugins({
+        ...(chosenImport ? { importedPlugin: chosenImport.plugin } : {}),
+        ...(lead?.kind === "model" ? { leadModelPlugin: lead.plugin } : {}),
+        ...(leadAgentEffortWrite?.writes && leadAgent ? { plannerWritePlugin: leadAgent.plugin } : {}),
+        workerTemplateChosen: !!chosenWorker,
+        ...(workerPlugin?.name ? { workerPlugin: workerPlugin.name } : {}),
+        workerOverride: !!workerOverride,
+        ...(reviewer?.kind === "model" ? { reviewerModelPlugin: reviewer.plugin } : {}),
+      });
+    }
+    const names: (string | undefined)[] = [];
+    if (!chosenSession && !chosenImport) {
+      names.push(leadingChatChoice?.plugin ?? chatModel?.plugin ?? chatDisplayChoice?.plugin);
+    }
+    return [...new Set(names.filter((name): name is string => !!name))];
+  };
+  const startVendorBlock = (state = currentCatalogRefresh()): string | undefined => {
+    for (const name of startVendorPlugins()) {
+      const reason = vendorCatalogBlockReason(name, pluginInfoOf(name)?.model_revision, state);
+      if (reason) return reason;
+    }
+    return undefined;
+  };
+  const vendorStartBlock = startVendorBlock(catalogRefresh);
+  // New selections (new chat, Work lead/worker/reviewer, `/model`) wait for the current
+  // connection/node's plugin + quota snapshots and matching generations; continuing an
+  // existing chat keeps working from its bound session.
+  const requiresCatalogGate = mode === "chat" ? !chosenSession && !chosenImport : true;
+  const startGate = requiresCatalogGate
+    ? (() => {
+        const generic = gateProblem(undefined, catalogRefresh);
+        if (generic) return { reason: generic };
+        for (const name of startVendorPlugins()) {
+          const reason = gateProblem(name, catalogRefresh);
+          if (reason) return { reason, plugin: name };
+        }
+        return undefined;
+      })()
+    : undefined;
+  const globalStartBlocked = requiresCatalogGate && catalogRefresh.blocked;
+  const catalogStartBlocked = globalStartBlocked || !!startGate;
+  const catalogStartReason = globalStartBlocked
+    ? catalogRefreshBlockReason(catalogRefresh)
+    : startGate?.reason;
+  const ready =
+    !busy &&
+    !catalogStartBlocked &&
+    !activeProblem &&
+    !workerProblem &&
+    reviewerValid &&
+    !attachmentProblem &&
+    (mode === "chat" && (chosenImport || sessionRefs.held.length > 0) ? true : !!request.trim()) &&
+    (mode === "chat" ? !!chosenSession || !!chosenImport || !!chatModel : (!!lead || !!chosenImport) && !!where) &&
+    (!sessionUse || sessionUse.selectable);
   // The choice in force: the person's pick, else the chosen agent's own (a new agent follows).
   const chatPermission: PermissionChoice = chatPerm !== undefined ? chatPerm : chosenSession ? permissionOf(chosenSession.agent) : null;
   const workerPermission: PermissionChoice = workPerm !== undefined ? workPerm : chosenWorker ? permissionOf(chosenWorker) : null;
@@ -408,12 +884,6 @@ export function HomeView({
     setWorkPerm(undefined);
   };
 
-  /** `agent` on `effort`: switched to it first when it asks for another (none means as it is). */
-  async function withEffort(agent: Agent, effort: string | undefined): Promise<Agent> {
-    if (!effort || effortOf(agent.config) === effort) return agent;
-    return api.setModel(agent.id, agent.model, effort);
-  }
-
   useLayoutEffect(() => {
     const el = ref.current;
     if (!el) return;
@@ -422,102 +892,193 @@ export function HomeView({
   }, [request]);
 
   /**
-   * An agent with this role, model and login in `dir`, or a new one (the hub names it: a
-   * person's name, never the model's).
-   *
-   * `reuse` is false for the lead: 新会话 says a new one, so handing back an agent that
-   * already exists — with everything it has said before — is the opposite of what was asked.
-   * To carry a conversation on, pick that session by name under 已有会话. Workers are reused:
-   * one is a template each task clones, not a conversation anyone reads.
+   * A message starting with `@<model>` is a chat on that model, the name taken off the
+   * message: "@demo-a 你好" talks to Demo A, it does not ask another model to recruit it.
+   * Only a unique exact real ID runs immediately (compatibility with ordinary vendor IDs).
+   * Display names, aliases, variant bases and IDs offered by several logins open the candidate
+   * list and wait for the person to pick an exact login and real model ID.
    */
-  async function agentFor(role: "planner" | "worker" | "reviewer", choice: Choice, dir: string, effort?: string, reuse = true, permission?: PermissionChoice): Promise<Agent> {
-    const { plugin, model, account } = choice;
-    // The picked session leads this run: it cannot also be reused as the default worker.
-    const found = reuse && everyone.find((a) => a.id !== chosenSession?.agent.id && a.role === role && a.plugin === plugin && a.model === model && accountOf(a) === account && wsKey(a.cwd) === wsKey(dir));
-    if (found) return withEffort(found, effort);
-    return api.createAgent({
-      plugin,
-      driver: null,
-      model,
-      role,
-      cwd: dir,
-      config: permission === undefined ? configFor(choice, effort) : configWithPermission(configFor(choice, effort), permission),
-      profile: { display_name: null, title: null, avatar: null, avatar_image: null, color: null, persona: null },
-      ...(isRemoteNode ? { node: activeRemote.id } : {}),
-    });
-  }
-
-  /**
-   * A message starting with `@<model>` (a model a login offers) is a chat on that model, the
-   * name taken off the message: "@hy4-preview 你好" talks to Hy4 Preview, it does not ask
-   * another model to recruit it. Cursor's menu names the base model, so a bare base the exact
-   * IDs do not have picks the first variant the CLI offers for it.
-   */
-  function leadingModel(text: string): { choice: Choice; rest: string } | undefined {
+  function resolveLeadingModel(
+    text: string,
+  ): { resolution: ScopedModelQuery; token: string; rest: string } | undefined {
     const m = /^@(\S+)\s*/.exec(text);
     if (!m) return undefined;
-    const wanted = m[1].toLowerCase();
-    const pick = (plugin: string, model: string) => {
-      // The login picked in the composer when it is the same vendor, else the vendor's sole/signed-in login.
-      const account = chatModel?.plugin === plugin ? chatModel.account : defaultAccountFor(plugin, allAccounts);
-      return { choice: { plugin, model, ...(account ? { account } : {}) }, rest: text.slice(m[0].length).trim() };
-    };
-    for (const p of offered) {
-      const model = p.models.find((x) => x.toLowerCase() === wanted);
-      if (model) return pick(p.name, model);
-    }
-    for (const p of offered) {
-      if (!usesVariantReasoning(p)) continue;
-      const model = p.models.find((x) => cursorMode(x).base.toLowerCase() === wanted);
-      if (model) return pick(p.name, model);
-    }
-    return undefined;
+    const token = m[1];
+    const rest = text.slice(m[0].length).trim();
+    // Prefer the login picked in the composer when it is the same vendor.
+    const order = [...(plugins.data ?? [])].sort((a, b) =>
+      Number(b.name === chatDisplayChoice?.plugin) - Number(a.name === chatDisplayChoice?.plugin));
+    const variantPlugins = new Set(order.filter((p) => usesVariantReasoning(p)).map((p) => p.name));
+    const groups: ScopedCatalogGroup[] = order.flatMap((p) => {
+      const logins = loginGroups(p, accountsOf(p.name), activeNodeId);
+      const sorted = [...logins].sort((a, b) =>
+        Number(b.login?.id === chatDisplayChoice?.account) - Number(a.login?.id === chatDisplayChoice?.account));
+      return sorted.map((group) => ({
+        plugin: p.name,
+        ...(group.login ? { account: group.login.id } : {}),
+        view: group.view,
+      }));
+    });
+    const resolution = resolveMentionModelQuery(groups, token, (group, model) =>
+      variantPlugins.has(group.plugin) && cursorMode(model.id).base.toLowerCase() === token.toLowerCase());
+    return { resolution, token, rest };
   }
 
   /** The hub's words, shown as they are. A 409 means the snapshot moved (a session got held):
-   * re-read the candidates so the person can pick another one or start fresh. */
-  function fail(err: unknown) {
-    setError(errorText(err));
-    if (err instanceof ApiError && err.status === 409) sessions.reload();
+   * re-read the candidates so the person can pick another one or start fresh. Never clears a
+   * saved model/choice; a 409 keeps the original selection and asks to reselect. */
+  function fail(err: unknown): string {
+    const status = err instanceof ApiError ? err.status : undefined;
+    const message = selectionActionError(errorText(err), status);
+    setError(message);
+    if (status === 409) {
+      sessions.reload();
+      requestCatalogRefresh();
+    }
+    return message;
+  }
+
+  /** Creates a new chat agent on the confirmed choice and queues its first message. */
+  async function createNewChat(
+    choice: Choice,
+    text: string,
+    snapshot: DraftSnapshot<Held, HeldSessionRef>,
+  ): Promise<{ ok: true; agent: Agent } | { ok: false; error?: string }> {
+    if (busy) return { ok: false };
+    const inScope = captureScope();
+    if (!inScope()) return { ok: false, error: submissionScopeChanged };
+    const current = freshGateSources();
+    const blocked = selectionGateProblem(current, choice.plugin);
+    if (blocked) {
+      setError(blocked);
+      return { ok: false, error: blocked };
+    }
+    const choiceEffort = choice.plugin === chatModel?.plugin ? effort : undefined;
+    const plugin = (current.plugins ?? []).find((p) => p.name === choice.plugin);
+    const accounts = (current.accounts ?? []).filter((a) =>
+      isRemoteNode ? accountNodeId(a) === activeNodeId : !accountNodeId(a),
+    );
+    const currentView = catalogForAgent(
+      plugin,
+      { name: "", plugin: choice.plugin, node: activeNodeId },
+      choice.account,
+      accounts,
+      { accountsLoaded: current.accounts !== undefined },
+    );
+    const selectionProblem = validateSelection(currentView, choice.model, choiceEffort);
+    if (selectionProblem) {
+      setError(`${selectionProblem.reason} 请重新选择模型。`);
+      return { ok: false, error: `${selectionProblem.reason} 请重新选择模型。` };
+    }
+    const chosenMeta = findModel(currentView, choice.model);
+    const chosenInfo = plugin;
+    const limited =
+      chosenMeta?.image === false ||
+      chosenInfo?.capabilities?.attachments?.image === false;
+    const restricted = limited
+      ? imageRestriction(snapshot.files, {
+          id: chosenMeta?.id ?? choice.model,
+          name: chosenMeta?.name ?? choice.model,
+          image: false,
+        })
+      : undefined;
+    if (restricted) {
+      setError(restricted);
+      return { ok: false, error: restricted };
+    }
+    setBusy(true);
+    setError(undefined);
+    try {
+      const body = newChatRequest(choice, text, cwd ?? "", choiceEffort);
+      const agent = await api.createAgent({
+        ...body,
+        config: configWithPermission(body.config, chatPermission),
+        ...(remoteSupportsWorkspaces && chatWorktree && cwd ? { worktree: true } : {}),
+        ...(isRemoteNode ? { node: activeRemote.id } : {}),
+      });
+      if (!inScope()) return { ok: false, error: submissionScopeChanged };
+      // Into the conversation at once; the message shows there while the agent starts.
+      void sendMessage(agent.id, text, {
+        attachments: snapshot.files.map(({ name, mime, data }) => ({ name, mime, data })),
+        sessionRefs: [...snapshot.refs],
+      }).catch(() => {});
+      return { ok: true, agent };
+    } catch (err) {
+      const error = inScope() ? fail(err) : submissionScopeChanged;
+      return { ok: false, error };
+    } finally {
+      setBusy(false);
+    }
   }
 
   /** A chat is a new agent (named by the hub, the conversation titled by the message) and its
    * first message, or a message to a session that already exists. */
   async function startChat() {
+    if (busy) return;
+    const current = captureScope();
+    if (!current()) return setError(submissionScopeChanged);
+    if (attachmentProblem) {
+      setError(attachmentProblem);
+      return;
+    }
     if (!ready) return;
     setBusy(true);
     setError(undefined);
     try {
-      const typed = request.trim();
+      const snapshot = captureCurrent();
+      const typed = liveRequest.current.trim();
       // `/model <query>` switches the chat model right from the composer without sending a turn.
       const slashModel = /^\/model(?:\s+(.*))?$/i.exec(typed);
       if (slashModel) {
-        const q = (slashModel[1] ?? "").trim().toLowerCase();
+        const q = (slashModel[1] ?? "").trim();
         if (!q) {
           setRequest("");
           setModelOpenSignal((n) => n + 1);
           return;
         }
-        const hit = offered
-          .flatMap((p) => p.models.map((m) => ({ plugin: p.name, model: m })))
-          .find((x) => `${x.plugin} ${x.model}`.toLowerCase().includes(q));
-        if (hit) {
-          const account = chatModel?.plugin === hit.plugin ? chatModel.account : defaultAccountFor(hit.plugin, allAccounts);
-          const next: Choice = { ...hit, ...(account ? { account } : {}) };
-          setChatPick(next);
-          save(CHAT_MODEL_KEY, next);
-          setRequest("");
+        const blocked = gateProblem(undefined, currentCatalogRefresh());
+        if (blocked) {
+          setError(blocked);
           return;
         }
-        setError(`找不到匹配「${q}」的模型`);
+        const resolution = resolveChoiceQuery(q);
+        if (resolution.kind === "none") {
+          setError(`找不到匹配「${q}」的模型`);
+          return;
+        }
+        if (resolution.kind === "choose") {
+          // Fuzzy or shared match: show candidates bound to this draft, do not save or switch
+          // until the person confirms one of the listed real IDs.
+          setModelChoices({ query: q, hits: bindModelCandidates(resolution.hits), source: request });
+          return;
+        }
+        commitChatChoice(
+          {
+            plugin: resolution.plugin,
+            model: resolution.model.id,
+            ...(resolution.account ? { account: resolution.account } : {}),
+          },
+          undefined,
+          request,
+        );
         return;
       }
       // An existing session keeps its own model and login: just carry the conversation on.
       // Its permission is the person's to change here too; set it before the message lands.
       if (chosenSession) {
         if (chatPermission !== permissionOf(chosenSession.agent)) await applyPermission(chosenSession.agent, chatPermission);
-        await api.chat(chosenSession.agent.id, chatBody(typed, chosenSession, uploads(), sessionRefs.toInputs()));
-        sent();
+        if (!current()) return setError(submissionScopeChanged);
+        await api.chat(
+          chosenSession.agent.id,
+          chatBody(
+            typed,
+            chosenSession,
+            snapshot.files.map(({ name, mime, data }) => ({ name, mime, data })),
+            snapshot.refs.map((r) => ({ agent: r.agentId, mode: r.mode })),
+          ),
+        );
+        if (!current()) return setError(submissionScopeChanged);
+        finishSent(snapshot);
         if (onStarted) onStarted({ kind: "session", id: chosenSession.agent.id });
         else navigate("s", chosenSession.agent.id);
         return;
@@ -530,32 +1091,72 @@ export function HomeView({
           account: chosenImport.account,
           permission: chatPermission ?? undefined,
         });
-        if (typed || uploads().length > 0 || sessionRefs.held.length > 0) {
-          void sendMessage(agent.id, typed, { attachments: uploads(), sessionRefs: sessionRefs.held }).catch(() => {});
+        if (!current()) return setError(submissionScopeChanged);
+        if (typed || snapshot.files.length > 0 || snapshot.refs.length > 0) {
+          void sendMessage(agent.id, typed, {
+            attachments: snapshot.files.map(({ name, mime, data }) => ({ name, mime, data })),
+            sessionRefs: [...snapshot.refs],
+          }).catch(() => {});
         }
         setImportPick(undefined);
-        sent();
+        finishSent(snapshot);
         if (onStarted) onStarted({ kind: "session", id: agent.id });
         else navigate("s", agent.id);
         return;
       }
       if (!chatModel) return;
-      const lead = leadingModel(typed);
+      const leading = resolveLeadingModel(typed);
+      if (leading?.resolution.kind === "choose") {
+        // Alias, display name, shared description or multiple logins: never guess. Show the
+        // confirmed candidates and wait for the person to pick an exact login and real ID.
+        setModelChoices({
+          query: `@${leading.token}`,
+          hits: bindModelCandidates(leading.resolution.hits),
+          source: request,
+          leading: { rest: leading.rest },
+        });
+        return;
+      }
+      const lead =
+        leading?.resolution.kind === "exact"
+          ? {
+              choice: {
+                plugin: leading.resolution.plugin,
+                model: leading.resolution.model.id,
+                ...(leading.resolution.account ? { account: leading.resolution.account } : {}),
+              } as Choice,
+              rest: leading.rest,
+            }
+          : undefined;
       const choice = lead?.choice ?? chatModel;
-      const text = lead?.rest || typed;
-      const body = newChatRequest(choice, text, cwd ?? "", lead && lead.choice.plugin !== chatModel.plugin ? undefined : effort);
-      const agent = await api.createAgent({
-        ...body,
-        config: configWithPermission(body.config, chatPermission),
-        ...(remoteSupportsWorkspaces && chatWorktree && cwd ? { worktree: true } : {}),
-        ...(isRemoteNode ? { node: activeRemote.id } : {}),
-      });
-      // Into the conversation at once; the message shows there while the agent starts.
-      void sendMessage(agent.id, text, { attachments: uploads(), sessionRefs: sessionRefs.held }).catch(() => {});
-      sent();
-      if (onStarted) onStarted({ kind: "session", id: agent.id });
-      else navigate("s", agent.id);
+      if (lead) {
+        const leadGate = gateProblem(lead.choice.plugin, currentCatalogRefresh());
+        if (leadGate) {
+          setError(leadGate);
+          return;
+        }
+        const leadChoiceProblem = validateChoice(
+          lead.choice.plugin,
+          lead.choice.account,
+          lead.choice.model,
+          lead.choice.plugin === chatModel.plugin ? effort : undefined,
+        );
+        if (leadChoiceProblem) {
+          setError(`${leadChoiceProblem.reason} 请重新选择模型或推理档位。`);
+          return;
+        }
+      }
+      const created = await createNewChat(choice, lead?.rest || typed, snapshot);
+      if (!current()) return setError(submissionScopeChanged);
+      if (!created.ok) {
+        if (created.error) setError(created.error);
+        return;
+      }
+      finishSent(snapshot);
+      if (onStarted) onStarted({ kind: "session", id: created.agent.id });
+      else navigate("s", created.agent.id);
     } catch (err) {
+      if (!current()) return setError(submissionScopeChanged);
       fail(err);
     } finally {
       setBusy(false);
@@ -564,86 +1165,152 @@ export function HomeView({
 
   async function submit() {
     if (mode === "chat") return startChat();
-    if (!ready || (!lead && !chosenImport) || !where) return;
-    if (reviewer && !reviewerSession && (!reviewerModel || reviewerModel.blocked)) {
-      setError("默认审核人已不可用，请在「选项」中重新选择模型或会话。");
+    const current = captureScope();
+    if (!current()) return setError(submissionScopeChanged);
+    if (attachmentProblem) {
+      setError(attachmentProblem);
       return;
     }
+    if (!where || (!lead && !chosenImport)) return;
+    // New selections wait for the current connection/node's plugin, quota and source state
+    // and matching generations — checked again below after an async import returns.
+    const preSources = freshGateSources();
+    const preflight = workSubmitPreflight({
+      sources: preSources,
+      plugins: startVendorPlugins(),
+      ...(chosenImport
+        ? { importedLead: { plugin: chosenImport.plugin, model: chosenImport.model, account: chosenImport.account } }
+        : {}),
+      ...(chosenWorker ? { chosenWorker } : {}),
+      ...(workerOverride ? { workerOverride } : {}),
+      node: activeNodeId,
+    });
+    if (!preflight.ok) {
+      setError(preflight.error ?? "模型目录尚未就绪，请稍后重试。");
+      return;
+    }
+    if (!ready) return;
+    if (reviewerProblem || (reviewer && !reviewerSession && (!reviewerModel || reviewerModel.blocked))) {
+      setError(`${reviewerProblem?.reason ?? "默认审核人已不可用"} 请在「选项」中重新选择模型或会话。`);
+      return;
+    }
+    if (activeProblem) {
+      setError(`${(activeProblem as SelectionProblem).reason} 请先重新选择模型。`);
+      return;
+    }
+    if (workerProblem) {
+      setError(`${(workerProblem as SelectionProblem).reason} 请在「选项」中重新选择执行者或模型。`);
+      return;
+    }
+    const snapshot = captureCurrent();
     setBusy(true);
     setError(undefined);
     try {
-      const importedLead = chosenImport
-        ? await api.importSession({
+      const leadInput: SubmitLead | undefined = chosenImport
+        ? {
+            kind: "imported",
             plugin: chosenImport.plugin,
-            session_id: chosenImport.session_id,
-            cwd: where,
-            account: chosenImport.account,
-          })
-        : undefined;
-      if (importedLead) setImportPick(undefined);
-      const leadChoice: Choice = importedLead
-        ? { plugin: importedLead.plugin, model: importedLead.model ?? "", account: accountOf(importedLead) }
-        : lead!.kind === "model"
-          ? lead!
-          : { plugin: leadPlugin!, model: leadModel!, account: leadAgent && accountOf(leadAgent) };
-      // A picked session leads as it is, with its conversation; otherwise the lead's effort applies.
-      const planner = importedLead ?? (chosenSession ? chosenSession.agent : leadAgent ? await withEffort(leadAgent, effort) : await agentFor("planner", leadChoice, where, effort, false));
-      const models = plugins.data?.find((p) => p.name === planner.plugin)?.models ?? [];
-      // Workers run on the lead's login, on the cheaper sibling of its model.
-      const workerChoice: Choice = { plugin: planner.plugin, model: workerModelFor(models, planner.model ?? leadModel ?? models[0] ?? ""), account: accountOf(planner) };
-      const workerTemplate = chosenWorker ?? (await agentFor("worker", workerChoice, where, undefined, true, workerPermission));
-      const reasoningWorker = workerOverride
-        ? reasoningWorkerRequest(workerTemplate, where, workerOverride, pluginInfoOf(workerTemplate.plugin))
-        : undefined;
-      const workerAgent = reasoningWorker
-        ? await api.createAgent({
-            ...reasoningWorker,
-            config: configWithPermission(reasoningWorker.config, workerPermission),
-            ...(isRemoteNode ? { node: activeRemote.id } : {}),
-          })
-        : workerTemplate;
-      // A worker that already existed keeps its own permission until changed here: set it
-      // before the run starts, so the first task already follows the choice.
-      if (workerPermission !== permissionOf(workerAgent)) await applyPermission(workerAgent, workerPermission);
-      const reviewAgent = reviewer?.kind === "model"
-        ? await agentFor("reviewer", reviewer, where, reviewer.effort, false)
-        : reviewerSession;
-      const run = await api.createRun({
-        request: request.trim(),
-        title: title.trim() || null,
-        planner: planner.id,
-        ...runSessionFields(chosenSession),
-        worker: workerAgent.id,
-        escalate: escalate || null,
-        reviewer: reviewAgent?.id ?? null,
-        auto_approve: false,
-        max_parallel: maxParallel ? Number(maxParallel) : null,
-        max_attempts: null,
-        team: null,
-        attachments: uploads(),
-        policy: {
-          ...presetPolicy(preset),
-          continuation: continuation ? { max_attempts: continuationAttempts, interval_seconds: continuationInterval, stuck_minutes: null } : null,
-          budget: {
-            max_usd: maxUsd ? Number(maxUsd) : null,
-            max_minutes: maxMinutes ? Number(maxMinutes) : null,
-            max_tokens: maxTokens ? Math.round(Number(maxTokens) * 1000) : null,
-          },
-        },
+            import: () =>
+              api.importSession({
+                plugin: chosenImport.plugin,
+                session_id: chosenImport.session_id,
+                cwd: where,
+                account: chosenImport.account,
+              }),
+          }
+        : chosenSession
+          ? { kind: "session", agent: chosenSession.agent }
+          : leadAgent
+            ? { kind: "existing", agent: leadAgent, effort: leadEffort }
+            : lead?.kind === "model"
+              ? {
+                  kind: "model",
+                  choice: {
+                    plugin: lead.plugin,
+                    model: lead.model,
+                    ...(lead.account ? { account: lead.account } : {}),
+                  },
+                  ...(effort ? { effort } : {}),
+                }
+              : undefined;
+      if (!leadInput) return;
+      const reviewerInput: SubmitReviewer | undefined =
+        reviewer?.kind === "model"
+          ? {
+              kind: "model",
+              choice: {
+                plugin: reviewer.plugin,
+                model: reviewer.model,
+                ...(reviewer.account ? { account: reviewer.account } : {}),
+              },
+              ...(reviewer.effort !== undefined ? { effort: reviewer.effort } : {}),
+            }
+          : reviewer?.kind === "session"
+            ? { kind: "session", ...(reviewerSession ? { agent: reviewerSession } : {}) }
+            : undefined;
+      const outcome = await submitWorkSequence({
+        where,
+        node: activeNodeId,
+        readSources: freshGateSources,
+        pluginChecks: () => startVendorPlugins(),
+        lead: leadInput,
+        ...(chosenWorker ? { chosenWorker } : {}),
+        ...(workerOverride ? { workerOverride } : {}),
+        workerPermission,
+        ...(reviewerInput ? { reviewer: reviewerInput } : {}),
+        findReuse: ({ choice, dir, excludeId }) =>
+          everyone.find(
+            (a) =>
+              a.id !== excludeId &&
+              a.role === "worker" &&
+              a.plugin === choice.plugin &&
+              a.model === choice.model &&
+              accountOf(a) === choice.account &&
+              wsKey(a.cwd) === wsKey(dir),
+          ),
+        createAgent: (req) => api.createAgent(req),
+        setModel: (id, model, wanted) => api.setModel(id, model, wanted),
+        applyPermission: (agent, perm) => applyPermission(agent, perm),
+        createRun: ({ planner: plannerAgent, worker: workerAgent, reviewer: reviewAgent }) =>
+          api.createRun({
+            request: snapshot.text.trim(),
+            title: title.trim() || null,
+            planner: plannerAgent.id,
+            ...runSessionFields(chosenSession),
+            worker: workerAgent.id,
+            escalate: escalate || null,
+            reviewer: reviewAgent?.id ?? null,
+            auto_approve: false,
+            max_parallel: maxParallel ? Number(maxParallel) : null,
+            max_attempts: null,
+            team: null,
+            attachments: snapshot.files.map(({ name, mime, data }) => ({ name, mime, data })),
+            policy: {
+              ...presetPolicy(preset),
+              continuation: continuation ? { max_attempts: continuationAttempts, interval_seconds: continuationInterval, stuck_minutes: null } : null,
+              budget: {
+                max_usd: maxUsd ? Number(maxUsd) : null,
+                max_minutes: maxMinutes ? Number(maxMinutes) : null,
+                max_tokens: maxTokens ? Math.round(Number(maxTokens) * 1000) : null,
+              },
+            },
+          }),
       });
-      sent();
-      if (onStarted) onStarted({ kind: "run", id: run.id });
-      else navigate("runs", run.id);
+      if (!current()) return setError(submissionScopeChanged);
+      if (!outcome.ok) {
+        setError(outcome.error);
+        return;
+      }
+      if (chosenImport) setImportPick(undefined);
+      applyRetained(retainSubmittedDraft(snapshot, captureCurrent()));
+      if (onStarted) onStarted({ kind: "run", id: outcome.run.id });
+      else navigate("runs", outcome.run.id);
     } catch (err) {
+      if (!current()) return setError(submissionScopeChanged);
       fail(err);
     } finally {
       setBusy(false);
     }
-  }
-
-  /** The held files as the hub takes them. */
-  function uploads() {
-    return files.held.map(({ name, mime, data }) => ({ name, mime, data }));
   }
 
   function onKey(e: KeyboardEvent<HTMLTextAreaElement>) {
@@ -811,32 +1478,68 @@ export function HomeView({
     const grouped = offered.flatMap((p: PluginInfo): MenuItem[] => {
       const logins = accountsOf(p.name);
       const label = vendorLabel(p.name, p);
-      const groups = logins.length > 1
-        ? logins.map((a) => ({ account: a.account.id, title: `${label} · ${a.account.label || a.account.id}` }))
-        : [{ account: logins[0]?.account.id, title: label }];
-      return groups.flatMap(({ account, title }): MenuItem[] => [
-        { kind: "header", key: `h-${p.name}-${account ?? ""}`, label: title },
-        ...reasoningModels(p, modelsFor(p, account), modelsFor(p, account).find((m) => isOn({ plugin: p.name, model: m, ...(account ? { account } : {}) }))).map((m): MenuItem => {
-          const choice: Choice = { plugin: p.name, model: m, ...(account ? { account } : {}) };
-          const display = modelDisplay(p.name, m, nodeAccounts, account);
-          const fkey = favoriteKey(p.name, m, account);
-          const starred = favorites.has(fkey);
-          const item: MenuItem = {
+      const groups = loginGroups(p, logins, activeNodeId).map((group) => ({
+        account: group.login?.id,
+        title: logins.length > 1
+          ? `${label} · ${group.login?.label || group.login?.id}`
+          : label,
+        view: group.view,
+      }));
+      return groups.flatMap(({ account, title, view }): MenuItem[] => {
+        const header: MenuItem = { kind: "header", key: `h-${p.name}-${account ?? ""}`, label: title };
+        const refreshError = vendorCatalogBlockReason(p.name, p.model_revision, catalogRefresh);
+        const reason = refreshError ?? view.problem ?? (view.stale ? "模型目录与账号数据版本不一致，正在重新读取" : undefined);
+        if (!view || reason || view.loginMissing) {
+          return [header, {
             kind: "item",
-            key: `${p.name}/${account ?? ""}/${m}`,
-            label: usesVariantReasoning(p) ? prettyModel(cursorMode(m).base) : display.label,
-            sub: m,
-            searchText: [label, display.description].filter(Boolean).join(" "),
-            icon: <VendorMark plugin={p} size={14} />,
-            on: isOn(choice),
-            starred,
-            onToggleStar: () => toggleFavorite(fkey),
-            onPick: () => onPick(choice),
-          };
-          if (starred) favItems.push({ ...item, key: `fav/${item.key}` });
-          return item;
-        }),
-      ]);
+            key: `unavailable-${p.name}-${account ?? ""}`,
+            label: reason ?? "模型目录不可用",
+            sub: "请刷新或重新选择账号",
+            disabled: true,
+            onPick: () => undefined,
+          }];
+        }
+        if (!view.models.length) {
+          return [header, {
+            kind: "item",
+            key: `empty-${p.name}-${account ?? ""}`,
+            label: view.known ? "没有可用模型" : "尚未确认模型列表",
+            sub: view.known ? "该登录已确认没有可用模型" : "暂未取得该登录的模型报告",
+            disabled: true,
+            onPick: () => undefined,
+          }];
+        }
+        const selected = view.models.find((model) =>
+          isOn({ plugin: p.name, model: model.id, ...(account ? { account } : {}) }))?.id;
+        const ordered = reasoningModels(view.reasoning, view.models.map((model) => model.id), selected);
+        return [
+          header,
+          ...ordered.map((m): MenuItem => {
+            const choice: Choice = { plugin: p.name, model: m, ...(account ? { account } : {}) };
+            const meta = findModel(view, m);
+            const display = modelDisplay(p.name, m, nodeAccounts, account);
+            const fkey = favoriteKey(p.name, m, account);
+            const starred = favorites.has(fkey);
+            const item: MenuItem = {
+              kind: "item",
+              key: `${p.name}/${account ?? ""}/${m}`,
+              label: usesVariantReasoning(view.reasoning) ? prettyModel(cursorMode(m).base) : meta?.name ?? display.label,
+              sub: meta ? modelSubText(meta) : m,
+              searchText: [label, meta ? modelSearchText(meta) : display.description].filter(Boolean).join(" "),
+              icon: <VendorMark plugin={p} size={14} />,
+              on: isOn(choice),
+              starred,
+              onToggleStar: () => toggleFavorite(fkey),
+              onPick: () => {
+                rememberConfirmedModel(view, m);
+                onPick(choice);
+              },
+            };
+            if (starred) favItems.push({ ...item, key: `fav/${item.key}` });
+            return item;
+          }),
+        ];
+      });
     });
     return favItems.length > 0 ? [{ kind: "header", key: "h-fav", label: "常用模型" }, ...favItems, ...grouped] : grouped;
   };
@@ -967,6 +1670,7 @@ export function HomeView({
   const pickVariant = (model: string) => {
     if (!activeChoice) return;
     const next = { ...activeChoice, model };
+    rememberConfirmedModel(viewForChoice(next.plugin, next.account), next.model);
     if (mode === "chat") {
       setChatPick(next);
       save(CHAT_MODEL_KEY, next);
@@ -994,7 +1698,7 @@ export function HomeView({
       <>
         <span className="menu-footer-label">{t("home.effort")}</span>
         <div className="effort-pills">
-          <button type="button" className={`effort-pill ${!effortOn ? "on" : ""}`} onClick={() => setEffort("")}>
+          <button type="button" className={`effort-pill ${!effortWanted ? "on" : ""}`} onClick={() => setEffort("")}>
             {t("home.effortDefault")}
           </button>
           {modelReasoning.levels.map((l) => (
@@ -1011,10 +1715,16 @@ export function HomeView({
       </>
     ) : undefined;
   /** "Claude Opus 5.5", plus the login when the vendor has more than one. */
+  const choiceModelName = (c: Choice): string => {
+    const p = pluginInfoOf(c.plugin);
+    if (p && usesVariantReasoning(p)) return prettyModel(cursorMode(c.model).base);
+    const meta = findModel(viewForChoice(c.plugin, c.account), c.model);
+    return meta?.name ?? modelDisplay(c.plugin, c.model, nodeAccounts, c.account).label;
+  };
   const choiceLabel = (c: Choice) => {
     const p = pluginInfoOf(c.plugin);
     const login = accountsOf(c.plugin).length > 1 ? accountLabel(c.account) ?? t("home.defaultLogin") : undefined;
-    const label = usesVariantReasoning(p) ? prettyModel(cursorMode(c.model).base) : modelDisplay(c.plugin, c.model, nodeAccounts, c.account).label;
+    const label = choiceModelName(c);
     return `${vendorLabel(c.plugin, p)} ${label}${login ? ` · ${login}` : ""}`;
   };
   /**
@@ -1024,9 +1734,8 @@ export function HomeView({
    * The whole name stays in the chip's tooltip.
    */
   const chipLabel = (c: Choice) => {
-    const p = pluginInfoOf(c.plugin);
     const login = accountsOf(c.plugin).length > 1 ? accountLabel(c.account) ?? t("home.defaultLogin") : undefined;
-    const label = usesVariantReasoning(p) ? prettyModel(cursorMode(c.model).base) : modelDisplay(c.plugin, c.model, nodeAccounts, c.account).label;
+    const label = choiceModelName(c);
     return `${shortModelLabel(label)}${login ? ` · ${login}` : ""}`;
   };
 
@@ -1036,6 +1745,12 @@ export function HomeView({
     ...(mode === "chat" ? sessionMentionsFor(agents.data ?? [], sessionRefs.add) : []),
     ...mentionsFor(cwd ? here.filter((a) => !a.config || !(a.config as Record<string, unknown>).spawned_by_agent) : [], offered),
   ]);
+  const selectionHint = activeProblem?.code === "unsupported-effort" ? (
+    <>
+      {activeProblem.reason}{" "}
+      <button type="button" className="link" onClick={() => setEffort("")}>清除档位</button>
+    </>
+  ) : activeProblem?.reason;
   const missing =
     !agents.data || !plugins.data
       ? undefined
@@ -1043,13 +1758,23 @@ export function HomeView({
         ? `节点「${activeRemote.name}」当前离线，请在该机器上运行 crossagents node run`
         : sessionUse && !sessionUse.selectable && sessionUse.reason
           ? t(sessionUse.reason.key, sessionUse.reason.vars)
-          : !chosenSession && !chosenImport && !offered.length
-            ? isRemoteNode
-              ? `节点「${activeRemote.name}」上没有检测到可用的 CLI 模型`
-              : t("home.noModels")
-            : mode === "run" && !where
-              ? t("home.needWorkspace")
-              : undefined;
+          : attachmentProblem
+          ? attachmentProblem
+          : selectionHint
+            ? selectionHint
+            : mode === "run" && reviewerProblem
+              ? `${reviewerProblem.reason} 请在「选项」中重新选择审核模型。`
+              : mode === "run" && workerProblem
+                ? `${workerProblem.reason} 请在「选项」中重新选择执行者或模型。`
+                : catalogStartBlocked
+                  ? catalogStartReason
+                  : !chosenSession && !chosenImport && !offered.length
+                    ? isRemoteNode
+                      ? `节点「${activeRemote.name}」上没有检测到可用的 CLI 模型`
+                      : t("home.noModels")
+                    : mode === "run" && !where
+                      ? t("home.needWorkspace")
+                      : undefined;
 
   return (
     <div className={`page ${compact ? "home-compact-page" : ""}`}>
@@ -1090,6 +1815,26 @@ export function HomeView({
         >
           {sessionRefs.dragOver && <div className="composer-drop-hint">松手引用该会话（只读上下文）</div>}
           {mention.menu}
+          {modelChoices && (
+            <div className="model-choices" role="group" aria-label="选择要切换的模型">
+              <span className="small muted">「{modelChoices.query}」需要确认模型，请选择明确的登录与真实模型 ID：</span>
+              {modelChoices.hits.map((hit) => (
+                <button
+                  key={`${hit.plugin}/${hit.account ?? ""}/${hit.model.id}`}
+                  type="button"
+                  className="chip"
+                  title={`${hit.model.id} · ${hit.plugin}`}
+                  onClick={() => void chooseModelCandidate(hit)}
+                >
+                  {hit.model.name} · {hit.model.id} · {vendorLabel(hit.plugin, pluginInfoOf(hit.plugin))}
+                  {hit.account ? ` · ${accountLabel(hit.account) ?? hit.account}` : ""}
+                </button>
+              ))}
+              <button type="button" className="ghost small" onClick={() => setModelChoices(undefined)}>
+                取消
+              </button>
+            </div>
+          )}
           <HeldSessionRefs refs={sessionRefs.held} onRemove={sessionRefs.remove} onCycleMode={sessionRefs.cycleMode} />
           <HeldFiles files={files.held} onRemove={files.remove} />
           {draftNote && <div className="small dim">{draftNote}</div>}
@@ -1099,7 +1844,10 @@ export function HomeView({
             rows={3}
             value={request}
             onChange={(e) => {
-              setRequest(e.target.value);
+              const next = e.target.value;
+              setRequest(next);
+              // Editing the draft invalidates candidates that were produced for the old text.
+              setModelChoices((choices) => homeChoicesForDraft(choices, next));
               mention.sync();
             }}
             onClick={mention.sync}
@@ -1196,14 +1944,15 @@ export function HomeView({
                   up
                 />
               )}
-              {mode === "chat" && !chosenSession && !chosenImport && chatModel && (
+              {mode === "chat" && !chosenSession && !chosenImport && chatDisplayChoice && (
                 <ChipMenu
                   className="chip-model"
-                  icon={<VendorMark plugin={chatModel.plugin} size={14} />}
-                  label={reasoningTag ? `${chipLabel(chatModel)} · ${reasoningTag}` : chipLabel(chatModel)}
-                  title={`${t("home.model")} · ${choiceLabel(chatModel)}${reasoningTag ? ` · ${reasoningTag}` : ""}（Ctrl+Shift+M）`}
+                  icon={<VendorMark plugin={chatDisplayChoice.plugin} size={14} />}
+                  label={`${chipLabel(chatDisplayChoice)}${reasoningTag ? ` · ${reasoningTag}` : ""}${chatProblem ? " · 需重选" : ""}`}
+                  title={`${t("home.model")} · ${choiceLabel(chatDisplayChoice)}${reasoningTag ? ` · ${reasoningTag}` : ""}${chatProblem ? ` · ${chatProblem.reason}` : ""}（Ctrl+Shift+M）`}
                   items={chatItems}
                   searchable
+                  searchPlaceholder="搜索模型名称、别名或 ID…"
                   footer={effortFooter}
                   openSignal={modelOpenSignal}
                   up
@@ -1213,10 +1962,19 @@ export function HomeView({
                 <ChipMenu
                   className="chip-model"
                   icon={leadAgent ? <Avatar agent={leadAgent} size={16} /> : <VendorMark plugin={leadPlugin!} size={14} />}
-                  label={leadAgent ? displayName(leadAgent) : lead.kind === "model" ? (reasoningTag ? `${chipLabel(lead)} · ${reasoningTag}` : chipLabel(lead)) : ""}
-                  title={leadAgent ? t("home.lead") : lead.kind === "model" ? `${t("home.lead")} · ${choiceLabel(lead)}${reasoningTag ? ` · ${reasoningTag}` : ""}（Ctrl+Shift+M）` : t("home.lead")}
+                  label={leadAgent
+                    ? `${displayName(leadAgent)}${leadProblem ? " · 需重选" : ""}`
+                    : lead.kind === "model"
+                      ? `${chipLabel(lead)}${reasoningTag ? ` · ${reasoningTag}` : ""}${leadProblem ? " · 需重选" : ""}`
+                      : ""}
+                  title={leadAgent
+                    ? `${t("home.lead")}${leadProblem ? ` · ${leadProblem.reason}` : ""}`
+                    : lead.kind === "model"
+                      ? `${t("home.lead")} · ${choiceLabel(lead)}${reasoningTag ? ` · ${reasoningTag}` : ""}${leadProblem ? ` · ${leadProblem.reason}` : ""}（Ctrl+Shift+M）`
+                      : t("home.lead")}
                   items={leadItems}
                   searchable
+                  searchPlaceholder="搜索模型名称、别名或 ID…"
                   footer={effortFooter}
                   openSignal={modelOpenSignal}
                   up
@@ -1251,6 +2009,53 @@ export function HomeView({
           </div>
         </div>
 
+        {chosenSession && chosenSessionProblem && !error && (
+          <div className="small dim" role="status">
+            {chosenSessionProblem.reason} 继续使用该会话时沿用原绑定；如需更换请在会话内重新选择模型。
+          </div>
+        )}
+        {(catalogRefresh.pending ||
+          (catalogRefresh.blocked && !catalogRefresh.vendorStatus.confirmed && !catalogRefresh.vendorStatus.error && catalogRefresh.phase !== "failed")) && (
+          <div className="small dim" role="status">
+            {catalogRefresh.pending ? "模型目录刷新中，请稍候…" : catalogRefreshBlockReason(catalogRefresh)}
+          </div>
+        )}
+        {(catalogRefresh.phase === "failed" ||
+          (!catalogRefresh.vendorStatus.confirmed && !!catalogRefresh.vendorStatus.error)) && (
+          <div className="home-note small danger" role="alert">
+            {catalogRefreshBlockReason(catalogRefresh)}{" "}
+            <button
+              type="button"
+              className="ghost small"
+              onClick={() => void requestCatalogRefresh({ ready: waitForSourceRefresh })}
+            >
+              重试刷新模型目录
+            </button>
+          </div>
+        )}
+        {startGate?.reason &&
+          selectionGateHasReadProblem(startGate.reason) &&
+          catalogRefresh.phase !== "failed" &&
+          catalogRefresh.vendorStatus.confirmed && (
+            <div className="home-note small danger" role="alert">
+              {startGate.reason}{" "}
+              <button
+                type="button"
+                className="ghost small"
+                onClick={() => void requestCatalogRefresh({ ready: waitForSourceRefresh })}
+              >
+                重试刷新模型目录
+              </button>
+            </div>
+          )}
+        {vendorStartBlock && !catalogRefresh.pending && catalogRefresh.phase !== "failed" && (
+          <div className="home-note small danger" role="alert">
+            {vendorStartBlock}{" "}
+            <button type="button" className="ghost small" onClick={() => void retryVendorCatalog()}>
+              重新同步官方源
+            </button>
+          </div>
+        )}
         {/* The line under the box keeps its place in both modes: turning Chat into Work must
             not move the greeting above it. */}
         <div className="home-note">
@@ -1283,7 +2088,7 @@ export function HomeView({
                 label={t("home.permission")}
                 value={chatPermission}
                 onChange={setChatPerm}
-                bypassOnlyReason={bypassOnlyReasonOf(pluginInfoOf(chosenImport?.plugin ?? chosenSession?.agent.plugin ?? chatModel?.plugin))}
+                bypassOnlyReason={bypassOnlyReasonOf(pluginInfoOf(chosenImport?.plugin ?? chosenSession?.agent.plugin ?? chatDisplayChoice?.plugin))}
               />
             </Field>
             {remoteSupportsWorkspaces && cwd && !chosenSession && !chosenImport && (
@@ -1326,7 +2131,15 @@ export function HomeView({
                     bypassOnlyReason={bypassOnlyReasonOf(workerPlugin)}
                   />
                 </div>
-                <div className="reasoning-picks"><ReasoningPicks plugin={workerPlugin} model={workerSetting.model} effort={workerSetting.effort} onChange={(model, effort) => setWorkerReasoning({ key: workerKey, choice: { model, effort } })} /></div>
+                <div className="reasoning-picks">
+                  <ReasoningPicks
+                    plugin={workerReasoningPlugin}
+                    model={workerSetting.model}
+                    effort={workerSetting.effort}
+                    onChange={(model, effort) => setWorkerReasoning({ key: workerKey, choice: { model, effort } })}
+                  />
+                  {workerProblem && <span className="small danger" role="alert">{workerProblem.reason}</span>}
+                </div>
               </Field>
               <Field label={t("home.escalate")}>
                 <AgentSelect agents={workers} value={escalate} onChange={setEscalate} empty={t("home.notUsed")} />
