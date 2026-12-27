@@ -6,13 +6,22 @@ export const TAURI_UPDATE_PUBKEY =
 function die(message) { throw new Error(message); }
 
 export function verifyManifest(bytes, signature) {
-  const pub = Buffer.from(TAURI_UPDATE_PUBKEY,"base64").toString().trim().split(/\r?\n/)[1];
+  verifyMinisign(bytes, signature, TAURI_UPDATE_PUBKEY);
+}
+
+// Rehearsals supply an in-memory test key. Release callers stay pinned above.
+export function verifyMinisign(bytes, signature, expectedPubkeyB64) {
+  const pub = Buffer.from(expectedPubkeyB64,"base64").toString().trim().split(/\r?\n/)[1];
   const raw = Buffer.from(pub,"base64");
+  if (raw.length !== 42 || raw.subarray(0,2).toString() !== "Ed") die("Invalid public key");
   const key = createPublicKey({
     key: Buffer.concat([Buffer.from("302a300506032b6570032100","hex"),raw.subarray(10)]),
     format:"der", type:"spki",
   });
-  const [,line,comment,global] = signature.trim().split(/\r?\n/);
+  const [header,line,comment,global] = signature.trim().split(/\r?\n/);
+  if (!header.startsWith("untrusted comment:") || !line || !comment || !global ||
+      Buffer.from(line,"base64").toString("base64") !== line ||
+      Buffer.from(global,"base64").toString("base64") !== global) die("Invalid release signature");
   const packet = Buffer.from(line,"base64");
   const sig = packet.subarray(10);
   if (packet.subarray(0,2).toString() !== "ED" || !packet.subarray(2,10).equals(raw.subarray(2,10))
