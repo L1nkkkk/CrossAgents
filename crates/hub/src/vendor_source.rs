@@ -2,7 +2,7 @@
 //! Ed25519 signatures and per-file SHA-256 digests, install/uninstall plugin overlays and
 //! external vendor adapters into `<home>/plugins/<name>/`, and hot-reload the hub.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
@@ -13,18 +13,26 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use chrono::{DateTime, Utc};
 use crossagents_api_types::{
-    SaveVendorSourceRequest, VendorCatalogEntry, VendorCatalogKind, VendorSourceInfo,
-    VendorSourcesResponse,
+    SaveVendorSourceRequest, VendorCatalogEntry, VendorCatalogKind, VendorInstallation,
+    VendorRelease, VendorSourceInfo, VendorSourcesResponse, VendorSwitchAction,
+    VendorSwitchOutcome, VendorSwitchStatus,
 };
 use crossagents_core::{CoreError, EventBus, EventKind};
 use crossagents_plugins::PluginRegistry;
 use ed25519_compact::{PublicKey, Signature};
 use reqwest::Url;
+use semver::Version;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use uuid::Uuid;
 
 use crate::accounts::Accounts;
 use crate::plugin_trust::PluginTrust;
+
+pub(crate) mod official;
+use official::{OfficialStore, Proof, SwitchState, Target};
+
+type SwitchResult = (Vec<String>, Vec<String>, Option<VendorSwitchOutcome>);
 
 pub const OFFICIAL_SOURCE_ID: &str = "official";
 pub const OFFICIAL_SOURCE_NAME: &str = "CrossAgents 官方厂商源";
@@ -35,12 +43,12 @@ pub const OFFICIAL_SOURCE_MIRRORS: &[&str] =
 
 /// Built-in CrossAgents official Minisign Ed25519 public key (key id `ED01753B7DF863F8`,
 /// matching the Tauri updater signing key).
-pub const OFFICIAL_VENDOR_PUBKEY: &str =
-    "RWT4Y/h9O3UB7QI8iRiW3+gG79nTGhc1lgd0q27QA9r9h/ggum0/RgKO";
+pub const OFFICIAL_VENDOR_PUBKEY: &str = "RWT4Y/h9O3UB7QI8iRiW3+gG79nTGhc1lgd0q27QA9r9h/ggum0/RgKO";
 
 const SOURCES_FILE: &str = "vendor-sources.json";
 const CACHE_FILE: &str = "vendor-source-cache.json";
 const SOURCE_MARKER_FILE: &str = ".crossagents-source.json";
+const MAX_SOURCE_MARKER_BYTES: usize = 8192;
 const FETCH_TIMEOUT: Duration = Duration::from_secs(25);
 const MAX_INDEX_BYTES: usize = 2 * 1024 * 1024;
 const MAX_FILE_BYTES: usize = 16 * 1024 * 1024;
@@ -81,6 +89,13 @@ impl SourceConfig {
             enabled: true,
             official: true,
         }
+    }
+
+    fn same_catalog_config(&self, other: &Self) -> bool {
+        self.enabled == other.enabled
+            && self.url == other.url
+            && self.mirrors == other.mirrors
+            && self.public_key == other.public_key
     }
 }
 
@@ -128,15 +143,44 @@ pub struct VendorIndexFile {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct CachedSource {
     #[serde(default)]
-    fetched_from: Option<String>,
-    #[serde(default)]
     synced_at: Option<DateTime<Utc>>,
-    #[serde(default)]
-    signature_verified: bool,
     #[serde(default)]
     last_error: Option<String>,
     #[serde(default)]
     vendors: Vec<VendorIndexEntry>,
+    // Disk cache is display-only. Even a previously signed catalog can be replaced or
+    // rolled back on disk, and an unsigned catalog has no signature to recheck.
+    #[serde(skip)]
+    current: Option<SyncedCatalog>,
+}
+
+#[derive(Debug, Clone)]
+struct SyncedCatalog {
+    sync_id: Uuid,
+    fetched_from: Url,
+    signature_verified: bool,
+    proof: Option<std::sync::Arc<Proof>>,
+}
+
+/// An entry and download origin captured by preflight. Pass it to
+/// `VendorSources::with_current_install` before making a staged install live.
+pub(crate) struct VendorInstallPlan {
+    source_id: String,
+    sync_id: Uuid,
+    base_url: Url,
+    entry: VendorIndexEntry,
+    signature_verified: bool,
+    proof: Option<std::sync::Arc<Proof>>,
+}
+
+impl VendorInstallPlan {
+    pub(crate) fn entry(&self) -> &VendorIndexEntry {
+        &self.entry
+    }
+
+    pub(crate) fn base_url(&self) -> &Url {
+        &self.base_url
+    }
 }
 
 /// Metadata written alongside an installed vendor directory (`<home>/plugins/<name>/.crossagents-source.json`).
@@ -146,12 +190,72 @@ pub struct InstalledSourceMarker {
     pub version: String,
     pub installed_at: DateTime<Utc>,
     pub signature_verified: bool,
+    #[serde(default)]
+    fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    install_id: Option<Uuid>,
 }
 
 #[derive(Default)]
 struct State {
     sources: Vec<SourceConfig>,
     cache: BTreeMap<String, CachedSource>,
+    sync_attempts: BTreeMap<String, Uuid>,
+}
+
+impl State {
+    fn source(&self, id: &str) -> Result<&SourceConfig, CoreError> {
+        self.sources
+            .iter()
+            .find(|src| src.id == id)
+            .ok_or_else(|| CoreError::NotFound {
+                kind: "vendor source",
+                id: id.to_owned(),
+            })
+    }
+
+    fn invalidate(&mut self, id: &str) {
+        self.sync_attempts.remove(id);
+        if let Some(cached) = self.cache.get_mut(id) {
+            cached.current = None;
+            cached.last_error = None;
+        }
+    }
+
+    fn begin_sync(&mut self, id: &str, sync_id: Uuid) {
+        self.invalidate(id);
+        self.sync_attempts.insert(id.to_owned(), sync_id);
+    }
+
+    fn finish_sync(
+        &mut self,
+        id: &str,
+        sync_id: Uuid,
+        outcome: Result<(Url, VendorIndex, Option<std::sync::Arc<Proof>>)>,
+    ) -> bool {
+        if self.sync_attempts.get(id) != Some(&sync_id) {
+            return false;
+        }
+        self.sync_attempts.remove(id);
+        let cached = self.cache.entry(id.to_owned()).or_default();
+        match outcome {
+            Ok((fetched_from, index, proof)) => {
+                *cached = CachedSource {
+                    synced_at: Some(Utc::now()),
+                    vendors: index.vendors,
+                    current: Some(SyncedCatalog {
+                        sync_id,
+                        fetched_from,
+                        signature_verified: proof.is_some(),
+                        proof,
+                    }),
+                    last_error: None,
+                };
+            }
+            Err(err) => cached.last_error = Some(format!("{err:#}")),
+        }
+        true
+    }
 }
 
 /// Manages external vendor sources, signed index sync, verified installs and hot-reloading.
@@ -168,7 +272,11 @@ impl VendorSources {
         Self {
             home,
             client: build_http_client(),
-            state: Mutex::new(State { sources, cache }),
+            state: Mutex::new(State {
+                sources,
+                cache,
+                ..State::default()
+            }),
         }
     }
 
@@ -181,22 +289,61 @@ impl VendorSources {
             client: build_http_client(),
             state: Mutex::new(State {
                 sources,
-                cache: BTreeMap::new(),
+                ..State::default()
             }),
         };
         let _ = me.save_sources(&me.state.lock().unwrap().sources);
         me
     }
 
+    pub(crate) fn official_store(&self) -> OfficialStore {
+        #[cfg(test)]
+        if let Some(key) = self
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .sources
+            .iter()
+            .find(|src| src.official && src.id == OFFICIAL_SOURCE_ID)
+            .and_then(|src| src.public_key.clone())
+        {
+            return OfficialStore::with_key(self.home.clone(), key);
+        }
+        OfficialStore::new(self.home.clone())
+    }
+
     /// Lists all configured sources and cached catalog entries combined with local install/trust
     /// state.
     pub fn snapshot(&self, trust: &PluginTrust) -> VendorSourcesResponse {
+        let _mutation = trust.lock_mutations();
+        self.snapshot_locked(trust)
+    }
+
+    fn snapshot_locked(&self, trust: &PluginTrust) -> VendorSourcesResponse {
         let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        let installed = scan_installed_markers(&self.home.join("plugins"));
+        let codex_efforts = self.official_status(&state, trust);
+        let installed: BTreeMap<_, _> = scan_installed_markers(&self.home.join("plugins"))
+            .into_iter()
+            .map(|(name, marker)| {
+                let token = self.legacy_target(&name, Some(&marker.source_id), trust);
+                let dir = VendorInstallation {
+                    name: name.clone(),
+                    source_id: marker.source_id,
+                    version: marker.version,
+                    uninstall_blocked_reason: token.as_ref().err().map(ToString::to_string),
+                    uninstall_token: token.ok().flatten(),
+                };
+                (name, dir)
+            })
+            .collect();
         let mut sources = Vec::with_capacity(state.sources.len());
         let mut entries = Vec::new();
         for src in &state.sources {
             let cached = state.cache.get(&src.id);
+            let current = current_catalog(src, cached);
+            let signature_verified = current
+                .as_ref()
+                .is_ok_and(|catalog| catalog.signature_verified);
             sources.push(VendorSourceInfo {
                 id: src.id.clone(),
                 name: src.name.clone(),
@@ -209,7 +356,7 @@ impl VendorSources {
                     .is_some_and(|k| !k.trim().is_empty()),
                 enabled: src.enabled,
                 last_synced_at: cached.and_then(|c| c.synced_at),
-                signature_verified: cached.is_some_and(|c| c.signature_verified),
+                signature_verified,
                 last_error: cached.and_then(|c| c.last_error.clone()),
             });
             if !src.enabled {
@@ -218,8 +365,16 @@ impl VendorSources {
             if let Some(cached) = cached {
                 for item in &cached.vendors {
                     let marker = installed.get(&item.name);
-                    let installed_version = marker.map(|m| m.version.clone());
-                    let installed_source_id = marker.map(|m| m.source_id.clone());
+                    let managed = is_official_codex(&src.id, &item.name);
+                    let (installed_version, installed_source_id) = match &codex_efforts.current {
+                        VendorRelease::Official { version } if item.name == official::NAME => {
+                            (Some(version.clone()), Some(OFFICIAL_SOURCE_ID.to_owned()))
+                        }
+                        _ => (
+                            marker.map(|m| m.version.clone()),
+                            marker.map(|m| m.source_id.clone()),
+                        ),
+                    };
                     let update_available = installed_version
                         .as_deref()
                         .is_some_and(|cur| cur != item.version);
@@ -234,21 +389,54 @@ impl VendorSources {
                         description: item.description.clone(),
                         kind: item.kind,
                         min_hub_version: item.min_hub_version.clone(),
+                        blocked_reason: if managed {
+                            codex_efforts.blocked_reason.clone()
+                        } else {
+                            match &current {
+                                Err(reason) => Some(reason.clone()),
+                                Ok(catalog) => self
+                                    .check_entry(&src.id, item, catalog)
+                                    .err()
+                                    .or_else(|| match marker {
+                                        Some(dir) if dir.source_id == src.id => {
+                                            dir.uninstall_blocked_reason.clone()
+                                        }
+                                        Some(_) => Some(format!(
+                                            "plugin {:?} belongs to another vendor source",
+                                            item.name
+                                        )),
+                                        None => self
+                                            .legacy_target(&item.name, Some(&src.id), trust)
+                                            .err()
+                                            .map(|e| e.to_string()),
+                                    }),
+                            }
+                        },
                         installed_version,
                         installed_source_id,
-                        update_available,
+                        update_available: if managed {
+                            codex_efforts.install_token.is_some()
+                                && matches!(codex_efforts.current, VendorRelease::Official { .. })
+                        } else {
+                            update_available
+                        },
                         is_builtin: crossagents_plugins::builtin::config(&item.name).is_some(),
-                        signature_verified: cached.signature_verified,
+                        signature_verified,
                         trust: trust.info(&item.name),
                     });
                 }
             }
         }
-        VendorSourcesResponse { sources, entries }
+        VendorSourcesResponse {
+            sources,
+            entries,
+            installed: Some(installed.into_values().collect()),
+            codex_efforts: Some(codex_efforts),
+            operation: None,
+        }
     }
 
-    /// Adds or updates a custom vendor source. The built-in official source's `url` and
-    /// `public_key` stay pinned, though its `enabled` flag and `mirrors` may be adjusted.
+    /// Adds or updates a custom vendor source, or enables/disables the built-in source.
     pub fn save_source(
         &self,
         req: SaveVendorSourceRequest,
@@ -271,17 +459,17 @@ impl VendorSources {
             .map(|k| k.trim().to_owned())
             .filter(|k| !k.is_empty());
         if let Some(pk) = &public_key {
-            parse_minisign_pubkey(pk)
-                .map_err(|err| CoreError::Conflict(format!("invalid minisign public key: {err}")))?;
+            parse_minisign_pubkey(pk).map_err(|err| {
+                CoreError::Conflict(format!("invalid minisign public key: {err}"))
+            })?;
         }
         {
             let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some(existing) = state.sources.iter_mut().find(|s| s.id == id) {
+            let mut sources = state.sources.clone();
+            let changed = if let Some(existing) = sources.iter_mut().find(|s| s.id == id) {
+                let previous = existing.clone();
                 if existing.official {
                     existing.enabled = req.enabled;
-                    if !req.mirrors.is_empty() {
-                        existing.mirrors = req.mirrors;
-                    }
                 } else {
                     existing.name = name;
                     existing.url = req.url.trim().to_owned();
@@ -289,9 +477,10 @@ impl VendorSources {
                     existing.public_key = public_key;
                     existing.enabled = req.enabled;
                 }
+                !existing.same_catalog_config(&previous)
             } else {
-                state.sources.push(SourceConfig {
-                    id,
+                sources.push(SourceConfig {
+                    id: id.clone(),
                     name,
                     url: req.url.trim().to_owned(),
                     mirrors: req.mirrors,
@@ -299,8 +488,13 @@ impl VendorSources {
                     enabled: req.enabled,
                     official: false,
                 });
+                true
+            };
+            self.save_sources(&sources)?;
+            state.sources = sources;
+            if changed {
+                state.invalidate(&id);
             }
-            self.save_sources(&state.sources)?;
         }
         Ok(self.snapshot(trust))
     }
@@ -323,9 +517,12 @@ impl VendorSources {
                 "the built-in official vendor source cannot be removed; disable it instead".into(),
             ));
         }
-        state.sources.remove(pos);
+        let mut sources = state.sources.clone();
+        sources.remove(pos);
+        self.save_sources(&sources)?;
+        state.sources = sources;
+        state.invalidate(id);
         state.cache.remove(id);
-        self.save_sources(&state.sources)?;
         let _ = self.save_cache(&state.cache);
         drop(state);
         Ok(self.snapshot(trust))
@@ -338,15 +535,14 @@ impl VendorSources {
         source_id: Option<&str>,
         trust: &PluginTrust,
     ) -> Result<VendorSourcesResponse, CoreError> {
+        let sync_id = Uuid::new_v4();
         let targets: Vec<SourceConfig> = {
-            let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some(id) = source_id {
-                let Some(src) = state.sources.iter().find(|s| s.id == id) else {
-                    return Err(CoreError::NotFound {
-                        kind: "vendor source",
-                        id: id.to_owned(),
-                    });
-                };
+            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let targets: Vec<_> = if let Some(id) = source_id {
+                let src = state.source(id)?;
+                if !src.enabled {
+                    return Err(CoreError::Conflict(disabled_reason(src)));
+                }
                 vec![src.clone()]
             } else {
                 state
@@ -355,121 +551,290 @@ impl VendorSources {
                     .filter(|s| s.enabled)
                     .cloned()
                     .collect()
+            };
+            for src in &targets {
+                state.begin_sync(&src.id, sync_id);
             }
+            targets
         };
 
         for src in targets {
             let outcome = self.fetch_source_index(&src).await;
             let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            match outcome {
-                Ok((fetched_from, index, signature_verified)) => {
-                    state.cache.insert(
-                        src.id.clone(),
-                        CachedSource {
-                            fetched_from: Some(fetched_from),
-                            synced_at: Some(Utc::now()),
-                            signature_verified,
-                            last_error: None,
-                            vendors: index.vendors,
-                        },
-                    );
-                }
-                Err(err) => {
-                    let entry = state.cache.entry(src.id.clone()).or_default();
-                    entry.last_error = Some(err.to_string());
-                }
+            if state.finish_sync(&src.id, sync_id, outcome) {
+                let _ = self.save_cache(&state.cache);
             }
-            let _ = self.save_cache(&state.cache);
         }
 
         Ok(self.snapshot(trust))
     }
 
-    /// Downloads every file of `name` from `source_id`, verifies SHA-256 against the cached
-    /// (and signature-verified) index, installs into `<home>/plugins/<name>/`, updates trust,
-    /// and hot-reloads `registry` and `accounts`.
+    /// Captures an installable entry and the current sync identity before any downloads.
+    pub(crate) fn prepare_install(
+        &self,
+        source_id: &str,
+        name: &str,
+    ) -> Result<VendorInstallPlan, CoreError> {
+        if crossagents_core::validate_slug(name).is_err() {
+            return Err(CoreError::Conflict(format!("invalid vendor name {name:?}")));
+        }
+        let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let src = state.source(source_id)?;
+        let cached = state.cache.get(source_id);
+        let current = current_catalog(src, cached).map_err(CoreError::Conflict)?;
+        let entry = cached
+            .and_then(|cached| cached.vendors.iter().find(|vendor| vendor.name == name))
+            .ok_or_else(|| CoreError::NotFound {
+                kind: "vendor",
+                id: name.to_owned(),
+            })?;
+        self.check_entry(source_id, entry, current)
+            .map_err(CoreError::Conflict)?;
+        Ok(VendorInstallPlan {
+            source_id: source_id.to_owned(),
+            sync_id: current.sync_id,
+            base_url: current.fetched_from.clone(),
+            entry: entry.clone(),
+            signature_verified: current.signature_verified,
+            proof: current.proof.clone(),
+        })
+    }
+
+    /// Validates the plan and runs the synchronous switch under the source-state lock.
+    /// Source edits, syncs and other vendor switches cannot interleave with it.
+    pub(crate) fn with_current_install<T>(
+        &self,
+        plan: &VendorInstallPlan,
+        switch: impl FnOnce() -> Result<T, CoreError>,
+    ) -> Result<T, CoreError> {
+        let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let src = state.source(&plan.source_id)?;
+        let current =
+            current_catalog(src, state.cache.get(&plan.source_id)).map_err(CoreError::Conflict)?;
+        if plan.sync_id != current.sync_id {
+            return Err(CoreError::Conflict(format!(
+                "vendor source {:?} changed since install preflight; retry the install",
+                plan.source_id
+            )));
+        }
+        self.check_entry(&plan.source_id, &plan.entry, current)
+            .map_err(CoreError::Conflict)?;
+        switch()
+    }
+
+    fn check_entry(
+        &self,
+        source_id: &str,
+        entry: &VendorIndexEntry,
+        catalog: &SyncedCatalog,
+    ) -> Result<(), String> {
+        check_hub_version(entry.min_hub_version.as_deref(), crate::VERSION)?;
+        let name = &entry.name;
+        if is_official_codex(source_id, name) {
+            if !catalog.signature_verified {
+                return Err("official Codex overlay requires a verified official signature".into());
+            }
+            return official::check_entry(entry)
+                .map(|_| ())
+                .map_err(|err| err.to_string());
+        }
+        if entry.version.len() > MAX_SOURCE_MARKER_BYTES {
+            return Err(format!(
+                "vendor {name:?} version exceeds the {MAX_SOURCE_MARKER_BYTES}-byte source marker limit"
+            ));
+        }
+        if !catalog.signature_verified {
+            if crossagents_plugins::builtin::config(name).is_some() {
+                return Err(format!(
+                    "overriding built-in vendor {name:?} requires a verified index signature"
+                ));
+            }
+            match fs::symlink_metadata(self.home.join("plugins").join(name)) {
+                Ok(_) => {
+                    return Err(format!(
+                        "vendor {name:?} is already installed; replacing it requires a verified index signature"
+                    ));
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    return Err(format!("cannot check the installed vendor {name:?}: {err}"));
+                }
+            }
+        }
+        if entry.files.is_empty() {
+            return Err(format!("vendor {name:?} declares no files to install"));
+        }
+        if entry.files.len() > MAX_FILES_PER_VENDOR {
+            return Err(format!(
+                "vendor {name:?} exceeds the {MAX_FILES_PER_VENDOR}-file limit"
+            ));
+        }
+        if !entry.files.iter().any(|f| f.path == "plugin.toml") {
+            return Err(format!("vendor {name:?} is missing plugin.toml"));
+        }
+        Ok(())
+    }
+
+    fn official_local(&self, trust: &PluginTrust) -> Result<SwitchState> {
+        trust.check_official_slot()?;
+        let local = trust.official.read()?;
+        if let Some(active) = &local.active {
+            trust.official.verify(active)?;
+        }
+        ensure!(
+            trust.codex_is_current(local.active.as_ref()),
+            "active Codex configuration differs from disk; refresh plugins"
+        );
+        Ok(local)
+    }
+
+    fn official_status(&self, state: &State, trust: &PluginTrust) -> VendorSwitchStatus {
+        let source = state.source(OFFICIAL_SOURCE_ID);
+        let cached = state.cache.get(OFFICIAL_SOURCE_ID);
+        let entry =
+            cached.and_then(|cache| cache.vendors.iter().find(|v| v.name == official::NAME));
+        let local = self.official_local(trust);
+        let install = || -> Result<String> {
+            let local = local.as_ref().map_err(|err| anyhow!("{err:#}"))?;
+            let source = source
+                .as_ref()
+                .map_err(|_| anyhow!("official vendor source is unavailable"))?;
+            let catalog = current_catalog(source, cached).map_err(anyhow::Error::msg)?;
+            let entry = entry.context("official vendor source offers no Codex efforts package")?;
+            self.check_entry(OFFICIAL_SOURCE_ID, entry, catalog)
+                .map_err(anyhow::Error::msg)?;
+            trust.official.check_candidate(local, entry)?;
+            Ok(install_token(local, catalog.sync_id))
+        };
+        let rollback = || -> Result<VendorRelease> {
+            let local = local.as_ref().map_err(|err| anyhow!("{err:#}"))?;
+            let target = local
+                .previous
+                .as_ref()
+                .context("no previous Codex release is available")?;
+            if let Target::Official(release) = target {
+                trust.official.verify(release)?;
+            }
+            Ok(target.public())
+        };
+        let install = install();
+        let rollback = rollback();
+        VendorSwitchStatus {
+            current: trust.codex_release(),
+            candidate_version: entry.map(|entry| entry.version.clone()),
+            revision: local.ok().map(|local| local.token()),
+            blocked_reason: install.as_ref().err().map(|err| format!("{err:#}")),
+            install_token: install.ok(),
+            rollback_blocked_reason: rollback.as_ref().err().map(|err| format!("{err:#}")),
+            rollback_target: rollback.ok(),
+        }
+    }
+
+    /// Generic vendor installs retain their approval path and may only replace files from
+    /// the same source that still match the manifest and file tree installed by the Hub.
+    fn legacy_target(
+        &self,
+        name: &str,
+        source: Option<&str>,
+        trust: &PluginTrust,
+    ) -> Result<Option<String>, CoreError> {
+        if name.eq_ignore_ascii_case(official::NAME)
+            && trust
+                .official
+                .read()
+                .map_err(official::conflict)?
+                .active
+                .is_some()
+        {
+            return Err(official::conflict(
+                "the official Codex overlay is managed separately",
+            ));
+        }
+        let root = self.home.join("plugins");
+        if official::present(&root).map_err(storage)? {
+            official::directory(&root).map_err(official::conflict)?;
+        }
+        let target = root.join(name);
+        if !official::present(&target).map_err(storage)? {
+            return Ok(None);
+        }
+        official::directory(&target).map_err(official::conflict)?;
+        let marker =
+            official::read_regular(&target.join(SOURCE_MARKER_FILE), MAX_SOURCE_MARKER_BYTES)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<InstalledSourceMarker>(&bytes).ok())
+                .ok_or_else(|| {
+                    official::conflict(format!("plugin {name:?} is not managed by a vendor source"))
+                })?;
+        if source.is_some_and(|source| source != marker.source_id) {
+            return Err(official::conflict(format!(
+                "plugin {name:?} belongs to another vendor source"
+            )));
+        }
+        let fingerprint = crate::plugin_trust::hash_dir_except(&target, Some(SOURCE_MARKER_FILE))
+            .map_err(official::conflict)?;
+        // Approval establishes permission to run the current tree. Only the
+        // fingerprint recorded on installation establishes whether it was edited.
+        if marker.fingerprint.as_deref() != Some(fingerprint.as_str()) {
+            return Err(official::conflict(format!(
+                "plugin {name:?} has local changes or no recorded install fingerprint"
+            )));
+        }
+        crate::plugin_trust::hash_dir(&target)
+            .map(Some)
+            .map_err(official::conflict)
+    }
+
+    /// Downloads and verifies the package, installs it, updates trust and hot-reloads.
     pub async fn install(
         &self,
         source_id: &str,
         name: &str,
+        expected_token: Option<&str>,
         trust: &PluginTrust,
         registry: &PluginRegistry,
         accounts: &Accounts,
         bus: &EventBus,
     ) -> Result<VendorSourcesResponse, CoreError> {
-        if crossagents_core::validate_slug(name).is_err() {
-            return Err(CoreError::Conflict(format!("invalid vendor name {name:?}")));
-        }
-        let (src, base_url, signature_verified, entry) = {
-            let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            let src = state
-                .sources
-                .iter()
-                .find(|s| s.id == source_id)
-                .cloned()
-                .ok_or_else(|| CoreError::NotFound {
-                    kind: "vendor source",
-                    id: source_id.to_owned(),
-                })?;
-            let cached = state.cache.get(source_id).ok_or_else(|| {
-                CoreError::Conflict(format!(
-                    "vendor source {source_id:?} has not been synced yet"
-                ))
-            })?;
-            let entry = cached
-                .vendors
-                .iter()
-                .find(|v| v.name == name)
-                .cloned()
-                .ok_or_else(|| CoreError::NotFound {
-                    kind: "vendor",
-                    id: name.to_owned(),
-                })?;
-            let base_url = cached
-                .fetched_from
-                .clone()
-                .unwrap_or_else(|| src.url.clone());
-            (src, base_url, cached.signature_verified, entry)
+        let plan = self.prepare_install(source_id, name)?;
+        let entry = plan.entry();
+        let managed = is_official_codex(source_id, name);
+        let (local, legacy) = {
+            let _mutation = trust.lock_mutations();
+            if managed {
+                let local = self.official_local(trust).map_err(official::conflict)?;
+                trust
+                    .official
+                    .check_candidate(&local, entry)
+                    .map_err(official::conflict)?;
+                if expected_token != Some(install_token(&local, plan.sync_id).as_str()) {
+                    return Err(official::conflict(
+                        "stale or missing Codex install token; refresh the catalog",
+                    ));
+                }
+                (Some(local), None)
+            } else {
+                (None, self.legacy_target(name, Some(source_id), trust)?)
+            }
         };
 
-        if src.public_key.is_some() && !signature_verified {
-            return Err(CoreError::Conflict(format!(
-                "refusing to install {name:?} from {source_id:?}: index signature is not verified"
-            )));
-        }
-        if entry.files.is_empty() {
-            return Err(CoreError::Conflict(format!(
-                "vendor {name:?} declares no files to install"
-            )));
-        }
-        if entry.files.len() > MAX_FILES_PER_VENDOR {
-            return Err(CoreError::Conflict(format!(
-                "vendor {name:?} exceeds the {MAX_FILES_PER_VENDOR}-file limit"
-            )));
-        }
-        if !entry.files.iter().any(|f| f.path == "plugin.toml") {
-            return Err(CoreError::Conflict(format!(
-                "vendor {name:?} is missing plugin.toml"
-            )));
-        }
-
-        let base = Url::parse(&base_url)
-            .map_err(|err| CoreError::Conflict(format!("invalid source URL {base_url:?}: {err}")))?;
-
-        // Stage into a temporary directory under `<home>/plugins/.staging-*` so the final move
-        // stays on the same filesystem.
+        // Keep staged directories outside the discovery root, on the same filesystem.
         let plugins_root = self.home.join("plugins");
-        fs::create_dir_all(&plugins_root).map_err(storage)?;
-        let stage_dir = plugins_root.join(format!(".staging-{name}-{}", uuid::Uuid::new_v4()));
-        fs::create_dir_all(&stage_dir).map_err(storage)?;
+        let stage = tempfile::Builder::new()
+            .prefix(".vendor-stage-")
+            .tempdir_in(&self.home)
+            .map_err(storage)?;
+        let stage_dir = stage.path();
 
         let stage_result: Result<(), CoreError> = async {
             let mut total_bytes = 0usize;
             for file in &entry.files {
                 let rel = sanitize_relative_path(&file.path)?;
                 let want_hash = normalize_sha256(&file.sha256)?;
-                let file_url = resolve_file_url(&base, &file.url)?;
-                let bytes = self.download_bytes(&file_url, MAX_FILE_BYTES).await?;
+                let file_url = resolve_file_url(plan.base_url(), &file.url)?;
+                let bytes = self
+                    .download_bytes(&file_url, MAX_FILE_BYTES, managed)
+                    .await?;
                 total_bytes = total_bytes.saturating_add(bytes.len());
                 if total_bytes > MAX_TOTAL_BYTES {
                     return Err(CoreError::Conflict(format!(
@@ -491,9 +856,13 @@ impl VendorSources {
                 fs::write(&dest, &bytes).map_err(storage)?;
             }
 
-            // Validate plugin.toml parses cleanly and its name matches the catalog entry before
-            // touching the live directory.
-            let (parsed_name, _, _) = crossagents_plugins::manifest::load_manifest_in(&stage_dir)
+            if managed {
+                crossagents_plugins::manifest::load_data_overlay_in(stage_dir, name).map_err(
+                    |err| CoreError::Conflict(format!("invalid official Codex overlay: {err}")),
+                )?;
+                return Ok(());
+            }
+            let (parsed_name, _, _) = crossagents_plugins::manifest::load_manifest_in(stage_dir)
                 .map_err(|err| CoreError::Conflict(format!("invalid plugin.toml: {err}")))?;
             if parsed_name != name {
                 return Err(CoreError::Conflict(format!(
@@ -502,55 +871,181 @@ impl VendorSources {
             }
 
             let marker = InstalledSourceMarker {
-                source_id: src.id.clone(),
+                source_id: source_id.to_owned(),
                 version: entry.version.clone(),
                 installed_at: Utc::now(),
-                signature_verified,
+                signature_verified: plan.signature_verified,
+                fingerprint: Some(crate::plugin_trust::hash_dir(stage_dir).map_err(storage)?),
+                install_id: Some(Uuid::new_v4()),
             };
             let marker_bytes = serde_json::to_vec_pretty(&marker).map_err(storage)?;
+            if marker_bytes.len() > MAX_SOURCE_MARKER_BYTES {
+                return Err(official::conflict(format!(
+                    "vendor {name:?} source marker exceeds {MAX_SOURCE_MARKER_BYTES} bytes"
+                )));
+            }
             fs::write(stage_dir.join(SOURCE_MARKER_FILE), marker_bytes).map_err(storage)?;
             Ok(())
         }
         .await;
 
-        if let Err(err) = stage_result {
-            let _ = fs::remove_dir_all(&stage_dir);
-            return Err(err);
-        }
+        stage_result?;
 
-        let target = plugins_root.join(name);
-        if let Err(err) = swap_dir(&stage_dir, &target) {
-            let _ = fs::remove_dir_all(&stage_dir);
-            return Err(err);
-        }
+        let (changed, warnings, result) = {
+            let _mutation = trust.lock_mutations();
+            let (changed, warnings, operation) = self.with_current_install(&plan, || {
+                if let Some(local) = local {
+                    let live = self.official_local(trust).map_err(official::conflict)?;
+                    if live != local {
+                        return Err(official::conflict(
+                            "active Codex release changed during download",
+                        ));
+                    }
+                    trust
+                        .official
+                        .check_candidate(&live, entry)
+                        .map_err(official::conflict)?;
+                    let proof = plan
+                        .proof
+                        .as_deref()
+                        .ok_or_else(|| official::conflict("missing official signature proof"))?;
+                    let prepared = trust
+                        .official
+                        .store(&live, stage_dir, entry, proof)
+                        .map_err(storage)?;
+                    let next = SwitchState {
+                        active: Some(prepared.release.clone()),
+                        previous: Some(
+                            live.active
+                                .clone()
+                                .map_or(Target::BuiltIn, Target::Official),
+                        ),
+                        high_water: Some(prepared.release.clone()),
+                        revision: Uuid::new_v4(),
+                    };
+                    let result = self.commit_official(
+                        trust,
+                        registry,
+                        accounts,
+                        &live,
+                        next,
+                        VendorSwitchAction::Install,
+                    )?;
+                    prepared.keep();
+                    return Ok(result);
+                }
+                if self.legacy_target(name, Some(source_id), trust)? != legacy {
+                    return Err(official::conflict(
+                        "installed vendor changed during download",
+                    ));
+                }
+                fs::create_dir_all(&plugins_root).map_err(storage)?;
+                swap_dir(stage_dir, &plugins_root.join(name))?;
+                let (changed, warnings) = trust.reload_locked(registry, accounts);
+                Ok((changed, warnings, None))
+            })?;
+            let mut result = self.snapshot_locked(trust);
+            result.operation = operation;
+            (changed, warnings, result)
+        };
+        publish_switch(bus, name, changed, warnings).await;
 
-        // Official Minisign-verified packages explicitly installed by an admin are auto-approved
-        // for this exact snapshot fingerprint; third-party/unsigned packages go through the
-        // regular Pending approval gate.
-        if src.official && signature_verified {
-            let _ = trust.approve_current(name)?;
-        }
-
-        let (changed, warnings) = trust.apply_reload(registry, accounts);
-        for warning in warnings {
-            tracing::warn!(plugin = name, "plugin reload warning: {warning}");
-        }
-        let mut notify: Vec<String> = changed;
-        if !notify.iter().any(|p| p == name) {
-            notify.push(name.to_owned());
-        }
-        for plugin in notify {
-            let _ = bus.publish(EventKind::PluginChanged { name: plugin }).await;
-        }
-
-        Ok(self.snapshot(trust))
+        Ok(result)
     }
 
-    /// Removes an installed vendor directory from `<home>/plugins/<name>/`, clears its trust
-    /// record, and hot-reloads the registry (reverting overlays to built-in baseline).
+    fn commit_official(
+        &self,
+        trust: &PluginTrust,
+        registry: &PluginRegistry,
+        accounts: &Accounts,
+        live: &SwitchState,
+        next: SwitchState,
+        action: VendorSwitchAction,
+    ) -> Result<SwitchResult, CoreError> {
+        // Validate before committing the pointer. The old directory and trust records
+        // stay available if validation or persistence fails.
+        let selected = next
+            .active
+            .as_ref()
+            .map(|release| {
+                trust
+                    .official
+                    .verify(release)
+                    .map(|overlay| (release.clone(), overlay))
+            })
+            .transpose()
+            .map_err(official::conflict)?;
+        if let Some(active) = &live.active {
+            trust.official.verify(active).map_err(official::conflict)?;
+        }
+        let previous = trust.codex_release();
+        trust.official.commit(live, &next).map_err(storage)?;
+        let (changed, warnings) = trust.reload_with_official(registry, accounts, Ok(selected));
+        trust.official.prune_retired(live, &next);
+        Ok((
+            changed,
+            warnings,
+            Some(VendorSwitchOutcome {
+                action,
+                previous,
+                current: trust.codex_release(),
+                revision: next.token(),
+            }),
+        ))
+    }
+
+    pub async fn rollback(
+        &self,
+        req: crossagents_api_types::RollbackVendorRequest,
+        trust: &PluginTrust,
+        registry: &PluginRegistry,
+        accounts: &Accounts,
+        bus: &EventBus,
+    ) -> Result<VendorSourcesResponse, CoreError> {
+        if !is_official_codex(&req.source_id, &req.name) {
+            return Err(official::conflict(
+                "rollback is available only for the official Codex efforts overlay",
+            ));
+        }
+        let (changed, warnings, result) = {
+            let _mutation = trust.lock_mutations();
+            let live = self.official_local(trust).map_err(official::conflict)?;
+            check_revision(&live, Some(&req.revision))?;
+            let target = live
+                .previous
+                .clone()
+                .ok_or_else(|| official::conflict("no previous Codex release is available"))?;
+            let next = SwitchState {
+                active: match target {
+                    Target::BuiltIn => None,
+                    Target::Official(release) => Some(release),
+                },
+                previous: None,
+                revision: Uuid::new_v4(),
+                ..live.clone()
+            };
+            let (changed, warnings, operation) = self.commit_official(
+                trust,
+                registry,
+                accounts,
+                &live,
+                next,
+                VendorSwitchAction::Rollback,
+            )?;
+            let mut result = self.snapshot_locked(trust);
+            result.operation = operation;
+            (changed, warnings, result)
+        };
+        publish_switch(bus, &req.name, changed, warnings).await;
+        Ok(result)
+    }
+
+    /// Uninstalls a clean, managed vendor directory or deselects the official overlay.
     pub async fn uninstall(
         &self,
         name: &str,
+        expected_revision: Option<&str>,
+        expected_token: Option<&str>,
         trust: &PluginTrust,
         registry: &PluginRegistry,
         accounts: &Accounts,
@@ -559,38 +1054,92 @@ impl VendorSources {
         if crossagents_core::validate_slug(name).is_err() {
             return Err(CoreError::Conflict(format!("invalid vendor name {name:?}")));
         }
-        let target = self.home.join("plugins").join(name);
-        if !target.exists() {
-            return Err(CoreError::NotFound {
-                kind: "installed vendor",
-                id: name.to_owned(),
-            });
-        }
-        fs::remove_dir_all(&target).map_err(storage)?;
-        trust.remove_record(name)?;
-        let (changed, warnings) = trust.apply_reload(registry, accounts);
-        for warning in warnings {
-            tracing::warn!(plugin = name, "plugin reload warning: {warning}");
-        }
-        let mut notify: Vec<String> = changed;
-        if !notify.iter().any(|p| p == name) {
-            notify.push(name.to_owned());
-        }
-        for plugin in notify {
-            let _ = bus.publish(EventKind::PluginChanged { name: plugin }).await;
-        }
-        Ok(self.snapshot(trust))
+        let (changed, warnings, result) = {
+            let _mutation = trust.lock_mutations();
+            let managed = name == official::NAME
+                && trust
+                    .official
+                    .read()
+                    .map_err(official::conflict)?
+                    .active
+                    .is_some();
+            let (changed, warnings, operation) = if managed || expected_revision.is_some() {
+                if name != official::NAME {
+                    return Err(official::conflict(
+                        "revision is only supported for the official Codex overlay",
+                    ));
+                }
+                if expected_token.is_some() {
+                    return Err(official::conflict(
+                        "the official Codex overlay requires its revision alone",
+                    ));
+                }
+                let live = self.official_local(trust).map_err(official::conflict)?;
+                check_revision(&live, expected_revision)?;
+                if live.active.is_none() {
+                    return Err(official::conflict("no official Codex overlay is installed"));
+                }
+                let next = SwitchState {
+                    active: None,
+                    previous: None,
+                    revision: Uuid::new_v4(),
+                    ..live.clone()
+                };
+                self.commit_official(
+                    trust,
+                    registry,
+                    accounts,
+                    &live,
+                    next,
+                    VendorSwitchAction::Uninstall,
+                )?
+            } else {
+                let token = expected_token.ok_or_else(|| {
+                    official::conflict("missing vendor uninstall token; refresh the catalog")
+                })?;
+                // The tree fingerprint covers both the payload and its source marker,
+                // including the unique ID created for this installation.
+                if self.legacy_target(name, None, trust)?.as_deref() != Some(token) {
+                    return Err(official::conflict(
+                        "stale vendor uninstall token; refresh the catalog",
+                    ));
+                }
+                let target = self.home.join("plugins").join(name);
+                let backup = self
+                    .home
+                    .join(format!(".vendor-removal-{}", Uuid::new_v4()));
+                fs::rename(&target, &backup).map_err(storage)?;
+                if let Err(err) = trust.remove_record(name) {
+                    fs::rename(&backup, &target).map_err(|restore| {
+                        storage(format!(
+                            "{err}; cannot restore {}: {restore}",
+                            backup.display()
+                        ))
+                    })?;
+                    return Err(err);
+                }
+                let (changed, warnings) = trust.reload_locked(registry, accounts);
+                if let Err(err) = fs::remove_dir_all(&backup) {
+                    tracing::warn!(path = %backup.display(), %err, "cannot remove uninstalled vendor backup");
+                }
+                (changed, warnings, None)
+            };
+            let mut result = self.snapshot_locked(trust);
+            result.operation = operation;
+            (changed, warnings, result)
+        };
+        publish_switch(bus, name, changed, warnings).await;
+        Ok(result)
     }
 
-    async fn fetch_source_index(&self, src: &SourceConfig) -> Result<(String, VendorIndex, bool)> {
-        let mut candidates = Vec::with_capacity(1 + src.mirrors.len());
-        candidates.push(src.url.clone());
-        candidates.extend(src.mirrors.iter().cloned());
-
+    async fn fetch_source_index(
+        &self,
+        src: &SourceConfig,
+    ) -> Result<(Url, VendorIndex, Option<std::sync::Arc<Proof>>)> {
         let mut last_err = None;
-        for candidate in candidates {
-            match self.fetch_one_index(&candidate, src.public_key.as_deref()).await {
-                Ok((index, verified)) => return Ok((candidate, index, verified)),
+        for candidate in std::iter::once(&src.url).chain(&src.mirrors) {
+            match self.fetch_one_index(candidate, src).await {
+                Ok(catalog) => return Ok(catalog),
                 Err(err) => {
                     tracing::debug!(source = %src.id, url = %candidate, %err, "vendor source candidate failed");
                     last_err = Some(err);
@@ -603,54 +1152,58 @@ impl VendorSources {
     async fn fetch_one_index(
         &self,
         url_str: &str,
-        public_key: Option<&str>,
-    ) -> Result<(VendorIndex, bool)> {
+        src: &SourceConfig,
+    ) -> Result<(Url, VendorIndex, Option<std::sync::Arc<Proof>>)> {
+        validate_source_url(url_str)?;
         let url = Url::parse(url_str).with_context(|| format!("invalid URL {url_str:?}"))?;
         let index_bytes = self
-            .download_bytes(&url, MAX_INDEX_BYTES)
+            .download_bytes(&url, MAX_INDEX_BYTES, src.official)
             .await
             .map_err(|e| anyhow!("{e}"))?;
 
-        let verified = if let Some(pk) = public_key.filter(|k| !k.trim().is_empty()) {
+        let proof = if let Some(pk) = src.public_key.as_deref() {
             let sig_url = Url::parse(&format!("{url_str}.sig"))
                 .with_context(|| format!("invalid signature URL for {url_str:?}"))?;
             let sig_bytes = self
-                .download_bytes(&sig_url, 64 * 1024)
+                .download_bytes(&sig_url, 64 * 1024, src.official)
                 .await
                 .map_err(|e| anyhow!("cannot fetch index signature: {e}"))?;
-            let sig_text = std::str::from_utf8(&sig_bytes)
-                .context("index signature is not valid UTF-8")?;
+            let sig_text =
+                std::str::from_utf8(&sig_bytes).context("index signature is not valid UTF-8")?;
             verify_minisign(pk, &index_bytes, sig_text)
                 .context("index signature verification failed")?;
-            true
+            Some(std::sync::Arc::new(Proof {
+                index: std::str::from_utf8(&index_bytes)
+                    .context("index is not valid UTF-8")?
+                    .to_owned(),
+                signature: sig_text.to_owned(),
+            }))
         } else {
-            false
+            None
         };
 
-        let index: VendorIndex = serde_json::from_slice(&index_bytes)
-            .context("index.json is not valid VendorIndex JSON")?;
-        ensure!(
-            index.schema == 1,
-            "unsupported vendor index schema version {}",
-            index.schema
-        );
-        for vendor in &index.vendors {
-            ensure!(
-                crossagents_core::validate_slug(&vendor.name).is_ok(),
-                "invalid vendor slug {:?} in index",
-                vendor.name
-            );
-        }
-        Ok((index, verified))
+        let official = src.official && src.id == OFFICIAL_SOURCE_ID && proof.is_some();
+        Ok((url, parse_index(&index_bytes, official)?, proof))
     }
 
-    async fn download_bytes(&self, url: &Url, limit: usize) -> Result<Vec<u8>, CoreError> {
-        let resp = self
+    async fn download_bytes(
+        &self,
+        url: &Url,
+        limit: usize,
+        pin_url: bool,
+    ) -> Result<Vec<u8>, CoreError> {
+        let mut resp = self
             .client
             .get(url.clone())
             .send()
             .await
             .map_err(|err| CoreError::Agent(format!("request to {url} failed: {err}")))?;
+        if pin_url && resp.url() != url {
+            return Err(CoreError::Conflict(format!(
+                "official vendor request to {url} redirected to {}",
+                resp.url()
+            )));
+        }
         if !resp.status().is_success() {
             return Err(CoreError::Agent(format!(
                 "request to {url} returned HTTP {}",
@@ -664,16 +1217,20 @@ impl VendorSources {
                 "response from {url} exceeds {limit} bytes"
             )));
         }
-        let bytes = resp
-            .bytes()
+        let mut bytes = Vec::new();
+        while let Some(chunk) = resp
+            .chunk()
             .await
-            .map_err(|err| CoreError::Agent(format!("reading {url} failed: {err}")))?;
-        if bytes.len() > limit {
-            return Err(CoreError::Conflict(format!(
-                "response from {url} exceeds {limit} bytes"
-            )));
+            .map_err(|err| CoreError::Agent(format!("reading {url} failed: {err}")))?
+        {
+            if chunk.len() > limit - bytes.len() {
+                return Err(CoreError::Conflict(format!(
+                    "response from {url} exceeds {limit} bytes"
+                )));
+            }
+            bytes.extend_from_slice(&chunk);
         }
-        Ok(bytes.to_vec())
+        Ok(bytes)
     }
 
     fn save_sources(&self, sources: &[SourceConfig]) -> Result<(), CoreError> {
@@ -687,10 +1244,146 @@ impl VendorSources {
     fn save_cache(&self, cache: &BTreeMap<String, CachedSource>) -> Result<(), CoreError> {
         fs::create_dir_all(&self.home).map_err(storage)?;
         let tmp = self.home.join(format!("{CACHE_FILE}.tmp"));
-        let bytes = serde_json::to_vec_pretty(cache).map_err(storage)?;
+        // Legacy Hubs consume the disk catalog as installation input. Never expose
+        // managed overlays via their ordinary plugin installation path on downgrade.
+        let mut display = cache.clone();
+        if let Some(source) = display.get_mut(OFFICIAL_SOURCE_ID) {
+            source.vendors.retain(|item| item.name != official::NAME);
+        }
+        let bytes = serde_json::to_vec_pretty(&display).map_err(storage)?;
         fs::write(&tmp, bytes).map_err(storage)?;
         fs::rename(&tmp, self.home.join(CACHE_FILE)).map_err(storage)
     }
+}
+
+fn disabled_reason(src: &SourceConfig) -> String {
+    format!("vendor source {:?} is disabled", src.id)
+}
+
+fn is_official_codex(source_id: &str, name: &str) -> bool {
+    source_id == OFFICIAL_SOURCE_ID && name == official::NAME
+}
+
+fn install_token(local: &SwitchState, sync_id: Uuid) -> String {
+    format!("{}:{sync_id}", local.token())
+}
+
+fn check_revision(local: &SwitchState, revision: Option<&str>) -> Result<(), CoreError> {
+    if revision != Some(local.token().as_str()) {
+        return Err(official::conflict(
+            "stale or missing Codex revision; refresh the catalog",
+        ));
+    }
+    Ok(())
+}
+
+async fn publish_switch(
+    bus: &EventBus,
+    name: &str,
+    mut changed: Vec<String>,
+    warnings: Vec<String>,
+) {
+    for warning in warnings {
+        tracing::warn!(plugin = name, "plugin reload warning: {warning}");
+    }
+    if !changed.iter().any(|plugin| plugin == name) {
+        changed.push(name.to_owned());
+    }
+    for name in changed {
+        let _ = bus.publish(EventKind::PluginChanged { name }).await;
+    }
+}
+
+fn parse_index(bytes: &[u8], official: bool) -> Result<VendorIndex> {
+    // Hubs predating managed overlays ignore min_hub_version. Keep their v1
+    // vendors list unchanged. Only a verified official source sees the extra entry.
+    #[derive(Deserialize)]
+    struct OfficialIndex {
+        #[serde(flatten)]
+        base: VendorIndex,
+        codex_efforts: Option<VendorIndexEntry>,
+    }
+    let index: VendorIndex = if official {
+        let OfficialIndex {
+            mut base,
+            codex_efforts,
+        } = serde_json::from_slice(bytes)
+            .context("index.json is not valid official VendorIndex JSON")?;
+        if let Some(entry) = codex_efforts {
+            ensure!(
+                entry.name == official::NAME
+                    && entry.kind == VendorCatalogKind::Overlay
+                    && entry.min_hub_version.is_some(),
+                "codex_efforts requires a Codex overlay and min_hub_version"
+            );
+            base.vendors.push(entry);
+        }
+        base
+    } else {
+        serde_json::from_slice(bytes).context("index.json is not valid VendorIndex JSON")?
+    };
+    ensure!(
+        index.schema == 1,
+        "unsupported vendor index schema version {}",
+        index.schema
+    );
+    let mut names = BTreeSet::new();
+    for vendor in &index.vendors {
+        ensure!(
+            crossagents_core::validate_slug(&vendor.name).is_ok(),
+            "invalid vendor slug {:?} in index",
+            vendor.name
+        );
+        ensure!(
+            names.insert(&vendor.name),
+            "duplicate vendor {:?} in index",
+            vendor.name
+        );
+    }
+    Ok(index)
+}
+
+fn current_catalog<'a>(
+    src: &SourceConfig,
+    cached: Option<&'a CachedSource>,
+) -> Result<&'a SyncedCatalog, String> {
+    if !src.enabled {
+        return Err(disabled_reason(src));
+    }
+    if let Some(err) = cached.and_then(|cached| cached.last_error.as_deref()) {
+        return Err(format!("vendor source {:?} failed to sync: {err}", src.id));
+    }
+    let current = cached
+        .and_then(|cached| cached.current.as_ref())
+        .ok_or_else(|| {
+            format!(
+                "vendor source {:?} needs a successful sync in this Hub session",
+                src.id
+            )
+        })?;
+    if (src.official || src.public_key.is_some()) && !current.signature_verified {
+        return Err(format!(
+            "vendor source {:?} index signature is not verified",
+            src.id
+        ));
+    }
+    Ok(current)
+}
+
+fn check_hub_version(required: Option<&str>, current: &str) -> Result<(), String> {
+    let Some(required) = required else {
+        return Ok(());
+    };
+    let minimum = Version::parse(required).map_err(|err| format!(
+        "invalid min_hub_version {required:?}: expected a semantic version ({err}); current Hub version is {current}"
+    ))?;
+    let hub = Version::parse(current).expect("the Hub package version must be valid SemVer");
+    if hub.cmp_precedence(&minimum).is_lt() {
+        return Err(format!(
+            "requires Hub {required} or newer; current Hub version is {current}"
+        ));
+    }
+    Ok(())
 }
 
 fn build_http_client() -> reqwest::Client {
@@ -703,9 +1396,15 @@ pub(crate) fn build_http_client_with_timeout(timeout: Duration) -> reqwest::Clie
         .user_agent(format!("CrossAgents/{}", crate::VERSION));
     // Honor Windows system proxy for remote HTTPS hosts while always bypassing loopback so
     // local tests and local mirrors never bounce through an external proxy.
-    let env_proxy = ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY"]
-        .iter()
-        .find_map(|k| std::env::var(k).ok().filter(|v| !v.trim().is_empty()));
+    let env_proxy = [
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+        "ALL_PROXY",
+    ]
+    .iter()
+    .find_map(|k| std::env::var(k).ok().filter(|v| !v.trim().is_empty()));
     if env_proxy.is_none()
         && let Some(sys_proxy) = crossagents_drivers::process::system_proxy_url()
     {
@@ -728,18 +1427,16 @@ fn load_sources(home: &Path) -> Vec<SourceConfig> {
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .unwrap_or_default();
-    let default_official = SourceConfig::official_default();
-    if let Some(existing) = list.iter_mut().find(|s| s.id == OFFICIAL_SOURCE_ID) {
-        // Keep official URL and built-in pubkey authoritative across upgrades.
-        existing.official = true;
-        existing.url = default_official.url;
-        existing.public_key = default_official.public_key;
-        if existing.mirrors.is_empty() {
-            existing.mirrors = default_official.mirrors;
-        }
-    } else {
-        list.insert(0, default_official);
+    let mut official = SourceConfig::official_default();
+    if let Some(existing) = list.iter().find(|s| s.id == OFFICIAL_SOURCE_ID) {
+        official.enabled = existing.enabled;
     }
+    let mut ids = BTreeSet::from([OFFICIAL_SOURCE_ID.to_owned()]);
+    list.retain_mut(|src| {
+        src.official = false;
+        ids.insert(src.id.clone())
+    });
+    list.insert(0, official);
     list
 }
 
@@ -757,14 +1454,17 @@ fn scan_installed_markers(plugins_dir: &Path) -> BTreeMap<String, InstalledSourc
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        if !path.is_dir() {
+        if official::directory(&path).is_err() {
             continue;
         }
         let Some(name) = path.file_name().and_then(|n| n.to_str()).map(str::to_owned) else {
             continue;
         };
+        if crossagents_core::validate_slug(&name).is_err() {
+            continue;
+        }
         let marker_path = path.join(SOURCE_MARKER_FILE);
-        if let Ok(bytes) = fs::read(&marker_path)
+        if let Ok(bytes) = official::read_regular(&marker_path, MAX_SOURCE_MARKER_BYTES)
             && let Ok(marker) = serde_json::from_slice::<InstalledSourceMarker>(&bytes)
         {
             out.insert(name, marker);
@@ -793,10 +1493,12 @@ fn validate_source_url(raw: &str) -> Result<(), CoreError> {
 
 fn resolve_file_url(base: &Url, raw: &str) -> Result<Url, CoreError> {
     let url = if raw.contains("://") {
-        Url::parse(raw).map_err(|err| CoreError::Conflict(format!("invalid file URL {raw:?}: {err}")))?
+        Url::parse(raw)
+            .map_err(|err| CoreError::Conflict(format!("invalid file URL {raw:?}: {err}")))?
     } else {
-        base.join(raw)
-            .map_err(|err| CoreError::Conflict(format!("invalid relative file URL {raw:?}: {err}")))?
+        base.join(raw).map_err(|err| {
+            CoreError::Conflict(format!("invalid relative file URL {raw:?}: {err}"))
+        })?
     };
     validate_source_url(url.as_str())?;
     Ok(url)
@@ -813,7 +1515,11 @@ fn sanitize_relative_path(raw: &str) -> Result<PathBuf, CoreError> {
                 let Some(s) = part.to_str() else {
                     return Err(CoreError::Conflict(format!("non-UTF-8 path {raw:?}")));
                 };
-                if s == SOURCE_MARKER_FILE || s.is_empty() {
+                if s.eq_ignore_ascii_case(SOURCE_MARKER_FILE)
+                    || s.contains(':')
+                    || s.ends_with(['.', ' '])
+                    || s.is_empty()
+                {
                     return Err(CoreError::Conflict(format!("reserved file path {raw:?}")));
                 }
                 clean.push(s);
@@ -863,7 +1569,12 @@ fn swap_dir(staged: &Path, target: &Path) -> Result<(), CoreError> {
     }
     if let Err(err) = fs::rename(staged, target) {
         if had_existing {
-            let _ = fs::rename(&backup, target);
+            if let Err(restore) = fs::rename(&backup, target) {
+                return Err(storage(format!(
+                    "{err}; cannot restore vendor backup at {}: {restore}",
+                    backup.display()
+                )));
+            }
         }
         return Err(storage(err));
     }
@@ -920,7 +1631,8 @@ pub fn parse_minisign_pubkey(raw: &str) -> Result<([u8; 8], PublicKey)> {
     );
     let mut key_id = [0u8; 8];
     key_id.copy_from_slice(&bytes[2..10]);
-    let pk = PublicKey::from_slice(&bytes[10..42]).map_err(|err| anyhow!("invalid Ed25519 key: {err}"))?;
+    let pk = PublicKey::from_slice(&bytes[10..42])
+        .map_err(|err| anyhow!("invalid Ed25519 key: {err}"))?;
     Ok((key_id, pk))
 }
 
@@ -1004,12 +1716,16 @@ pub fn verify_minisign(pubkey_raw: &str, message: &[u8], sig_raw: &str) -> Resul
 
 #[cfg(test)]
 mod tests {
+    mod preflight;
+    mod switch;
+
     use super::*;
     use axum::Router;
     use axum::routing::get;
     use crossagents_store_sqlite::SqliteStore;
     use ed25519_compact::{KeyPair, Seed};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     fn make_minisign_keypair(seed_byte: u8) -> (KeyPair, [u8; 8], String) {
         let kp = KeyPair::from_seed(Seed::new([seed_byte; 32]));
@@ -1116,6 +1832,8 @@ api_host = "patched-gateway.qoder.com.cn"
         };
         let index_bytes = serde_json::to_vec(&index).unwrap();
         let sig_text = sign_minisign(&kp, key_id, &index_bytes, true);
+        let tamper_file = Arc::new(AtomicBool::new(false));
+        let tamper_signature = Arc::new(AtomicBool::new(false));
 
         let app = Router::new()
             .route(
@@ -1129,14 +1847,28 @@ api_host = "patched-gateway.qoder.com.cn"
                 "/index.json.sig",
                 get({
                     let sig = sig_text.clone();
-                    move || async move { sig.clone() }
+                    let tamper_signature = tamper_signature.clone();
+                    move || async move {
+                        if tamper_signature.load(Ordering::Relaxed) {
+                            "invalid signature".into()
+                        } else {
+                            sig
+                        }
+                    }
                 }),
             )
             .route(
                 "/vendors/qoder-cn/plugin.toml",
                 get({
                     let toml = plugin_toml.clone();
-                    move || async move { toml.clone() }
+                    let tamper_file = tamper_file.clone();
+                    move || async move {
+                        if tamper_file.load(Ordering::Relaxed) {
+                            "changed since sync".into()
+                        } else {
+                            toml
+                        }
+                    }
                 }),
             );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1174,6 +1906,7 @@ api_host = "patched-gateway.qoder.com.cn"
             .install(
                 OFFICIAL_SOURCE_ID,
                 "qoder-cn",
+                None,
                 &trust,
                 &registry,
                 &accounts,
@@ -1194,8 +1927,58 @@ api_host = "patched-gateway.qoder.com.cn"
             Some("patched-gateway.qoder.com.cn")
         );
 
+        tamper_file.store(true, Ordering::Relaxed);
+        let err = sources
+            .install(
+                OFFICIAL_SOURCE_ID,
+                "qoder-cn",
+                None,
+                &trust,
+                &registry,
+                &accounts,
+                &bus,
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("SHA-256 mismatch"));
+        assert_eq!(
+            fs::read_to_string(home.join("plugins/qoder-cn/plugin.toml")).unwrap(),
+            plugin_toml
+        );
+
+        tamper_signature.store(true, Ordering::Relaxed);
+        let failed = sources
+            .sync(Some(OFFICIAL_SOURCE_ID), &trust)
+            .await
+            .unwrap();
+        assert!(!failed.sources[0].signature_verified);
+        let reason = failed.entries[0].blocked_reason.as_deref().unwrap();
+        assert!(reason.contains("index signature verification failed"));
+        let err = sources
+            .install(
+                OFFICIAL_SOURCE_ID,
+                "qoder-cn",
+                None,
+                &trust,
+                &registry,
+                &accounts,
+                &bus,
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains(reason));
+
+        let installation = &failed.installed.as_ref().unwrap()[0];
         let after_uninstall = sources
-            .uninstall("qoder-cn", &trust, &registry, &accounts, &bus)
+            .uninstall(
+                "qoder-cn",
+                None,
+                installation.uninstall_token.as_deref(),
+                &trust,
+                &registry,
+                &accounts,
+                &bus,
+            )
             .await
             .unwrap();
         assert_eq!(after_uninstall.entries[0].installed_version, None);

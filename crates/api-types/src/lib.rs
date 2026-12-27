@@ -1079,7 +1079,8 @@ pub struct VendorSourceInfo {
     pub last_error: Option<String>,
 }
 
-/// One installable vendor or built-in hot-patch offered by a [`VendorSourceInfo`].
+/// One vendor or built-in hot-patch offered by a [`VendorSourceInfo`].
+/// `blocked_reason` explains why the Hub will refuse an install, when present.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct VendorCatalogEntry {
@@ -1095,6 +1096,9 @@ pub struct VendorCatalogEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub min_hub_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub blocked_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub installed_version: Option<String>,
@@ -1118,6 +1122,93 @@ pub struct VendorCatalogEntry {
 pub struct VendorSourcesResponse {
     pub sources: Vec<VendorSourceInfo>,
     pub entries: Vec<VendorCatalogEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub installed: Option<Vec<VendorInstallation>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub codex_efforts: Option<VendorSwitchStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub operation: Option<VendorSwitchOutcome>,
+}
+
+/// A vendor directory on disk, including installs whose source is unavailable.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct VendorInstallation {
+    pub name: String,
+    pub source_id: String,
+    pub version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub uninstall_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub uninstall_blocked_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+#[ts(export)]
+pub enum VendorRelease {
+    BuiltIn,
+    Official { version: String },
+    Local,
+}
+
+/// Local state is available even with no usable source index.
+/// Read `revision` for rollback or uninstall of the managed overlay.
+/// Use `install_token` to bind an install to this revision and successful sync.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct VendorSwitchStatus {
+    pub current: VendorRelease,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub candidate_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub rollback_target: Option<VendorRelease>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub blocked_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub rollback_blocked_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub install_token: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum VendorSwitchAction {
+    Install,
+    Rollback,
+    Uninstall,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct VendorSwitchOutcome {
+    pub action: VendorSwitchAction,
+    pub previous: VendorRelease,
+    pub current: VendorRelease,
+    pub revision: String,
+}
+
+/// Rolls the managed official Codex overlay back one successful installation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct RollbackVendorRequest {
+    pub source_id: String,
+    pub name: String,
+    pub revision: String,
 }
 
 /// `POST /v1/vendor-sources/sync`: refreshes one or all enabled vendor source indexes.
@@ -1135,13 +1226,23 @@ pub struct SyncVendorSourcesRequest {
 pub struct InstallVendorRequest {
     pub source_id: String,
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub install_token: Option<String>,
 }
 
 /// `POST /v1/vendor-sources/uninstall`: removes an installed external plugin / overlay directory.
+/// Use the managed Codex `revision` or the vendor directory's `uninstall_token`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct UninstallVendorRequest {
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub uninstall_token: Option<String>,
 }
 
 /// Phase of the hub's own remote self-update lifecycle (`GET /v1/hub/update`).

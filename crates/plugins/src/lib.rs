@@ -398,10 +398,15 @@ struct Profile {
     /// The model list was written by hand (`models` in `config.toml` or a manifest), so it
     /// is offered as it is rather than replaced by what the accounts report.
     pinned_models: bool,
-    drivers: Mutex<HashMap<DriverKind, Arc<dyn Driver>>>,
+    drivers: Mutex<HashMap<DriverKind, Arc<DriverCache>>>,
+}
+
+#[derive(Default)]
+struct DriverCache {
+    local: Mutex<Option<Arc<dyn Driver>>>,
     /// What a registry with a [`DriverWrap`] hands out for each kind: built once, then the
     /// same every time (a `RemoteDriver` per `(plugin, kind)`).
-    served: Mutex<HashMap<DriverKind, Arc<dyn Driver>>>,
+    served: Mutex<Option<Arc<dyn Driver>>>,
 }
 
 impl Profile {
@@ -411,8 +416,16 @@ impl Profile {
             config,
             pinned_models,
             drivers: Mutex::default(),
-            served: Mutex::default(),
         }
+    }
+
+    fn driver_cache(&self, kind: &DriverKind) -> Arc<DriverCache> {
+        self.drivers
+            .lock()
+            .expect("driver cache poisoned")
+            .entry(kind.clone())
+            .or_default()
+            .clone()
     }
 
     fn resolve(
@@ -427,8 +440,9 @@ impl Profile {
             )));
         }
         let warning = None;
-        let mut drivers = self.drivers.lock().expect("driver cache poisoned");
-        if let Some(driver) = drivers.get(kind) {
+        let cache = self.driver_cache(kind);
+        let mut local = cache.local.lock().expect("local driver cache poisoned");
+        if let Some(driver) = local.as_ref() {
             return Ok(Resolved {
                 driver: driver.clone(),
                 warning,
@@ -452,7 +466,7 @@ impl Profile {
             pinned_models: self.pinned_models,
         };
         let driver = factory.build(&ctx)?;
-        drivers.insert(kind.clone(), driver.clone());
+        *local = Some(driver.clone());
         Ok(Resolved { driver, warning })
     }
 }
@@ -524,6 +538,29 @@ fn build_entries(
     entries
 }
 
+/// The built-in Codex factory does not read efforts. Changing the sources that supply them
+/// can also change the manifest path and description origin without changing the launch config.
+fn can_reuse_codex_driver(old: &Profile, new: &Profile, factories: &DriverFactoryRegistry) -> bool {
+    if new.name != "codex" || old.pinned_models != new.pinned_models {
+        return false;
+    }
+    let mut previous = old.config.clone();
+    previous.efforts.clone_from(&new.config.efforts);
+    previous.plugin_dir.clone_from(&new.config.plugin_dir);
+    previous.described_by.clone_from(&new.config.described_by);
+    if previous != new.config {
+        return false;
+    }
+    let builtin = VendorRegistry::builtin()
+        .vendors()
+        .iter()
+        .find(|vendor| vendor.id == "codex")
+        .and_then(|vendor| vendor.driver_factory.as_ref());
+    builtin
+        .zip(factories.get(&DriverKind::CODEX_NATIVE))
+        .is_some_and(|(builtin, active)| Arc::ptr_eq(builtin, active))
+}
+
 impl PluginRegistry {
     /// Hands out wrapped drivers from now on (see [`DriverWrap`]). Clones taken before this
     /// call keep handing out the plain drivers.
@@ -587,9 +624,9 @@ impl PluginRegistry {
     }
 
     /// Hot-reloads the registry from updated `config.toml` and approved plugin directory entries.
-    /// Unchanged profiles keep their existing [`Profile`] (and live driver instances); only
-    /// added, removed, or modified plugins are swapped. Returns the sorted list of changed
-    /// plugin names.
+    /// Unchanged profiles keep their live drivers. For effort-only changes, the built-in Codex
+    /// native driver is also retained so its app-server pool survives. Returns the sorted list
+    /// of changed plugin names.
     pub fn reload(
         &self,
         configs: &BTreeMap<String, PluginConfig>,
@@ -608,14 +645,27 @@ impl PluginRegistry {
         }
         let mut updated = BTreeMap::new();
         for (name, (config, pinned)) in next {
-            if let Some(existing) = profiles.get(&name)
+            let existing = profiles.get(&name);
+            if let Some(existing) = existing
                 && existing.config == config
                 && existing.pinned_models == pinned
             {
                 updated.insert(name, existing.clone());
             } else {
                 changed.push(name.clone());
-                updated.insert(name.clone(), Arc::new(Profile::new(&name, config, pinned)));
+                let mut profile = Profile::new(&name, config, pinned);
+                if let Some(existing) = existing
+                    && can_reuse_codex_driver(existing, &profile, &self.factories)
+                {
+                    let kind = DriverKind::CODEX_NATIVE;
+                    let cache = existing.driver_cache(&kind);
+                    profile
+                        .drivers
+                        .get_mut()
+                        .expect("new driver cache")
+                        .insert(kind, cache);
+                }
+                updated.insert(name, Arc::new(profile));
             }
         }
         *profiles = updated;
@@ -697,10 +747,10 @@ impl PluginRegistry {
         let Some(wrap) = &self.wrap else {
             return Ok(local);
         };
-        let mut served = profile.served.lock().expect("served driver cache poisoned");
+        let cache = profile.driver_cache(&kind);
+        let mut served = cache.served.lock().expect("served driver cache poisoned");
         let driver = served
-            .entry(kind.clone())
-            .or_insert_with(|| wrap.wrap(&profile.name, kind, local.driver))
+            .get_or_insert_with(|| wrap.wrap(&profile.name, kind, local.driver))
             .clone();
         Ok(Resolved {
             driver,
@@ -1251,6 +1301,66 @@ mod tests {
         let merged_cursor = merged.config("cursor").unwrap();
         assert_eq!(merged_cursor.reasoning_mode, ReasoningMode::ModelVariants);
         assert!(merged_cursor.bypass_only_reason_for(DeviceOs::Windows).is_some());
+    }
+
+    #[test]
+    fn codex_effort_overlay_keeps_dynamic_models_and_the_live_native_driver() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(manifest::MANIFEST);
+        std::fs::write(&path, "name = 'codex'\nefforts = ['low', 'high', 'xhigh']").unwrap();
+        let sources = [manifest::load_data_overlay_in(dir.path(), "codex").unwrap()];
+        let empty = BTreeMap::new();
+        let counting = Arc::new(Counting::default());
+        let registry = PluginRegistry::with_config(&empty).with_wrap(counting.clone());
+        let local = registry.local_driver("codex", None).unwrap();
+        let served = registry.get("codex").unwrap();
+        let defaults = registry.config("codex").unwrap();
+        assert_eq!(defaults.efforts, ["low", "medium", "high"]);
+        assert!(defaults.models.is_empty());
+        assert!(!registry.models_pinned("codex"));
+
+        assert_eq!(registry.reload(&empty, &sources), ["codex"]);
+        let mut expected = defaults.clone();
+        expected.efforts = vec!["low".into(), "high".into(), "xhigh".into()];
+        expected.plugin_dir = Some(dir.path().into());
+        expected.described_by = Some(path.display().to_string());
+        assert_eq!(registry.config("codex").unwrap(), expected);
+        assert!(!registry.models_pinned("codex"));
+        assert!(Arc::ptr_eq(
+            &local,
+            &registry.local_driver("codex", None).unwrap()
+        ));
+        assert!(Arc::ptr_eq(&served, &registry.get("codex").unwrap()));
+
+        let config: PluginConfig = toml::from_str("efforts = ['medium', 'high']").unwrap();
+        let configs = BTreeMap::from([("codex".to_owned(), config)]);
+        assert_eq!(registry.reload(&configs, &sources), ["codex"]);
+        let config = registry.config("codex").unwrap();
+        assert_eq!(config.efforts, ["medium", "high"]);
+        assert_eq!(config.described_by.as_deref(), Some(CONFIG_ORIGIN));
+        assert!(config.models.is_empty());
+        assert!(!registry.models_pinned("codex"));
+        assert!(Arc::ptr_eq(&served, &registry.get("codex").unwrap()));
+
+        // Removing the overlay and the config override restores the built-in choices.
+        assert_eq!(registry.reload(&empty, &[]), ["codex"]);
+        assert_eq!(registry.config("codex").unwrap(), defaults);
+        assert!(Arc::ptr_eq(
+            &local,
+            &registry.local_driver("codex", None).unwrap()
+        ));
+        assert!(Arc::ptr_eq(&served, &registry.get("codex").unwrap()));
+        assert_eq!(counting.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        let pinned: PluginConfig = toml::from_str("models = ['local-model']").unwrap();
+        assert_eq!(
+            registry.reload(&BTreeMap::from([("codex".into(), pinned)]), &[]),
+            ["codex"]
+        );
+        assert!(registry.models_pinned("codex"));
+        let replaced = registry.get("codex").unwrap();
+        assert!(!Arc::ptr_eq(&served, &replaced));
+        assert_eq!(replaced.models(), ["local-model"]);
     }
 
     #[test]

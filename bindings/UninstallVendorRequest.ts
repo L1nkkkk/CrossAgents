@@ -2,5 +2,6 @@
 
 /**
  * `POST /v1/vendor-sources/uninstall`: removes an installed external plugin / overlay directory.
+ * Use the managed Codex `revision` or the vendor directory's `uninstall_token`.
  */
-export type UninstallVendorRequest = { name: string, };
+export type UninstallVendorRequest = { name: string, revision?: string, uninstall_token?: string, };

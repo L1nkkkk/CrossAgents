@@ -299,6 +299,7 @@ npm --prefix apps/gui test
 ## 深入了解设计文档
 
 - [桌面界面独立更新](docs/UI-UPDATES.md) 介绍如何发布纯前端资源、确认刷新和离线回退。
+- [Codex 推理档位包](docs/CODEX-EFFORTS-UPDATE.md) 介绍如何演练签名数据包、验证旧客户端兼容性和离线回退。
 - [总体架构设计 (DESIGN.md)](docs/DESIGN.md)：微内核控制面与执行面分离、状态机与协议设计
 - [平等 Agent 与项目工作区 (AGENT-WORKSPACE.md)](docs/AGENT-WORKSPACE.md)：去固定角色化、职责指派与侧栏信息架构
 - [会话优先与工作流设计 (SESSION-FIRST.md)](docs/SESSION-FIRST.md)：日常对话（Chat）与多轮协同工作（Work）的衔接

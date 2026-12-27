@@ -239,14 +239,15 @@ export function usePlugins() {
 
 /**
  * Loads a resource, then re-loads it (debounced) whenever `relevant` accepts an event and
- * whenever the event stream (re)connects.
+ * whenever the event stream (re)connects. Await `reload` after a mutation to let the
+ * fresh read settle before re-enabling controls that depend on it.
  */
 export function useHubData<T>(
   load: () => Promise<T>,
   deps: unknown[],
   relevant: (event: HubEvent) => boolean,
   canLoad?: () => boolean,
-): Loaded<T> {
+) {
   const [state, setState] = useState<{ data?: T; error?: string; loading: boolean }>({ loading: true });
   const relevantRef = useRef(relevant);
   relevantRef.current = relevant;
@@ -257,15 +258,17 @@ export function useHubData<T>(
   const generation = useRef(0);
   const applied = useRef(0);
 
-  const reload = useCallback(() => {
+  const reload = useCallback(async () => {
     if (status !== "connected" || canLoadRef.current?.() === false) return;
     const mine = ++generation.current;
     const epoch = connectionEpoch;
     const fresh = () => status === "connected" && epoch === connectionEpoch && mine > applied.current && ((applied.current = mine), true);
-    load().then(
-      (data) => fresh() && setState({ data, loading: false }),
-      (err) => fresh() && setState((s) => ({ data: s.data, error: errorText(err), loading: false })),
-    );
+    try {
+      const data = await load();
+      if (fresh()) setState({ data, loading: false });
+    } catch (err) {
+      if (fresh()) setState((s) => ({ data: s.data, error: errorText(err), loading: false }));
+    }
   }, deps);
 
   useEffect(() => {

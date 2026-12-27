@@ -6,6 +6,7 @@
 //!
 //! - `[slow]`      keep the turn running until interrupted
 //! - `[sleep MS]`  keep the turn running for MS milliseconds
+//! - `[checkpoints]` emit three checkpoints, each waiting for `checkpoint-N` in `CODEX_HOME`
 //! - `[tool]`      ask for command approval, then say `permission=<decision>`; `[tool CMD]`
 //!   asks about the command CMD
 //! - `[write P=C]` write file P (relative to the thread's cwd), report a file change and diff
@@ -339,6 +340,32 @@ impl MockAppServer {
             tokio::select! {
                 _ = interrupt.notified() => status = "interrupted",
                 _ = tokio::time::sleep(Duration::from_millis(ms)) => {}
+            }
+        }
+        if status == "completed" && text.contains("[checkpoints]") {
+            for step in 0..3 {
+                let pid = std::process::id();
+                self.say(
+                    tid,
+                    uid,
+                    &format!("checkpoint={step} pid={pid} thread={tid} turn={uid}\n"),
+                )
+                .await;
+                let gate = self.home.join(format!("checkpoint-{step}"));
+                let advance = async {
+                    while !gate.is_file() {
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                    }
+                };
+                status = tokio::select! {
+                    _ = interrupt.notified() => "interrupted",
+                    result = tokio::time::timeout(Duration::from_secs(60), advance) => {
+                        if result.is_ok() { "completed" } else { "failed" }
+                    }
+                };
+                if status != "completed" {
+                    break;
+                }
             }
         }
         if status == "completed" {

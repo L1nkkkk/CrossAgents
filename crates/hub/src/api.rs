@@ -242,6 +242,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/v1/vendor-sources", get(list_vendor_sources))
         .route("/v1/vendor-sources/sync", post(sync_vendor_sources))
         .route("/v1/vendor-sources/install", post(install_vendor_entry))
+        .route("/v1/vendor-sources/rollback", post(rollback_vendor_entry))
         .route("/v1/vendor-sources/uninstall", post(uninstall_vendor_entry))
         .route("/v1/vendor-sources/sources", post(save_vendor_source))
         .route(
@@ -2464,7 +2465,9 @@ async fn plugin_info(state: &AppState, d: &dyn crossagents_core::Driver) -> Plug
             upgrade_command: status.upgrade_command,
             can_upgrade: status.can_upgrade,
             installing,
-            described_by: status.described_by,
+            described_by: config
+                .and_then(|config| config.described_by.clone())
+                .or(status.described_by),
             min_version: config.and_then(|config| config.min_version.clone()),
             below_minimum,
             verified: config
@@ -2726,8 +2729,9 @@ async fn approve_plugin(
     let accounts = state.accounts.clone();
     let name_for_task = name.clone();
     let (trust_info, changed) = tokio::task::spawn_blocking(move || {
+        let _mutation = trust.lock_mutations();
         let info = trust.approve(&name_for_task, &req.fingerprint)?;
-        let (changed, _) = trust.apply_reload(&registry, &accounts);
+        let (changed, _) = trust.reload_locked(&registry, &accounts);
         Ok::<_, CoreError>((info, changed))
     })
     .await
@@ -2774,8 +2778,9 @@ async fn revoke_plugin(
     let accounts = state.accounts.clone();
     let name_for_task = name.clone();
     let (trust_info, changed) = tokio::task::spawn_blocking(move || {
+        let _mutation = trust.lock_mutations();
         let info = trust.revoke(&name_for_task)?;
-        let (changed, _) = trust.apply_reload(&registry, &accounts);
+        let (changed, _) = trust.reload_locked(&registry, &accounts);
         Ok::<_, CoreError>((info, changed))
     })
     .await
@@ -2831,8 +2836,9 @@ async fn set_plugin_auto_trust(
     let accounts = state.accounts.clone();
     let name_for_task = name.clone();
     let (trust_info, changed) = tokio::task::spawn_blocking(move || {
+        let _mutation = trust.lock_mutations();
         let info = trust.set_auto_trust(&name_for_task, req.auto_trust)?;
-        let (changed, _) = trust.apply_reload(&registry, &accounts);
+        let (changed, _) = trust.reload_locked(&registry, &accounts);
         Ok::<_, CoreError>((info, changed))
     })
     .await
@@ -2901,6 +2907,26 @@ async fn install_vendor_entry(
         .install(
             &req.source_id,
             &req.name,
+            req.install_token.as_deref(),
+            &state.plugin_trust,
+            state.runtime.plugins(),
+            &state.accounts,
+            &state.bus,
+        )
+        .await?;
+    Ok(Json(resp))
+}
+
+async fn rollback_vendor_entry(
+    State(state): State<Arc<AppState>>,
+    axum::Extension(grant): axum::Extension<crate::access::Grant>,
+    Json(req): Json<crossagents_api_types::RollbackVendorRequest>,
+) -> ApiResult<Json<crossagents_api_types::VendorSourcesResponse>> {
+    require_person_grant(&grant, "roll back the official Codex efforts overlay")?;
+    let resp = state
+        .vendor_sources
+        .rollback(
+            req,
             &state.plugin_trust,
             state.runtime.plugins(),
             &state.accounts,
@@ -2922,6 +2948,8 @@ async fn uninstall_vendor_entry(
         .vendor_sources
         .uninstall(
             &req.name,
+            req.revision.as_deref(),
+            req.uninstall_token.as_deref(),
             &state.plugin_trust,
             state.runtime.plugins(),
             &state.accounts,

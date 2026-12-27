@@ -53,6 +53,13 @@ use crate::{
 pub const MANIFEST: &str = "plugin.toml";
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DataOverlay {
+    name: String,
+    efforts: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
 struct Manifest {
     name: String,
     #[serde(default = "default_protocol")]
@@ -201,6 +208,51 @@ where
 
 fn default_protocol() -> String {
     "acp".into()
+}
+
+/// Validates a staged data overlay before the installer adds its own metadata files.
+/// The package must contain just one regular `plugin.toml`, for the expected built-in vendor.
+/// Efforts are 1 to 16 unique slugs, in the order given in the manifest.
+pub fn load_data_overlay_in(
+    plugin_dir: &Path,
+    expected_name: &str,
+) -> Result<(String, PluginConfig, PathBuf), String> {
+    const MAX_EFFORTS: usize = 16;
+
+    let path = plugin_dir.join(MANIFEST);
+    for entry in std::fs::read_dir(plugin_dir).map_err(|err| err.to_string())? {
+        let entry = entry.map_err(|err| err.to_string())?;
+        if entry.file_name() != MANIFEST
+            || !entry.file_type().map_err(|err| err.to_string())?.is_file()
+        {
+            return Err(format!(
+                "data overlay must contain only a regular {MANIFEST}"
+            ));
+        }
+    }
+    let text =
+        std::fs::read_to_string(&path).map_err(|err| format!("{}: {err}", path.display()))?;
+    let DataOverlay { name, efforts } = toml::from_str(&text).map_err(|err| err.to_string())?;
+    if name != expected_name || crate::builtin::config(&name).is_none() {
+        return Err(format!(
+            "data overlay name {name:?} must match the expected built-in vendor {expected_name:?}"
+        ));
+    }
+    if !(1..=MAX_EFFORTS).contains(&efforts.len()) {
+        return Err(format!("data overlay must list 1 to {MAX_EFFORTS} efforts"));
+    }
+    for (index, effort) in efforts.iter().enumerate() {
+        crossagents_core::validate_slug(effort).map_err(|err| format!("invalid effort: {err}"))?;
+        if efforts[..index].contains(effort) {
+            return Err(format!("duplicate effort {effort:?}"));
+        }
+    }
+    let config = PluginConfig {
+        efforts,
+        plugin_dir: Some(plugin_dir.to_path_buf()),
+        ..Default::default()
+    };
+    Ok((name, config, path))
 }
 
 /// Loads a single plugin directory's `plugin.toml`, resolving relative executable paths
@@ -352,6 +404,114 @@ mod tests {
         let d = dir.join(name);
         std::fs::create_dir_all(&d).unwrap();
         std::fs::write(d.join(MANIFEST), body).unwrap();
+    }
+
+    #[test]
+    fn a_data_overlay_is_one_regular_manifest_for_the_expected_built_in() {
+        let package = tempfile::tempdir().unwrap();
+        let path = package.path().join(MANIFEST);
+        assert!(load_data_overlay_in(package.path(), "codex").is_err());
+
+        std::fs::create_dir(&path).unwrap();
+        assert!(load_data_overlay_in(package.path(), "codex").is_err());
+        std::fs::remove_dir(&path).unwrap();
+
+        std::fs::write(&path, "name = 'codex'\nefforts = ['medium', 'xhigh']").unwrap();
+        let entry = load_data_overlay_in(package.path(), "codex").unwrap();
+        assert_eq!(entry, load_manifest_in(package.path()).unwrap());
+        assert_eq!(entry.1.efforts, ["medium", "xhigh"]);
+        assert!(!entry.1.requires_trust(true));
+        assert!(load_data_overlay_in(package.path(), "claude").is_err());
+
+        let nested = package.path().join("more");
+        std::fs::create_dir(&nested).unwrap();
+        std::fs::copy(&path, nested.join(MANIFEST)).unwrap();
+        assert!(load_data_overlay_in(package.path(), "codex").is_err());
+        std::fs::remove_file(nested.join(MANIFEST)).unwrap();
+        std::fs::remove_dir(nested).unwrap();
+        std::fs::write(package.path().join("script.js"), "").unwrap();
+        assert!(load_data_overlay_in(package.path(), "codex").is_err());
+
+        std::fs::remove_file(package.path().join("script.js")).unwrap();
+        std::fs::write(&path, "name = 'unknown'\nefforts = ['low']").unwrap();
+        assert!(load_data_overlay_in(package.path(), "unknown").is_err());
+    }
+
+    #[test]
+    fn a_data_overlay_rejects_fields_outside_its_schema() {
+        let package = tempfile::tempdir().unwrap();
+        let path = package.path().join(MANIFEST);
+        for field in [
+            "unexpected = true",
+            "command = ['shell']",
+            "native_command = ['shell']",
+            "script = 'run.js'",
+            "driver = 'codex-native'",
+            "protocol = 'driver-rpc'",
+            "account_adapter = ['node', 'account.js']",
+            "[account]\ncommand = ['shell']",
+            "api_host = 'https://example.com'",
+            "default_egress = 'proxy_only'",
+            "models = ['fixed-model']",
+            "[models]\nefforts = ['low']",
+            "[install]\ndocs = 'https://example.com'",
+            "[commands]\ncommand_dirs = ['scripts']",
+            "[locate]\ncommands = ['shell']",
+        ] {
+            std::fs::write(&path, format!("name = 'codex'\nefforts = ['low']\n{field}")).unwrap();
+            let err = load_data_overlay_in(package.path(), "codex").unwrap_err();
+            assert!(err.contains("unknown field"), "{field}: {err}");
+        }
+        // The general manifest still accepts fields it recognizes and ignores unrecognized ones.
+        std::fs::write(
+            &path,
+            "name = 'codex'\nmodels = ['fixed']\nunexpected = true",
+        )
+        .unwrap();
+        assert_eq!(
+            load_manifest_in(package.path()).unwrap().1.models,
+            ["fixed"]
+        );
+    }
+
+    #[test]
+    fn a_data_overlay_requires_a_bounded_list_of_unique_effort_slugs() {
+        let package = tempfile::tempdir().unwrap();
+        let path = package.path().join(MANIFEST);
+        for field in [
+            "",
+            "efforts = []",
+            "efforts = 'low'",
+            "efforts = [1]",
+            "efforts = ['']",
+            "efforts = ['low', 'low']",
+            "efforts = ['high effort']",
+            "efforts = ['HIGH']",
+            "efforts = ['--flag']",
+            "efforts = ['high;run']",
+            "efforts = ['https://example.com']",
+            "efforts = ['abcdefghijklmnopqrstuvwxyz0123456']",
+            "efforts = ['low']\nefforts = ['high']",
+        ] {
+            std::fs::write(&path, format!("name = 'codex'\n{field}")).unwrap();
+            assert!(
+                load_data_overlay_in(package.path(), "codex").is_err(),
+                "{field}"
+            );
+        }
+
+        let efforts: Vec<_> = (1..=17).map(|index| format!("level-{index}")).collect();
+        for count in [16, 17] {
+            std::fs::write(
+                &path,
+                format!("name = 'codex'\nefforts = {:?}", &efforts[..count]),
+            )
+            .unwrap();
+            assert_eq!(
+                load_data_overlay_in(package.path(), "codex").is_ok(),
+                count == 16
+            );
+        }
     }
 
     #[test]

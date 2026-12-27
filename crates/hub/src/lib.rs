@@ -126,6 +126,14 @@ impl RunningHub {
 /// Starts the hub: takes the single-instance lock, opens the store, binds the API and
 /// writes `hub.json`. Returns once the hub is accepting connections.
 pub async fn start(config: HubConfig) -> Result<RunningHub> {
+    let vendor_sources = vendor_source::VendorSources::load(config.paths.home.clone());
+    start_with_sources(config, vendor_sources).await
+}
+
+pub(crate) async fn start_with_sources(
+    config: HubConfig,
+    vendor_sources: vendor_source::VendorSources,
+) -> Result<RunningHub> {
     let paths = config.paths.clone();
     std::fs::create_dir_all(&paths.home)
         .with_context(|| format!("cannot create {}", paths.home.display()))?;
@@ -187,11 +195,12 @@ pub async fn start(config: HubConfig) -> Result<RunningHub> {
             vendor.to_owned(),
         ])
     };
-    let plugin_trust = Arc::new(plugin_trust::PluginTrust::load(
+    let plugin_trust = Arc::new(plugin_trust::PluginTrust::with_official(
         paths.home.clone(),
         config.plugins.clone(),
+        vendor_sources.official_store(),
     ));
-    let (trusted_dir_plugins, plugin_warnings) = plugin_trust.scan();
+    let (trusted_dir_plugins, plugin_warnings) = plugin_trust.initial_scan();
     for warning in &plugin_warnings {
         tracing::warn!("skipping plugin: {warning}");
     }
@@ -487,7 +496,7 @@ pub async fn start(config: HubConfig) -> Result<RunningHub> {
         installer: Arc::new(install::Installer::new()),
         refresher,
         plugin_trust,
-        vendor_sources: Arc::new(vendor_source::VendorSources::load(paths.home.clone())),
+        vendor_sources: Arc::new(vendor_sources),
         hub_updater: Arc::new(hub_update::HubUpdater::new(
             paths.home.clone(),
             bus.clone(),

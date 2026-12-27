@@ -12,10 +12,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use anyhow::{Result, ensure};
-use crossagents_api_types::{PluginTrustInfo, PluginTrustStatus};
+use crossagents_api_types::{PluginTrustInfo, PluginTrustStatus, VendorRelease};
 use crossagents_core::CoreError;
 use crossagents_plugins::{ExternalAccountProvider, PluginConfig, PluginRegistry, manifest};
 use serde::{Deserialize, Serialize};
@@ -23,6 +23,7 @@ use sha2::{Digest, Sha256};
 
 use crate::accounts::Accounts;
 use crate::extensions::snapshot::{MAX_BYTES, metadata, remove};
+use crate::vendor_source::official::{OfficialStore, Overlay, Release};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct TrustRecord {
@@ -48,15 +49,43 @@ struct State {
     pending_only: BTreeMap<String, PendingExternal>,
 }
 
+enum CodexSelection {
+    BuiltIn,
+    Local,
+    Official(Release, Box<Overlay>),
+}
+
+impl CodexSelection {
+    fn public(&self) -> VendorRelease {
+        match self {
+            Self::BuiltIn => VendorRelease::BuiltIn,
+            Self::Local => VendorRelease::Local,
+            Self::Official(release, _) => release.public(),
+        }
+    }
+}
+
 /// Manages `<home>/plugins/`, `<home>/plugin-versions/`, and `<home>/plugins-trust.json`.
 pub struct PluginTrust {
     home: PathBuf,
     config_plugins: BTreeMap<String, PluginConfig>,
     state: Mutex<State>,
+    mutations: Mutex<()>,
+    pub(crate) official: OfficialStore,
+    codex_release: Mutex<CodexSelection>,
 }
 
 impl PluginTrust {
     pub fn load(home: PathBuf, config_plugins: BTreeMap<String, PluginConfig>) -> Self {
+        let official = OfficialStore::new(home.clone());
+        Self::with_official(home, config_plugins, official)
+    }
+
+    pub(crate) fn with_official(
+        home: PathBuf,
+        config_plugins: BTreeMap<String, PluginConfig>,
+        official: OfficialStore,
+    ) -> Self {
         let trust_file = home.join("plugins-trust.json");
         let mut records: BTreeMap<String, TrustRecord> = fs::read(&trust_file)
             .ok()
@@ -77,6 +106,9 @@ impl PluginTrust {
                 records,
                 ..State::default()
             }),
+            mutations: Mutex::new(()),
+            official,
+            codex_release: Mutex::new(CodexSelection::BuiltIn),
         }
     }
 
@@ -111,6 +143,85 @@ impl PluginTrust {
     /// Approved trust-gated plugins are loaded strictly from their sealed snapshot directories
     /// under `<home>/plugin-versions/<name>/<fp>/` so source edits cannot affect live execution
     /// until explicitly re-approved.
+    pub(crate) fn lock_mutations(&self) -> MutexGuard<'_, ()> {
+        self.mutations.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    pub(crate) fn codex_release(&self) -> VendorRelease {
+        self.codex_release
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .public()
+    }
+
+    pub(crate) fn codex_is_current(&self, expected: Option<&Release>) -> bool {
+        let selected = self.codex_release.lock().unwrap_or_else(|p| p.into_inner());
+        match &*selected {
+            CodexSelection::BuiltIn => expected.is_none(),
+            CodexSelection::Official(release, _) => expected == Some(release),
+            CodexSelection::Local => false,
+        }
+    }
+
+    pub(crate) fn check_official_slot(&self) -> anyhow::Result<()> {
+        self.official.check_target()?;
+        ensure!(
+            !self
+                .config_plugins
+                .get("codex")
+                .is_some_and(|cfg| !cfg.efforts.is_empty()),
+            "Codex efforts are configured in config.toml"
+        );
+        Ok(())
+    }
+
+    fn verified_official(&self) -> anyhow::Result<Option<(Release, Overlay)>> {
+        match self.official.recover_active()? {
+            Some(active) => {
+                self.check_official_slot()?;
+                Ok(Some(active))
+            }
+            None => Ok(None),
+        }
+    }
+
+    fn assemble(
+        &self,
+        official: anyhow::Result<Option<(Release, Overlay)>>,
+    ) -> (Vec<Overlay>, Vec<String>, CodexSelection) {
+        let (mut trusted, mut warnings) = self.scan();
+        let release = match official {
+            Ok(Some((release, overlay))) => {
+                trusted.retain(|(name, _, _)| name != &overlay.0);
+                trusted.push(overlay.clone());
+                CodexSelection::Official(release, Box::new(overlay))
+            }
+            other => {
+                if let Err(err) = other {
+                    warnings.push(format!("skipping official Codex overlay: {err:#}"));
+                }
+                if trusted.iter().any(|(name, _, _)| name == "codex")
+                    || self
+                        .config_plugins
+                        .get("codex")
+                        .is_some_and(|cfg| !cfg.efforts.is_empty())
+                {
+                    CodexSelection::Local
+                } else {
+                    CodexSelection::BuiltIn
+                }
+            }
+        };
+        (trusted, warnings, release)
+    }
+
+    pub(crate) fn initial_scan(&self) -> (Vec<Overlay>, Vec<String>) {
+        let _mutation = self.lock_mutations();
+        let (trusted, warnings, release) = self.assemble(self.verified_official());
+        *self.codex_release.lock().unwrap_or_else(|p| p.into_inner()) = release;
+        (trusted, warnings)
+    }
+
     pub fn scan(&self) -> (Vec<(String, PluginConfig, PathBuf)>, Vec<String>) {
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         let mut trusted = Vec::new();
@@ -336,9 +447,45 @@ impl PluginTrust {
         registry: &PluginRegistry,
         accounts: &Accounts,
     ) -> (Vec<String>, Vec<String>) {
-        let (trusted, warnings) = self.scan();
+        let _mutation = self.lock_mutations();
+        self.reload_locked(registry, accounts)
+    }
+
+    pub(crate) fn reload_locked(
+        &self,
+        registry: &PluginRegistry,
+        accounts: &Accounts,
+    ) -> (Vec<String>, Vec<String>) {
+        let official = self.verified_official();
+        if let Err(err) = &official
+            && self.check_official_slot().is_ok()
+        {
+            let selected = self.codex_release.lock().unwrap_or_else(|p| p.into_inner());
+            if let CodexSelection::Official(release, overlay) = &*selected {
+                // The recovery pointer could not be committed. Keep the last parsed
+                // overlay active during this process, and retry on another reload.
+                let retained = (release.clone(), overlay.as_ref().clone());
+                drop(selected);
+                let (changed, mut warnings) =
+                    self.reload_with_official(registry, accounts, Ok(Some(retained)));
+                warnings.push(format!("retaining current Codex overlay: {err:#}"));
+                return (changed, warnings);
+            }
+        }
+        self.reload_with_official(registry, accounts, official)
+    }
+
+    /// The managed switch passes its already verified configuration after committing its pointer.
+    pub(crate) fn reload_with_official(
+        &self,
+        registry: &PluginRegistry,
+        accounts: &Accounts,
+        official: anyhow::Result<Option<(Release, Overlay)>>,
+    ) -> (Vec<String>, Vec<String>) {
+        let (trusted, warnings, release) = self.assemble(official);
         let changed = registry.reload(&self.config_plugins, &trusted);
         sync_external_accounts(registry, accounts);
+        *self.codex_release.lock().unwrap_or_else(|p| p.into_inner()) = release;
         (changed, warnings)
     }
 
@@ -471,12 +618,14 @@ impl PluginTrust {
             return Ok(());
         }
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        let removed = state.records.remove(name).is_some();
+        if state.records.contains_key(name) {
+            let mut records = state.records.clone();
+            records.remove(name);
+            self.save(&records)?;
+            state.records = records;
+        }
         state.infos.remove(name);
         state.pending_only.remove(name);
-        if removed {
-            self.save(&state.records)?;
-        }
         drop(state);
         let snap_root = self.versions_dir().join(name);
         if snap_root.exists() {
@@ -525,11 +674,18 @@ struct Snapshot {
     path: PathBuf,
 }
 
-fn hash_dir(root: &Path) -> Result<String> {
+pub(crate) fn hash_dir(root: &Path) -> Result<String> {
+    hash_dir_except(root, None)
+}
+
+pub(crate) fn hash_dir_except(root: &Path, excluded: Option<&str>) -> Result<String> {
     let files = metadata(root)?;
     let mut hash = Sha256::new();
     let mut bytes = 0u64;
     for (path, (len, _)) in &files {
+        if excluded == Some(path.as_str()) {
+            continue;
+        }
         hash.update((path.len() as u64).to_le_bytes());
         hash.update(path.as_bytes());
         hash.update(len.to_le_bytes());

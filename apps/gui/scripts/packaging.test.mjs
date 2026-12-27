@@ -56,6 +56,13 @@ test("shared desktop Hub route allowlist validates cleanly and blocks sensitive 
   assert.ok(allowed("POST", "/v1/hub/update/check"));
   assert.ok(allowed("POST", "/v1/hub/update/apply"));
   assert.ok(!allowed("POST", "/v1/hub/update"));
+  const vendorRollback = "/v1/vendor-sources/rollback";
+  assert.ok(allowed("POST", vendorRollback));
+  assert.ok(!allowed("GET", vendorRollback));
+  assert.ok(!allowed("POST", `${vendorRollback}-all`));
+  assert.ok(!allowed("POST", `${vendorRollback}/other`));
+  assert.deepEqual(routes.filter((r) => r.method === "POST" && new RegExp(r.path).test(vendorRollback))
+    .map((r) => r.level), ["admin"]);
   assert.ok(!allowed("GET", "/v1/browser/requests/abc/claim"));
   assert.ok(!allowed("POST", "/v1/browser/requests"));
   assert.ok(!allowed("POST", "/v1/shutdown"));

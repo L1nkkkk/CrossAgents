@@ -91,6 +91,7 @@ pub fn required(method: &Method, pattern: &str) -> Level {
             // plugins and can auto-approve official signed adapters.
             | ("POST", "/v1/vendor-sources/sync")
             | ("POST", "/v1/vendor-sources/install")
+            | ("POST", "/v1/vendor-sources/rollback")
             | ("POST", "/v1/vendor-sources/uninstall")
             | ("POST", "/v1/vendor-sources/sources")
             | ("DELETE", "/v1/vendor-sources/sources/{id}")
@@ -298,6 +299,10 @@ mod tests {
         );
         assert_eq!(
             required(&Method::POST, "/v1/vendor-sources/install"),
+            Level::Admin
+        );
+        assert_eq!(
+            required(&Method::POST, "/v1/vendor-sources/rollback"),
             Level::Admin
         );
         assert_eq!(
