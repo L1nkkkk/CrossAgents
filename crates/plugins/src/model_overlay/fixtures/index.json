@@ -1,0 +1,20 @@
+{
+  "schema": 1,
+  "vendors": [],
+  "model_overlays_v1": [
+    {
+      "name": "codex", "kind": "overlay", "version": "2.0.0", "min_hub_version": "0.4.9",
+      "files": [{
+        "path": "models.json", "url": "overlays/models/v1/codex/2.0.0/models.json",
+        "sha256": "305846651a5a610370c19b78732d7346462096d64a9709496cd0caab57e3ae17"
+      }]
+    },
+    {
+      "name": "claude", "kind": "overlay", "version": "1.0.0", "min_hub_version": "0.4.9",
+      "files": [{
+        "path": "models.json", "url": "overlays/models/v1/claude/1.0.0/models.json",
+        "sha256": "d1d921b80fc379f3bf5fadec4fdf313b783a5b9843e60af8acd8fcd5e5c89be5"
+      }]
+    }
+  ]
+}

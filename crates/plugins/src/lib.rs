@@ -30,6 +30,7 @@ pub mod cursor_account;
 pub mod external_account;
 pub mod gemini_account;
 pub mod manifest;
+pub mod model_overlay;
 pub mod qoder_account;
 pub mod vendor;
 pub mod version;
