@@ -154,6 +154,20 @@ pub trait Store: DeliveryStore {
         Err(CoreError::Unsupported("unavailable models".into()))
     }
 
+    /// Clear only failures predating this discovery. Check the ticket while
+    /// the conditional writes are still reversible and other writers excluded.
+    async fn clear_discovered_models(
+        &self,
+        plugin: &str,
+        account: &str,
+        models: &[&str],
+        started: DateTime<Utc>,
+        current: &(dyn Fn() -> bool + Sync),
+    ) -> Result<(), CoreError> {
+        let _ = (plugin, account, models, started, current);
+        Err(CoreError::Unsupported("guarded model discovery".into()))
+    }
+
     /// Fails with [`CoreError::Conflict`] if the name is taken.
     async fn insert_agent(&self, agent: &Agent) -> Result<(), CoreError>;
     async fn get_agent(&self, key: &AgentKey) -> Result<Agent, CoreError>;

@@ -200,11 +200,17 @@ pub(crate) async fn start_with_sources(
         config.plugins.clone(),
         vendor_sources.official_store(),
     ));
-    let (trusted_dir_plugins, plugin_warnings) = plugin_trust.initial_scan();
+    let (trusted_dir_plugins, mut plugin_warnings) = plugin_trust.initial_scan();
+    let plugins = PluginRegistry::from_sources(&config.plugins, &trusted_dir_plugins);
+    plugin_trust.models.reload(
+        &plugin_trust,
+        &plugins,
+        &trusted_dir_plugins,
+        &mut plugin_warnings,
+    );
     for warning in &plugin_warnings {
         tracing::warn!("skipping plugin: {warning}");
     }
-    let plugins = PluginRegistry::from_sources(&config.plugins, &trusted_dir_plugins);
     let mut vendor_overrides = std::collections::BTreeMap::new();
     if let Some(url) = &config.codex_usage_url {
         vendor_overrides.insert("codex.usage_url".to_owned(), url.clone());

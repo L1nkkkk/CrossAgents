@@ -81,15 +81,34 @@ struct ModelReads {
 }
 
 struct ModelRead {
-    identity: String,
+    plugin: String,
+    identity: ModelIdentity,
     ticket: u64,
+    started: DateTime<Utc>,
     at: Instant,
     loading: Option<watch::Receiver<Vec<ModelInfo>>>,
     models: Vec<ModelInfo>,
 }
 
-fn model_identity(account: &Account) -> String {
-    serde_json::to_string(account).unwrap()
+#[derive(PartialEq, Eq)]
+struct ModelIdentity {
+    account: String,
+    login: Option<(std::time::SystemTime, u64)>,
+}
+
+fn login_stamp(
+    account: &Account,
+    provider: &dyn AccountProvider,
+) -> Option<(std::time::SystemTime, u64)> {
+    let metadata = provider.model_login_file(account)?.metadata().ok()?;
+    Some((metadata.modified().ok()?, metadata.len()))
+}
+
+fn model_identity(account: &Account, provider: &dyn AccountProvider) -> ModelIdentity {
+    ModelIdentity {
+        account: serde_json::to_string(account).unwrap(),
+        login: login_stamp(account, provider),
+    }
 }
 
 /// The per-account risk record ([`crossagents_core::Health`]), shared with background reads.
@@ -149,6 +168,9 @@ pub struct Accounts {
     /// Owned by this hub instance, keyed by the full account configuration. A ticket
     /// prevents a pre-login or pre-install response from repopulating invalidated data.
     model_reads: Arc<std::sync::Mutex<ModelReads>>,
+    /// Exact plugin.changed events whose model cache invalidation already ran
+    /// synchronously with publication. Other plugin events keep their old behavior.
+    model_notices: Arc<Mutex<HashSet<u64>>>,
     /// Accounts whose status is being read in the background.
     refreshing: Arc<std::sync::Mutex<HashSet<String>>>,
     refresh_attempts: std::sync::Mutex<HashMap<String, Instant>>,
@@ -506,6 +528,7 @@ impl Accounts {
             observed: std::sync::Mutex::default(),
             statuses: Arc::default(),
             model_reads: Arc::default(),
+            model_notices: Arc::default(),
             refreshing: Arc::default(),
             refresh_attempts: std::sync::Mutex::default(),
             default_models: Arc::default(),
@@ -1938,6 +1961,13 @@ impl Accounts {
                 }
             }
             EventKind::PluginChanged { name } => {
+                {
+                    let mut notices = self.model_notices.lock().await;
+                    notices.retain(|seq| *seq >= event.seq);
+                    if notices.remove(&event.seq) {
+                        return;
+                    }
+                }
                 let Ok(provider) = self.provider(name) else {
                     return;
                 };
@@ -2951,9 +2981,19 @@ mod login_tests {
     async fn accounts_with_any(
         provider: Arc<dyn AccountProvider>,
     ) -> (Arc<Accounts>, Arc<EventBus>, tempfile::TempDir, Account) {
+        accounts_with_store(
+            provider,
+            Arc::new(SqliteStore::open_in_memory().await.unwrap()),
+        )
+        .await
+    }
+
+    async fn accounts_with_store(
+        provider: Arc<dyn AccountProvider>,
+        store: Arc<dyn Store>,
+    ) -> (Arc<Accounts>, Arc<EventBus>, tempfile::TempDir, Account) {
         let provider_name = provider.name().to_owned();
         let dir = tempfile::tempdir().unwrap();
-        let store: Arc<dyn Store> = Arc::new(SqliteStore::open_in_memory().await.unwrap());
         let bus = Arc::new(EventBus::new(store.clone()));
         let accounts = Arc::new(Accounts::new(
             bus.clone(),
@@ -3037,6 +3077,9 @@ mod login_tests {
         fn default_home(&self) -> Option<PathBuf> {
             self.home.clone()
         }
+        fn model_login_file(&self, account: &Account) -> Option<PathBuf> {
+            Some(account.home.join("auth.json"))
+        }
         async fn status(&self, account: &Account) -> AccountStatus {
             if let Some(gate) = &self.status_gate {
                 gate.acquire().await.unwrap().forget();
@@ -3070,6 +3113,138 @@ mod login_tests {
         async fn agent_env(&self, _: &Account) -> Vec<(String, String)> {
             Vec::new()
         }
+    }
+
+    #[tokio::test]
+    async fn codex_models_do_not_follow_an_external_login_change_in_the_same_home() {
+        use crossagents_plugins::codex_account::CodexAccounts;
+        let (accounts, bus, _dir, account) = accounts_with_any(Arc::new(
+            CodexAccounts::with_usage_url("http://127.0.0.1:0"),
+        ))
+        .await;
+        std::fs::create_dir_all(&account.home).unwrap();
+        let auth = account.home.join("auth.json");
+        let catalog = account.home.join("models_cache.json");
+        std::fs::write(&auth, r#"{"login":"a"}"#).unwrap();
+        std::fs::write(
+            &catalog,
+            r#"{"models":[{"slug":"only-a","visibility":"list",
+            "supported_reasoning_levels":[{"effort":"low"}]}]}"#,
+        )
+        .unwrap();
+        let mut events = bus.subscribe();
+        let initial = accounts.models(&account.id).await.unwrap();
+        assert_eq!(initial[0].efforts, Some(vec!["low".into()]));
+        assert_eq!(accounts.offered_models("codex").await, ["only-a"]);
+        let _ = events.recv().await.unwrap();
+        std::fs::remove_file(catalog).unwrap();
+        // An empty answer for the same login is still inconclusive.
+        assert_eq!(accounts.models(&account.id).await.unwrap(), initial);
+        std::fs::write(&auth, r#"{"login":"second"}"#).unwrap();
+        assert!(accounts.models(&account.id).await.unwrap().is_empty());
+        let event = tokio::time::timeout(Duration::from_secs(2), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(event.kind, EventKind::AccountQuotaUpdated { id } if id == account.id));
+        assert!(accounts.offered_models("codex").await.is_empty());
+        assert!(accounts.offered_model_efforts("codex").await.is_empty());
+        assert!(
+            accounts.quota_snapshots().await.unwrap()[0]
+                .models
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn discovery_timeout_retains_only_the_same_login_and_logout_revokes_pending_reads() {
+        let provider = Arc::new(GatedModels {
+            name: "cursor",
+            home: None,
+            status_gate: None,
+            reads: AtomicUsize::new(0),
+            gate: tokio::sync::Semaphore::new(1),
+        });
+        let (accounts, _, _dir, account) = accounts_with_any(provider.clone()).await;
+        std::fs::create_dir_all(&account.home).unwrap();
+        let auth = account.home.join("auth.json");
+        std::fs::write(&auth, "first").unwrap();
+        let initial = accounts.models(&account.id).await.unwrap();
+        let mut pending = Box::pin(accounts.models(&account.id));
+        tokio::select! {
+            _ = &mut pending => panic!("provider should be waiting"),
+            _ = wait_for(|| provider.reads.load(Ordering::SeqCst) == 2) => {}
+        }
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(31)).await;
+        tokio::time::resume();
+        assert_eq!(pending.await.unwrap(), initial);
+        let mut pending = Box::pin(accounts.models(&account.id));
+        tokio::select! {
+            _ = &mut pending => panic!("provider should be waiting"),
+            _ = wait_for(|| provider.reads.load(Ordering::SeqCst) == 3) => {}
+        }
+        std::fs::remove_file(&auth).unwrap();
+        provider.gate.add_permits(1);
+        assert!(pending.await.unwrap().is_empty());
+        assert!(accounts.offered_model_efforts("cursor").await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_cleanup_waiting_for_storage_cannot_clear_a_new_generations_failure() {
+        use crossagents_store_sqlite::sqlx;
+        let provider = Arc::new(GatedModels {
+            name: "cursor",
+            home: None,
+            status_gate: None,
+            reads: AtomicUsize::new(0),
+            gate: tokio::sync::Semaphore::new(1),
+        });
+        let db = Arc::new(SqliteStore::open_in_memory().await.unwrap());
+        let (accounts, _, _dir, account) = accounts_with_store(provider.clone(), db.clone()).await;
+        accounts.models(&account.id).await.unwrap();
+        db.record_unavailable_model("cursor", &account.id, "work", "A")
+            .await
+            .unwrap();
+        let mut old = Box::pin(accounts.models(&account.id));
+        tokio::select! {
+            _ = &mut old => panic!("provider should be waiting"),
+            _ = wait_for(|| provider.reads.load(Ordering::SeqCst) == 2) => {}
+        }
+        // Let discovery finish and poll through the ticket check into the
+        // database call while the only SQLite connection is checked out.
+        let mut connection = db.pool().acquire().await.unwrap();
+        provider.gate.add_permits(1);
+        wait_for(|| {
+            accounts.model_reads.lock().unwrap().entries[&account.id]
+                .loading
+                .is_none()
+        })
+        .await;
+        assert!(futures::poll!(&mut old).is_pending());
+        accounts.publish_model_change("cursor", || {});
+        sqlx::query("UPDATE unavailable_models SET observed_at = ?, error = 'B'")
+            .bind(Utc::now().to_rfc3339())
+            .execute(&mut *connection)
+            .await
+            .unwrap();
+        drop(connection);
+        old.await.unwrap();
+        assert_eq!(
+            db.unavailable_model("cursor", &account.id, "work")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("B")
+        );
+        provider.gate.add_permits(1);
+        accounts.models(&account.id).await.unwrap();
+        assert!(
+            db.unavailable_model("cursor", &account.id, "work")
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[tokio::test]
@@ -3156,6 +3331,62 @@ mod login_tests {
         // A different hub owns a different cache, even with the same account id.
         let (other, _, _other_dir, _) = accounts_with_any(provider.clone()).await;
         assert!(other.offered_models("cursor").await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn model_switch_revokes_late_reads_without_erasing_the_login_or_probing_paused_accounts()
+    {
+        use crossagents_api_types::ModelRefresh;
+        let provider = Arc::new(GatedModels {
+            name: "cursor",
+            home: None,
+            status_gate: None,
+            reads: AtomicUsize::new(0),
+            gate: tokio::sync::Semaphore::new(1),
+        });
+        let (accounts, bus, _dir, account) = accounts_with_any(provider.clone()).await;
+        let initial = accounts.models(&account.id).await.unwrap();
+        let mut stale = Box::pin(accounts.models(&account.id));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut stale)
+                .await
+                .is_err()
+        );
+        wait_for(|| provider.reads.load(Ordering::SeqCst) == 2).await;
+
+        let mut events = bus.subscribe();
+        accounts.publish_model_change("cursor", || {});
+        let status = Arc::new(std::sync::Mutex::new((ModelRefresh::Pending, None)));
+        accounts
+            .refresh_published_models("cursor", status.clone())
+            .await;
+        wait_for(|| provider.reads.load(Ordering::SeqCst) == 3).await;
+        let event = tokio::time::timeout(Duration::from_secs(2), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(event.kind, EventKind::PluginChanged { .. }));
+        accounts.on_event(&event).await;
+        assert_eq!(accounts.offered_models("cursor").await, ["work"]);
+        provider.gate.add_permits(1);
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), stale)
+                .await
+                .unwrap()
+                .unwrap(),
+            initial
+        );
+        assert_eq!(status.lock().unwrap().0, ModelRefresh::Pending);
+        provider.gate.add_permits(1);
+        wait_for(|| status.lock().unwrap().0 == ModelRefresh::Ready).await;
+        accounts.mark_at_risk(&account.id, "paused").await;
+        accounts.publish_model_change("cursor", || {});
+        accounts
+            .refresh_published_models("cursor", status.clone())
+            .await;
+        assert_eq!(status.lock().unwrap().0, ModelRefresh::Failed);
+        assert_eq!(accounts.models(&account.id).await.unwrap(), initial);
+        assert_eq!(provider.reads.load(Ordering::SeqCst), 3);
     }
 
     #[tokio::test]

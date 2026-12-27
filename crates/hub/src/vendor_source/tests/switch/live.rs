@@ -85,7 +85,7 @@ async fn install_live(
             .unwrap(),
     );
     let catalog = sync(hub).await;
-    let cache = load_cache(root);
+    let cache = load_cache(root, &load_sources(root));
     assert_eq!(cache[OFFICIAL_SOURCE_ID].vendors, legacy.vendors);
     println!(
         "signed overlay {version}, legacy vendors: {:?}",

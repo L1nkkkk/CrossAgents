@@ -483,6 +483,7 @@ pub trait DriverWrap: Send + Sync {
 /// Plugins by name. Cheap to clone; clones share drivers and observe [`PluginRegistry::reload`].
 #[derive(Clone)]
 pub struct PluginRegistry {
+    model_snapshots: Arc<RwLock<BTreeMap<String, Arc<model_overlay::ModelSnapshot>>>>,
     profiles: Arc<RwLock<BTreeMap<String, Arc<Profile>>>>,
     factories: Arc<DriverFactoryRegistry>,
     /// When set, `driver`, `get` and `defaults` return what it wraps; `local_driver` never does.
@@ -492,6 +493,7 @@ pub struct PluginRegistry {
 impl Default for PluginRegistry {
     fn default() -> Self {
         Self {
+            model_snapshots: Default::default(),
             profiles: Arc::new(RwLock::new(BTreeMap::new())),
             factories: Arc::new(DriverFactoryRegistry::builtin()),
             wrap: None,
@@ -681,6 +683,23 @@ impl PluginRegistry {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .get(name)
             .cloned()
+    }
+
+    /// A read never touches the file system, the driver or another login.
+    pub fn model_snapshot(&self, name: &str) -> Option<Arc<model_overlay::ModelSnapshot>> {
+        self.model_snapshots
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(name)
+            .cloned()
+    }
+
+    /// Hub-only publication point, after committing the verified selection.
+    pub fn publish_model_snapshot(&self, name: &str, snapshot: Arc<model_overlay::ModelSnapshot>) {
+        self.model_snapshots
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(name.to_owned(), snapshot);
     }
 
     pub fn contains(&self, name: &str) -> bool {

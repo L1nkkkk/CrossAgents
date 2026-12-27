@@ -635,6 +635,10 @@ impl AccountProvider for CursorAccounts {
         Ok(Vec::new())
     }
 
+    fn model_login_file(&self, account: &Account) -> Option<PathBuf> {
+        self.auth_file(account)
+    }
+
     /// The models the CLI listed when the status was last read; the description's list
     /// when it could not.
     async fn models(&self, account: &Account) -> Vec<ModelInfo> {

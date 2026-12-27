@@ -367,7 +367,7 @@ async fn install_preflight_blocks_downloads_and_preserves_unsigned_approval() {
     let store: Arc<dyn crossagents_core::Store> =
         Arc::new(SqliteStore::open_in_memory().await.unwrap());
     let bus = Arc::new(EventBus::new(store));
-    let accounts = Accounts::new(bus.clone(), vec![], home.join("accounts"));
+    let accounts = Arc::new(Accounts::new(bus.clone(), vec![], home.join("accounts")));
     let install = || {
         sources.install(
             SOURCE_ID,
@@ -447,4 +447,249 @@ async fn install_preflight_blocks_downloads_and_preserves_unsigned_approval() {
         scan_installed_markers(&home.join("plugins"))[VENDOR_NAME].version,
         "1.0.0"
     );
+}
+
+#[test]
+fn relative_downloads_use_the_index_directory_but_local_paths_cannot_escape() {
+    let base = Url::parse("https://example.test/overlays/catalog/index.json").unwrap();
+    let mut catalog = index("1.0.0", None);
+    let mut dirty = Vec::new();
+    for (path, url) in [
+        ("plugin.toml", "../codex/1.0.0/plugin.toml"),
+        ("plugin.toml", "%2e%2E/models/v1/claude/plugin.toml"),
+        ("plugin.toml", ".%2e/codex/1.0.0/plugin.toml"),
+        ("../plugin.toml", "../../vendors/test/plugin.toml"),
+    ] {
+        let file = &mut catalog.vendors[0].files[0];
+        file.path = path.into();
+        file.url = url.into();
+        assert!(parse_index(&serde_json::to_vec(&catalog).unwrap(), false, &base).is_err());
+        dirty.push(catalog.vendors[0].clone());
+    }
+    let mut safe = index("1.0.0", None).vendors.remove(0);
+    safe.files[0].url = "../../vendors/test/plugin.toml".into();
+    dirty.push(safe.clone());
+    let dir = tempfile::tempdir().unwrap();
+    let sources = [SourceConfig {
+        url: base.into(),
+        ..config()
+    }];
+    let path = dir.path().join(CACHE_FILE);
+    fs::write(
+        &path,
+        serde_json::to_vec(&serde_json::json!({
+            "test-source": {
+                "vendors": dirty,
+                "fetched_from": "https://example.test/index.json",
+                "display_base": "https://example.test/index.json"
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        load_cache(dir.path(), &sources)[SOURCE_ID].vendors,
+        [safe.clone()]
+    );
+    let repaired: BTreeMap<String, CachedSource> =
+        serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    assert_eq!(repaired[SOURCE_ID].vendors, [safe]);
+}
+
+#[tokio::test]
+async fn ordinary_parent_urls_survive_sync_downgrade_restart_and_install() {
+    let (key, key_id, public_key) = make_minisign_keypair(73);
+    const QODER: &str = "name = \"qoder-cn\"\napi_host = \"patched.example.test\"\n";
+    let mut catalog = index("1.0.0", None);
+    let mut qoder = catalog.vendors[0].clone();
+    qoder.name = "qoder-cn".into();
+    qoder.kind = VendorCatalogKind::Overlay;
+    qoder.files[0].url = "../vendors/qoder-cn/plugin.toml".into();
+    qoder.files[0].sha256 = sha256_hex(QODER.as_bytes());
+    catalog.vendors.push(qoder);
+    let bytes = serde_json::to_vec(&catalog).unwrap();
+    let sig = sign_minisign(&key, key_id, &bytes, true);
+    let app = Router::new()
+        .route("/catalog/index.json", get(move || async move { bytes }))
+        .route("/catalog/index.json.sig", get(move || async move { sig }))
+        .route("/catalog/plugin.toml", get(|| async { PLUGIN_TOML }))
+        .route("/vendors/qoder-cn/plugin.toml", get(|| async { QODER }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async { stopped.await.unwrap() })
+            .await
+            .unwrap()
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_path_buf();
+    let source = SourceConfig {
+        url: format!("http://{addr}/catalog/index.json"),
+        public_key: Some(public_key),
+        ..config()
+    };
+    let trust = PluginTrust::load(home.clone(), BTreeMap::new());
+    let sources = VendorSources::with_sources(home.clone(), vec![source.clone()]);
+    let synced = sources.sync(Some(SOURCE_ID), &trust).await.unwrap();
+    assert!(synced.sources[0].signature_verified);
+    assert_eq!(synced.entries.len(), 2);
+    let old: BTreeMap<String, CachedSource> =
+        serde_json::from_slice(&fs::read(home.join(CACHE_FILE)).unwrap()).unwrap();
+    assert_eq!(old[SOURCE_ID].vendors, catalog.vendors);
+    drop(sources);
+    let restarted = VendorSources::load(home.clone());
+    assert_eq!(restarted.snapshot(&trust).entries.len(), 2);
+    assert!(restarted.prepare_install(SOURCE_ID, "qoder-cn").is_err());
+    restarted.sync(Some(SOURCE_ID), &trust).await.unwrap();
+    let registry = PluginRegistry::from_sources(&BTreeMap::new(), &[]);
+    let bus = Arc::new(EventBus::new(Arc::new(
+        SqliteStore::open_in_memory().await.unwrap(),
+    )));
+    let accounts = Arc::new(Accounts::new(bus.clone(), vec![], home.join("accounts")));
+    for (name, expected) in [("qoder-cn", QODER), (VENDOR_NAME, PLUGIN_TOML)] {
+        restarted
+            .install(SOURCE_ID, name, None, &trust, &registry, &accounts, &bus)
+            .await
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(home.join("plugins").join(name).join("plugin.toml")).unwrap(),
+            expected
+        );
+    }
+
+    // The missing primary would put both relative URLs under overlays/models.
+    // The actual mirror is safe. Old Hubs must not rebase its URLs on the primary.
+    let mirror_home = tempfile::tempdir().unwrap();
+    let home = mirror_home.path().to_path_buf();
+    let trust = PluginTrust::load(home.clone(), BTreeMap::new());
+    let mirrored = SourceConfig {
+        url: format!("http://{addr}/overlays/models/catalog/index.json"),
+        mirrors: vec![source.url.clone()],
+        ..source
+    };
+    let sources = VendorSources::with_sources(home.clone(), vec![mirrored]);
+    let synced = sources.sync(Some(SOURCE_ID), &trust).await.unwrap();
+    assert!(synced.sources[0].signature_verified);
+    assert_eq!(synced.entries.len(), 2);
+    let plan = sources.prepare_install(SOURCE_ID, "qoder-cn").unwrap();
+    assert_eq!(plan.base_url().path(), "/catalog/index.json");
+    assert_eq!(plan.entry().files[0].url, "../vendors/qoder-cn/plugin.toml");
+    let mut expected = catalog.vendors;
+    expected[0].files[0].url = format!("http://{addr}/catalog/plugin.toml");
+    expected[1].files[0].url = format!("http://{addr}/vendors/qoder-cn/plugin.toml");
+    let check_legacy = || {
+        let old: BTreeMap<String, CachedSource> =
+            serde_json::from_slice(&fs::read(home.join(CACHE_FILE)).unwrap()).unwrap();
+        assert_eq!(old[SOURCE_ID].vendors, expected);
+        assert!(old[SOURCE_ID].current.is_none());
+        assert!(old[SOURCE_ID].display_base.is_none());
+    };
+    check_legacy();
+
+    stop.send(()).unwrap();
+    server.await.unwrap();
+    let offline = sources.sync(Some(SOURCE_ID), &trust).await.unwrap();
+    assert!(offline.sources[0].last_error.is_some());
+    assert!(!offline.sources[0].signature_verified);
+    assert_eq!(offline.entries.len(), 2);
+    assert!(sources.with_current_install(&plan, || Ok(())).is_err());
+    check_legacy();
+    let restarted = VendorSources::load(home.clone());
+    assert_eq!(restarted.snapshot(&trust).entries.len(), 2);
+    assert_eq!(
+        restarted.state.lock().unwrap().cache[SOURCE_ID].vendors,
+        expected
+    );
+    for name in [VENDOR_NAME, "qoder-cn"] {
+        assert!(sources.prepare_install(SOURCE_ID, name).is_err());
+        assert!(restarted.prepare_install(SOURCE_ID, name).is_err());
+    }
+}
+
+#[test]
+fn repairs_downgrade_cache_without_granting_an_install_or_hiding_qoder() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut qoder = index("1.0.0", None).vendors.remove(0);
+    qoder.name = "qoder-cn".into();
+    qoder.files[0].url = "qoder-cn/plugin.toml".into();
+    let mut polluted = vec![qoder.clone()];
+    for (name, path, url) in [
+        ("codex", "plugin.toml", "plugin.toml"),
+        ("models:codex", "plugin.toml", "plugin.toml"),
+        ("claude", "models.json", "x.json"),
+        (
+            "parent",
+            "plugin.toml",
+            "overlays/tmp/../codex/1.0.0/plugin.toml",
+        ),
+        (
+            "encoded",
+            "plugin.toml",
+            "overlays/tmp/%2E%2e/models/v1/plugin.toml",
+        ),
+        (
+            "spoof",
+            "plugin.toml",
+            "overlays/models/v1/claude/1.0.0/plugin.toml",
+        ),
+        (
+            "renamed",
+            "plugin.toml",
+            "https://example.test/overlays/codex/1.0.0/plugin.toml",
+        ),
+        (
+            "payload",
+            "plugin.toml",
+            "https://example.test/other/models.json?x=1",
+        ),
+    ] {
+        let mut item = qoder.clone();
+        item.name = name.into();
+        item.files[0].path = path.into();
+        item.files[0].url = url.into();
+        polluted.push(item);
+    }
+    let path = dir.path().join(CACHE_FILE);
+    fs::write(
+        &path,
+        serde_json::to_vec(&serde_json::json!({
+            "official":{"vendors":polluted, "signature_verified":true, "model_overlays_v1":[{}]}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let home = dir.path().to_path_buf();
+    let sources = VendorSources::load(home.clone());
+    let trust = PluginTrust::load(home, BTreeMap::new());
+    let snapshot = sources.snapshot(&trust);
+    assert_eq!(snapshot.entries.len(), 1);
+    assert_eq!(snapshot.entries[0].name, "qoder-cn");
+    assert!(
+        sources
+            .prepare_install(OFFICIAL_SOURCE_ID, "qoder-cn")
+            .is_err()
+    );
+    let raw = fs::read_to_string(path).unwrap();
+    assert!(!raw.contains("models") && !raw.contains("codex"));
+    let legacy: BTreeMap<String, CachedSource> = serde_json::from_str(&raw).unwrap();
+    sources
+        .save_cache(
+            &BTreeMap::from([(
+                OFFICIAL_SOURCE_ID.into(),
+                CachedSource {
+                    vendors: polluted,
+                    ..Default::default()
+                },
+            )]),
+            &[SourceConfig::official_default()],
+        )
+        .unwrap();
+    let saved: BTreeMap<String, CachedSource> =
+        serde_json::from_slice(&fs::read(dir.path().join(CACHE_FILE)).unwrap()).unwrap();
+    assert_eq!(saved["official"].vendors, legacy["official"].vendors);
+    assert_eq!(legacy["official"].vendors, [qoder]);
+    assert!(legacy["official"].current.is_none());
 }

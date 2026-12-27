@@ -1,4 +1,5 @@
 mod live;
+mod model_switch;
 
 use super::*;
 use crossagents_api_types::{ListPluginsResponse, PluginTrustStatus, RollbackVendorRequest};
@@ -96,6 +97,21 @@ impl Fixture {
                         let index: Value = serde_json::from_slice(&body.0).unwrap();
                         assert_eq!(index["codex_efforts"]["version"], version);
                         body.2.clone()
+                    }
+                }),
+            )
+            .route(
+                "/overlays/models/v1/{vendor}/{version}/models.json",
+                get({
+                    let feed = feed.clone();
+                    move || async move {
+                        let payload = feed.body.lock().unwrap().2.clone();
+                        feed.downloads.fetch_add(1, Ordering::Relaxed);
+                        if feed.pause.swap(false, Ordering::SeqCst) {
+                            feed.started.notify_one();
+                            feed.resume.notified().await;
+                        }
+                        payload
                     }
                 }),
             )
@@ -257,8 +273,9 @@ fn managed_entry_is_invisible_to_legacy_and_custom_catalogs() {
     let legacy: VendorIndex = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(legacy.vendors.len(), 1);
     assert_eq!(legacy.vendors[0].name, "qoder-cn");
-    assert_eq!(parse_index(&bytes, false).unwrap(), legacy);
-    assert_eq!(parse_index(&bytes, true).unwrap().vendors.len(), 2);
+    let base = Url::parse(OFFICIAL_SOURCE_URL).unwrap();
+    assert_eq!(parse_index(&bytes, false, &base).unwrap(), legacy);
+    assert_eq!(parse_index(&bytes, true, &base).unwrap().vendors.len(), 2);
     for (field, bad) in [
         ("name", json!("other")),
         ("kind", json!("vendor")),
@@ -266,10 +283,10 @@ fn managed_entry_is_invisible_to_legacy_and_custom_catalogs() {
     ] {
         let mut invalid = data.clone();
         invalid["codex_efforts"][field] = bad;
-        assert!(parse_index(&serde_json::to_vec(&invalid).unwrap(), true).is_err());
+        assert!(parse_index(&serde_json::to_vec(&invalid).unwrap(), true, &base).is_err());
     }
     data["vendors"][0]["name"] = json!("codex");
-    assert!(parse_index(&serde_json::to_vec(&data).unwrap(), true).is_err());
+    assert!(parse_index(&serde_json::to_vec(&data).unwrap(), true, &base).is_err());
 }
 
 async fn cli_origin(hub: &crate::RunningHub) -> String {
@@ -1042,7 +1059,7 @@ async fn failed_commit_and_corrupt_releases_preserve_active_and_block_bypass() {
     let registry = PluginRegistry::from_sources(&BTreeMap::new(), &[]);
     let store = Arc::new(SqliteStore::open_in_memory().await.unwrap());
     let bus = Arc::new(EventBus::new(store));
-    let accounts = Accounts::new(bus.clone(), vec![], home.join("accounts"));
+    let accounts = Arc::new(Accounts::new(bus.clone(), vec![], home.join("accounts")));
     let apply = |token: String| {
         let sources = &sources;
         let trust = &trust;

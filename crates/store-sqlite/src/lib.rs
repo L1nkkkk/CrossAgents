@@ -466,8 +466,8 @@ impl Store for SqliteStore {
     ) -> Result<(), CoreError> {
         // Avoid acquiring SQLite's exclusive write lock on every model refresh when no row exists
         // (the common case when accounts report dozens of healthy models).
-        let exists: Option<i64> = sqlx::query_scalar(
-            "SELECT 1 FROM unavailable_models WHERE plugin = ? AND account = ? AND model = ? LIMIT 1",
+        let observed: Option<String> = sqlx::query_scalar(
+            "SELECT observed_at FROM unavailable_models WHERE plugin = ? AND account = ? AND model = ?",
         )
         .bind(plugin)
         .bind(account)
@@ -475,19 +475,70 @@ impl Store for SqliteStore {
         .fetch_optional(&self.pool)
         .await
         .map_err(storage)?;
-        if exists.is_none() {
+        let Some(observed) = observed else {
             return Ok(());
-        }
+        };
         sqlx::query(
-            "DELETE FROM unavailable_models WHERE plugin = ? AND account = ? AND model = ?",
+            "DELETE FROM unavailable_models WHERE plugin = ? AND account = ? AND model = ? AND observed_at = ?",
         )
         .bind(plugin)
         .bind(account)
         .bind(model)
+        .bind(observed)
         .execute(&self.pool)
         .await
         .map_err(storage)?;
         Ok(())
+    }
+
+    async fn clear_discovered_models(
+        &self,
+        plugin: &str,
+        account: &str,
+        models: &[&str],
+        started: DateTime<Utc>,
+        current: &(dyn Fn() -> bool + Sync),
+    ) -> Result<(), CoreError> {
+        // One read per account, no SQLite writer for healthy logins. Existing
+        // observed_at strings have variable fractional precision.
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT model, observed_at FROM unavailable_models WHERE plugin = ? AND account = ?",
+        )
+        .bind(plugin)
+        .bind(account)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(storage)?;
+        let mut eligible = rows
+            .into_iter()
+            .filter(|(model, at)| {
+                models.contains(&model.as_str())
+                    && DateTime::parse_from_rfc3339(at).is_ok_and(|at| at < started)
+            })
+            .peekable();
+        if eligible.peek().is_none() || !current() {
+            return Ok(());
+        }
+        let mut tx = self.pool.begin().await.map_err(storage)?;
+        for (model, observed) in eligible {
+            sqlx::query(
+                "DELETE FROM unavailable_models WHERE plugin = ? AND account = ? AND model = ? AND observed_at = ?",
+            )
+            .bind(plugin)
+            .bind(account)
+            .bind(model)
+            .bind(observed)
+            .execute(&mut *tx)
+            .await
+            .map_err(storage)?;
+        }
+        // The final check orders this write against publication. A failure
+        // recorded after it must wait for this transaction to finish.
+        if current() {
+            tx.commit().await.map_err(storage)
+        } else {
+            tx.rollback().await.map_err(storage)
+        }
     }
 
     async fn insert_agent(&self, agent: &Agent) -> Result<(), CoreError> {
@@ -3114,6 +3165,52 @@ mod tests {
                 .await
                 .unwrap()
                 .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn discovery_checks_observation_time_and_ticket_before_committing_cleanup() {
+        use super::*;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let db = SqliteStore::open_in_memory().await.unwrap();
+        db.record_unavailable_model("plugin", "one", "a", "error")
+            .await
+            .unwrap();
+        let future = Utc::now() + chrono::Duration::seconds(1);
+        let past = Utc::now() - chrono::Duration::seconds(1);
+        // A still-current ticket must not clear a failure newer than the read.
+        db.clear_discovered_models("plugin", "one", &["a"], past, &|| true)
+            .await
+            .unwrap();
+        assert!(
+            db.unavailable_model("plugin", "one", "a")
+                .await
+                .unwrap()
+                .is_some()
+        );
+        // A switch between the first check and the transactional delete must
+        // roll back even an old failure.
+        let current = AtomicBool::new(true);
+        db.clear_discovered_models("plugin", "one", &["a"], future, &|| {
+            current.swap(false, Ordering::SeqCst)
+        })
+        .await
+        .unwrap();
+        assert!(
+            db.unavailable_model("plugin", "one", "a")
+                .await
+                .unwrap()
+                .is_some()
+        );
+        db.clear_discovered_models("plugin", "one", &["a"], future, &|| true)
+            .await
+            .unwrap();
+        assert!(
+            db.unavailable_model("plugin", "one", "a")
+                .await
+                .unwrap()
+                .is_none()
         );
     }
 

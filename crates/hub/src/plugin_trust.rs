@@ -72,6 +72,7 @@ pub struct PluginTrust {
     state: Mutex<State>,
     mutations: Mutex<()>,
     pub(crate) official: OfficialStore,
+    pub(crate) models: crate::vendor_source::models::Publications,
     codex_release: Mutex<CodexSelection>,
 }
 
@@ -108,6 +109,7 @@ impl PluginTrust {
             }),
             mutations: Mutex::new(()),
             official,
+            models: Default::default(),
             codex_release: Mutex::new(CodexSelection::BuiltIn),
         }
     }
@@ -482,10 +484,16 @@ impl PluginTrust {
         accounts: &Accounts,
         official: anyhow::Result<Option<(Release, Overlay)>>,
     ) -> (Vec<String>, Vec<String>) {
-        let (trusted, warnings, release) = self.assemble(official);
-        let changed = registry.reload(&self.config_plugins, &trusted);
+        let (trusted, mut warnings, release) = self.assemble(official);
+        let mut changed = registry.reload(&self.config_plugins, &trusted);
         sync_external_accounts(registry, accounts);
         *self.codex_release.lock().unwrap_or_else(|p| p.into_inner()) = release;
+        let updates = self.models.reload(self, registry, &trusted, &mut warnings);
+        for name in updates {
+            if !changed.contains(&name) {
+                changed.push(name);
+            }
+        }
         (changed, warnings)
     }
 

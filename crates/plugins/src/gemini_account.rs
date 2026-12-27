@@ -273,6 +273,10 @@ impl AccountProvider for GeminiAccounts {
         Ok(scanned)
     }
 
+    fn model_login_file(&self, account: &Account) -> Option<PathBuf> {
+        Some(self.config_dir(account).join("oauth_creds.json"))
+    }
+
     async fn models(&self, account: &Account) -> Vec<ModelInfo> {
         let listed = self
             .output(account, &["--list-models"])

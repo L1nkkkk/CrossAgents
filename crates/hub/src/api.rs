@@ -2922,7 +2922,7 @@ async fn rollback_vendor_entry(
     axum::Extension(grant): axum::Extension<crate::access::Grant>,
     Json(req): Json<crossagents_api_types::RollbackVendorRequest>,
 ) -> ApiResult<Json<crossagents_api_types::VendorSourcesResponse>> {
-    require_person_grant(&grant, "roll back the official Codex efforts overlay")?;
+    require_person_grant(&grant, "roll back an official vendor overlay")?;
     let resp = state
         .vendor_sources
         .rollback(

@@ -535,6 +535,12 @@ pub trait AccountProvider: Send + Sync {
     async fn usage_sessions(&self, account: &Account) -> Result<Vec<SessionUsage>, CoreError> {
         self.sessions(account).await
     }
+    /// A login file whose replacement invalidates model discovery even when
+    /// the Account is unchanged. Consumers inspect metadata only.
+    fn model_login_file(&self, account: &Account) -> Option<PathBuf> {
+        self.import_source()
+            .map(|source| account.home.join(source.file))
+    }
     /// Models this account may use, best first. Empty if unknown.
     async fn models(&self, account: &Account) -> Vec<ModelInfo>;
     /// The command that logs this account in (interactive, usually opens a browser).

@@ -29,7 +29,9 @@ use uuid::Uuid;
 use crate::accounts::Accounts;
 use crate::plugin_trust::PluginTrust;
 
+pub(crate) mod models;
 pub(crate) mod official;
+use crossagents_plugins::model_overlay::{ModelOverlayEntry, parse_model_index};
 use official::{OfficialStore, Proof, SwitchState, Target};
 
 type SwitchResult = (Vec<String>, Vec<String>, Option<VendorSwitchOutcome>);
@@ -148,6 +150,10 @@ struct CachedSource {
     last_error: Option<String>,
     #[serde(default)]
     vendors: Vec<VendorIndexEntry>,
+    // Keep the successful mirror base with its display entries even when a
+    // new sync revokes current. Never accept an origin supplied by disk.
+    #[serde(skip)]
+    display_base: Option<Url>,
     // Disk cache is display-only. Even a previously signed catalog can be replaced or
     // rolled back on disk, and an unsigned catalog has no signature to recheck.
     #[serde(skip)]
@@ -156,6 +162,9 @@ struct CachedSource {
 
 #[derive(Debug, Clone)]
 struct SyncedCatalog {
+    // Neither these entries nor their per-slot authorization survive a restart.
+    models: Vec<ModelOverlayEntry>,
+    consumed: BTreeSet<String>,
     sync_id: Uuid,
     fetched_from: Url,
     signature_verified: bool,
@@ -237,13 +246,26 @@ impl State {
             return false;
         }
         self.sync_attempts.remove(id);
+        let official = id == OFFICIAL_SOURCE_ID && self.source(id).is_ok_and(|s| s.official);
+        let outcome = outcome.and_then(|(url, index, proof)| {
+            let models = match &proof {
+                Some(p) if official => {
+                    parse_model_index(p.index.as_bytes()).context("invalid signed model index")?
+                }
+                _ => Vec::new(),
+            };
+            Ok((url, index, proof, models))
+        });
         let cached = self.cache.entry(id.to_owned()).or_default();
         match outcome {
-            Ok((fetched_from, index, proof)) => {
+            Ok((fetched_from, index, proof, models)) => {
                 *cached = CachedSource {
                     synced_at: Some(Utc::now()),
                     vendors: index.vendors,
+                    display_base: Some(fetched_from.clone()),
                     current: Some(SyncedCatalog {
+                        models,
+                        consumed: BTreeSet::new(),
                         sync_id,
                         fetched_from,
                         signature_verified: proof.is_some(),
@@ -262,16 +284,18 @@ impl State {
 pub struct VendorSources {
     home: PathBuf,
     client: reqwest::Client,
+    pinned_client: reqwest::Client,
     state: Mutex<State>,
 }
 
 impl VendorSources {
     pub fn load(home: PathBuf) -> Self {
         let sources = load_sources(&home);
-        let cache = load_cache(&home);
+        let cache = load_cache(&home, &sources);
         Self {
             home,
             client: build_http_client(),
+            pinned_client: http_client(FETCH_TIMEOUT, true),
             state: Mutex::new(State {
                 sources,
                 cache,
@@ -287,6 +311,7 @@ impl VendorSources {
         let me = Self {
             home,
             client: build_http_client(),
+            pinned_client: http_client(FETCH_TIMEOUT, true),
             state: Mutex::new(State {
                 sources,
                 ..State::default()
@@ -432,6 +457,7 @@ impl VendorSources {
             entries,
             installed: Some(installed.into_values().collect()),
             codex_efforts: Some(codex_efforts),
+            model_overlays_v1: Some(models::statuses(&state, trust)),
             operation: None,
         }
     }
@@ -523,7 +549,7 @@ impl VendorSources {
         state.sources = sources;
         state.invalidate(id);
         state.cache.remove(id);
-        let _ = self.save_cache(&state.cache);
+        let _ = self.save_cache(&state.cache, &state.sources);
         drop(state);
         Ok(self.snapshot(trust))
     }
@@ -562,7 +588,7 @@ impl VendorSources {
             let outcome = self.fetch_source_index(&src).await;
             let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
             if state.finish_sync(&src.id, sync_id, outcome) {
-                let _ = self.save_cache(&state.cache);
+                let _ = self.save_cache(&state.cache, &state.sources);
             }
         }
 
@@ -793,9 +819,14 @@ impl VendorSources {
         expected_token: Option<&str>,
         trust: &PluginTrust,
         registry: &PluginRegistry,
-        accounts: &Accounts,
+        accounts: &std::sync::Arc<Accounts>,
         bus: &EventBus,
     ) -> Result<VendorSourcesResponse, CoreError> {
+        if let Some(plugin) = name.strip_prefix("models:") {
+            return self
+                .install_models(source_id, plugin, expected_token, trust, registry, accounts)
+                .await;
+        }
         let plan = self.prepare_install(source_id, name)?;
         let entry = plan.entry();
         let managed = is_official_codex(source_id, name);
@@ -999,9 +1030,21 @@ impl VendorSources {
         req: crossagents_api_types::RollbackVendorRequest,
         trust: &PluginTrust,
         registry: &PluginRegistry,
-        accounts: &Accounts,
+        accounts: &std::sync::Arc<Accounts>,
         bus: &EventBus,
     ) -> Result<VendorSourcesResponse, CoreError> {
+        if let Some(plugin) = req.name.strip_prefix("models:") {
+            return self
+                .rollback_models(
+                    &req.source_id,
+                    plugin,
+                    &req.revision,
+                    trust,
+                    registry,
+                    accounts,
+                )
+                .await;
+        }
         if !is_official_codex(&req.source_id, &req.name) {
             return Err(official::conflict(
                 "rollback is available only for the official Codex efforts overlay",
@@ -1183,7 +1226,8 @@ impl VendorSources {
         };
 
         let official = src.official && src.id == OFFICIAL_SOURCE_ID && proof.is_some();
-        Ok((url, parse_index(&index_bytes, official)?, proof))
+        let index = parse_index(&index_bytes, official, &url)?;
+        Ok((url, index, proof))
     }
 
     async fn download_bytes(
@@ -1192,13 +1236,18 @@ impl VendorSources {
         limit: usize,
         pin_url: bool,
     ) -> Result<Vec<u8>, CoreError> {
-        let mut resp = self
-            .client
+        // A final-URL check alone would send the request to the redirect target.
+        let client = if pin_url {
+            &self.pinned_client
+        } else {
+            &self.client
+        };
+        let mut resp = client
             .get(url.clone())
             .send()
             .await
             .map_err(|err| CoreError::Agent(format!("request to {url} failed: {err}")))?;
-        if pin_url && resp.url() != url {
+        if pin_url && (resp.status().is_redirection() || resp.url() != url) {
             return Err(CoreError::Conflict(format!(
                 "official vendor request to {url} redirected to {}",
                 resp.url()
@@ -1241,18 +1290,15 @@ impl VendorSources {
         fs::rename(&tmp, self.home.join(SOURCES_FILE)).map_err(storage)
     }
 
-    fn save_cache(&self, cache: &BTreeMap<String, CachedSource>) -> Result<(), CoreError> {
+    fn save_cache(
+        &self,
+        cache: &BTreeMap<String, CachedSource>,
+        sources: &[SourceConfig],
+    ) -> Result<(), CoreError> {
         fs::create_dir_all(&self.home).map_err(storage)?;
-        let tmp = self.home.join(format!("{CACHE_FILE}.tmp"));
-        // Legacy Hubs consume the disk catalog as installation input. Never expose
-        // managed overlays via their ordinary plugin installation path on downgrade.
         let mut display = cache.clone();
-        if let Some(source) = display.get_mut(OFFICIAL_SOURCE_ID) {
-            source.vendors.retain(|item| item.name != official::NAME);
-        }
-        let bytes = serde_json::to_vec_pretty(&display).map_err(storage)?;
-        fs::write(&tmp, bytes).map_err(storage)?;
-        fs::rename(&tmp, self.home.join(CACHE_FILE)).map_err(storage)
+        sanitize_cache(&mut display, sources);
+        write_cache(&self.home, &display).map_err(storage)
     }
 }
 
@@ -1294,7 +1340,7 @@ async fn publish_switch(
     }
 }
 
-fn parse_index(bytes: &[u8], official: bool) -> Result<VendorIndex> {
+fn parse_index(bytes: &[u8], official: bool, base: &Url) -> Result<VendorIndex> {
     // Hubs predating managed overlays ignore min_hub_version. Keep their v1
     // vendors list unchanged. Only a verified official source sees the extra entry.
     #[derive(Deserialize)]
@@ -1329,6 +1375,15 @@ fn parse_index(bytes: &[u8], official: bool) -> Result<VendorIndex> {
     );
     let mut names = BTreeSet::new();
     for vendor in &index.vendors {
+        let efforts = official && vendor.name == official::NAME;
+        ensure!(
+            vendor
+                .files
+                .iter()
+                .all(|file| checked_file_url(file, efforts, base).is_some()),
+            "managed data in ordinary vendor files or invalid download URL for {:?}",
+            vendor.name
+        );
         ensure!(
             crossagents_core::validate_slug(&vendor.name).is_ok(),
             "invalid vendor slug {:?} in index",
@@ -1391,6 +1446,10 @@ fn build_http_client() -> reqwest::Client {
 }
 
 pub(crate) fn build_http_client_with_timeout(timeout: Duration) -> reqwest::Client {
+    http_client(timeout, false)
+}
+
+fn http_client(timeout: Duration, pinned: bool) -> reqwest::Client {
     let mut builder = reqwest::Client::builder()
         .timeout(timeout)
         .user_agent(format!("CrossAgents/{}", crate::VERSION));
@@ -1419,7 +1478,10 @@ pub(crate) fn build_http_client_with_timeout(timeout: Duration) -> reqwest::Clie
             }
         }));
     }
-    builder.build().unwrap_or_else(|_| reqwest::Client::new())
+    if pinned {
+        builder = builder.redirect(reqwest::redirect::Policy::none());
+    }
+    builder.build().expect("vendor HTTP client initialization")
 }
 
 fn load_sources(home: &Path) -> Vec<SourceConfig> {
@@ -1440,11 +1502,101 @@ fn load_sources(home: &Path) -> Vec<SourceConfig> {
     list
 }
 
-fn load_cache(home: &Path) -> BTreeMap<String, CachedSource> {
-    fs::read(home.join(CACHE_FILE))
+// Old Hubs can install directly from this file. Filter on both sides and
+// repair polluted display data before a downgrade. Always retain ordinary
+// built-ins (including qoder-cn) when they have ordinary plugin files.
+fn reserved_path(raw: &str, efforts: bool) -> bool {
+    let path = raw
+        .split(['?', '#'])
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .replace(['\t', '\r', '\n'], "")
+        .replace('\\', "/")
+        .to_ascii_lowercase()
+        .replace("%2e", ".");
+    let parts: Vec<_> = path
+        .split('/')
+        .filter(|s| !s.is_empty() && *s != ".")
+        .collect();
+    (!efforts && parts.contains(&".."))
+        || parts.last() == Some(&"models.json")
+        || parts
+            .windows(2)
+            .any(|p| p == ["overlays", "models"] || (!efforts && p == ["overlays", "codex"]))
+}
+
+// The destination must never escape staging. Relative download URLs, however,
+// may legitimately go up from the index directory. Use the install parser to
+// collapse both literal and encoded dot segments before inspecting the path.
+fn checked_file_url(file: &VendorIndexFile, efforts: bool, base: &Url) -> Option<Url> {
+    if reserved_path(&file.path, efforts) {
+        return None;
+    }
+    let url = resolve_file_url(base, &file.url).ok()?;
+    (!reserved_path(url.path(), efforts)).then_some(url)
+}
+
+fn sanitize_cache(cache: &mut BTreeMap<String, CachedSource>, sources: &[SourceConfig]) -> bool {
+    let mut changed = false;
+    for (id, source) in cache {
+        // Legacy display caches carry no trusted origin. Check every possible
+        // configured base, including mirrors. For entries from our last
+        // successful sync, pin ambiguous URLs in the display copy only.
+        let bases: Vec<_> = sources
+            .iter()
+            .find(|s| s.id == *id)
+            .into_iter()
+            .flat_map(|s| std::iter::once(&s.url).chain(&s.mirrors))
+            .filter_map(|raw| Url::parse(raw).ok())
+            .collect();
+        let fetched = source.display_base.as_ref();
+        let base = fetched.or_else(|| bases.first());
+        let count = source.vendors.len();
+        source.vendors.retain_mut(|item| {
+            crossagents_core::validate_slug(&item.name).is_ok()
+                && !(id == OFFICIAL_SOURCE_ID && item.name.eq_ignore_ascii_case(official::NAME))
+                && item.files.iter_mut().all(|file| {
+                    let Some(base) = base else {
+                        return false;
+                    };
+                    let Some(url) = checked_file_url(file, false, base) else {
+                        return false;
+                    };
+                    if bases.iter().any(|other| {
+                        other != base && checked_file_url(file, false, other).is_none()
+                    }) {
+                        if fetched.is_none() {
+                            return false;
+                        }
+                        file.url = url.into();
+                    }
+                    true
+                })
+        });
+        changed |= source.vendors.len() != count;
+    }
+    changed
+}
+
+fn write_cache(home: &Path, cache: &BTreeMap<String, CachedSource>) -> Result<()> {
+    let mut tmp = tempfile::NamedTempFile::new_in(home)?;
+    serde_json::to_writer_pretty(&mut tmp, cache)?;
+    tmp.persist(home.join(CACHE_FILE))?;
+    Ok(())
+}
+
+fn load_cache(home: &Path, sources: &[SourceConfig]) -> BTreeMap<String, CachedSource> {
+    let mut cache = fs::read(home.join(CACHE_FILE))
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    if sanitize_cache(&mut cache, sources)
+        && let Err(err) = write_cache(home, &cache)
+    {
+        tracing::warn!(%err, "cannot repair legacy vendor cache");
+    }
+    cache
 }
 
 fn scan_installed_markers(plugins_dir: &Path) -> BTreeMap<String, InstalledSourceMarker> {
@@ -1894,7 +2046,7 @@ api_host = "patched-gateway.qoder.com.cn"
         let store: Arc<dyn crossagents_core::Store> =
             Arc::new(SqliteStore::open_in_memory().await.unwrap());
         let bus = Arc::new(EventBus::new(store));
-        let accounts = Accounts::new(bus.clone(), vec![], home.join("accounts"));
+        let accounts = Arc::new(Accounts::new(bus.clone(), vec![], home.join("accounts")));
 
         let synced = sources.sync(None, &trust).await.unwrap();
         assert_eq!(synced.sources.len(), 1);

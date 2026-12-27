@@ -1130,7 +1130,49 @@ pub struct VendorSourcesResponse {
     pub codex_efforts: Option<VendorSwitchStatus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
+    pub model_overlays_v1: Option<Vec<ModelOverlayStatus>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub operation: Option<VendorSwitchOutcome>,
+}
+
+/// Signed model data has its own selector, history and refresh generation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ModelOverlayStatus {
+    pub name: String,
+    pub source_id: String,
+    pub status: VendorSwitchStatus,
+    pub refresh: ModelRefresh,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub refresh_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub notice: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub changes: Option<ModelOverlayChanges>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum ModelRefresh {
+    Pending,
+    Ready,
+    Failed,
+}
+
+/// Last local switch, before login-specific discovery and filtering.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ModelOverlayChanges {
+    pub from: VendorRelease,
+    pub to: VendorRelease,
+    pub added: Vec<String>,
+    pub removed: Vec<String>,
+    pub changed: Vec<String>,
 }
 
 /// A vendor directory on disk, including installs whose source is unavailable.
@@ -1202,7 +1244,7 @@ pub struct VendorSwitchOutcome {
     pub revision: String,
 }
 
-/// Rolls the managed official Codex overlay back one successful installation.
+/// Rolls the selected official overlay back one successful installation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct RollbackVendorRequest {
