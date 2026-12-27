@@ -1,3 +1,4 @@
+mod live_models;
 mod regressions;
 use super::*;
 use crossagents_core::{Agent, AgentKey, ModelInfo};

@@ -612,18 +612,35 @@ impl MockAppServer {
 
 struct Handler(Arc<MockAppServer>);
 
+fn append_json_line(mut log: std::fs::File, record: Value) {
+    use std::io::Write;
+    // Multiple mock processes may append to the same account log.
+    let mut line = serde_json::to_vec(&record).unwrap();
+    line.push(b'\n');
+    log.write_all(&line).unwrap();
+}
+
 #[async_trait]
 impl RpcHandler for Handler {
     async fn request(&self, method: &str, params: Value) -> Result<Value, RpcError> {
         let server = &self.0;
+        if matches!(method, "thread/start" | "turn/start")
+            && let Ok(log) = std::fs::OpenOptions::new()
+                .append(true)
+                .open(server.home.join("mock-models.jsonl"))
+        {
+            append_json_line(
+                log,
+                json!({"pid":std::process::id(),"method":method,"params":params}),
+            );
+        }
         // Only tests that create this file in their private CODEX_HOME opt in.
         if matches!(method, "turn/start" | "turn/steer" | "turn/interrupt")
-            && let Ok(mut log) = std::fs::OpenOptions::new()
+            && let Ok(log) = std::fs::OpenOptions::new()
                 .append(true)
                 .open(server.home.join("mock-turns.jsonl"))
         {
-            use std::io::Write;
-            writeln!(log, "{}", json!({"method": method, "params": params})).unwrap();
+            append_json_line(log, json!({"method": method, "params": params}));
         }
         match method {
             "initialize" => Ok(json!({
@@ -651,6 +668,10 @@ impl RpcHandler for Handler {
                 }
                 Ok(json!({}))
             }
+            "model/list" if server.home.join("mock-list.json").exists() => Ok(
+                serde_json::from_slice(&std::fs::read(server.home.join("mock-list.json")).unwrap())
+                    .unwrap(),
+            ),
             "model/list" if params["cursor"] == "second" => Ok(json!({
                 "data": [{"id":"mock-codex-mini","supportedReasoningEfforts":[]}],
                 "nextCursor": null

@@ -94,14 +94,18 @@ async fn install_live(
     outcome(install(hub, catalog.install_token.as_deref()).await).await
 }
 
-struct TurnEvents {
-    agent: AgentId,
-    rx: broadcast::Receiver<Event>,
-    seen: Vec<EventKind>,
+pub(super) struct TurnEvents {
+    pub(super) agent: AgentId,
+    pub(super) rx: broadcast::Receiver<Event>,
+    pub(super) seen: Vec<EventKind>,
 }
 
 impl TurnEvents {
-    async fn until(&mut self, label: &str, predicate: impl Fn(&EventKind) -> bool) -> &EventKind {
+    pub(super) async fn until(
+        &mut self,
+        label: &str,
+        predicate: impl Fn(&EventKind) -> bool,
+    ) -> &EventKind {
         tokio::time::timeout(Duration::from_secs(30), async {
             loop {
                 let kind = self.rx.recv().await.unwrap().kind;
@@ -137,7 +141,7 @@ impl TurnEvents {
         self.seen.last().unwrap()
     }
 
-    async fn checkpoint(&mut self, step: usize) -> String {
+    pub(super) async fn checkpoint(&mut self, step: usize) -> String {
         let prefix = format!("checkpoint={step} ");
         let EventKind::AgentOutput { text, .. } = self
             .until(
