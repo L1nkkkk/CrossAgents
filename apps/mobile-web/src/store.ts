@@ -1,4 +1,5 @@
 import { read, write, forgetOffline } from "./offline.ts";
+import { humanInput, newerChat } from "../../shared/chatRecency.ts";
 import { activeTurnIndex, rememberRead, findTool, mergeOutput } from "../../shared/transcriptSync.ts";
 import type {
   Agent,
@@ -224,10 +225,11 @@ export function applyAgentEvent(agents: Agent[], event: HubEvent): Agent[] {
   if (event.type === "agent.removed") return agents.filter(a => a.id !== data.id);
   if ((event.type === "agent.created" || event.type === "agent.updated") && agent) {
     if (!agents.some(a => a.id === agent.id)) return [agent, ...agents];
-    return agents.map(a => a.id === agent.id ? { ...agent, status: a.status } : a);
+    return agents.map(a => a.id === agent.id ? { ...agent, status: a.status, last_chat_at: newerChat(a.last_chat_at, agent.last_chat_at) } : a);
   }
   return agents.map(a => {
     if (a.id !== data.id) return a;
+    if (humanInput(event)) return { ...a, last_chat_at: newerChat(a.last_chat_at, event.ts) };
     if (event.type === "agent.status_changed") return { ...a, status: data.to as Agent["status"] };
     if (event.type === "agent.model_changed") return {
       ...a,

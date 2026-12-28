@@ -611,6 +611,25 @@ impl Store for SqliteStore {
             .collect()
     }
 
+    async fn last_chat_times(&self) -> Result<std::collections::HashMap<AgentId, String>, CoreError> {
+        // Walk history_head backwards per agent, skipping streamed output entirely.
+        // Inputs predating MessageSource were human messages.
+        sqlx::query_as::<_, (String, Option<String>)>(
+            "SELECT a.id, (
+                SELECT e.ts FROM history_turns t JOIN events e ON e.seq = t.seq
+                WHERE t.agent = a.id AND COALESCE(json_extract(e.data, '$.from.kind'), 'human') = 'human'
+                ORDER BY t.seq DESC LIMIT 1
+             ) FROM agents a",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(storage)?
+        .into_iter()
+        .filter_map(|(id, at)| at.map(|time| (id, time)))
+        .map(|(id, time)| Ok((id.parse().map_err(storage)?, time)))
+        .collect()
+    }
+
     async fn delete_agent(&self, id: AgentId) -> Result<(), CoreError> {
         let result = sqlx::query("DELETE FROM agents WHERE id = ?")
             .bind(id.to_string())
@@ -4690,7 +4709,8 @@ mod tests {
 
         let m1 = MessageId::new();
         let m2 = MessageId::new();
-        store
+        assert!(store.last_chat_times().await.unwrap().is_empty());
+        let first_input = store
             .append_event(EventKind::AgentInput {
                 id: a1.id,
                 message_id: m1,
@@ -4714,6 +4734,10 @@ mod tests {
             })
             .await
             .unwrap();
+        assert_eq!(
+            store.last_chat_times().await.unwrap()[&a1.id],
+            first_input.ts.to_rfc3339()
+        );
         // Streamed output chunks should merge into one searchable document.
         store
             .append_event(EventKind::AgentOutput {

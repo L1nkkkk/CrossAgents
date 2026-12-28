@@ -181,6 +181,11 @@ pub trait Store: DeliveryStore {
     async fn insert_agent(&self, agent: &Agent) -> Result<(), CoreError>;
     async fn get_agent(&self, key: &AgentKey) -> Result<Agent, CoreError>;
     async fn list_agents(&self) -> Result<Vec<Agent>, CoreError>;
+
+    /// Latest human input per conversation (RFC 3339), independent of background work.
+    async fn last_chat_times(&self) -> Result<std::collections::HashMap<AgentId, String>, CoreError> {
+        Ok(std::collections::HashMap::new())
+    }
     async fn delete_agent(&self, id: AgentId) -> Result<(), CoreError>;
     async fn update_agent_status(&self, id: AgentId, status: AgentStatus) -> Result<(), CoreError>;
     /// Renames the agent; fails with [`CoreError::Conflict`] if another has the name

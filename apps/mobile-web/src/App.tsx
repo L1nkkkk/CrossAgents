@@ -3,8 +3,10 @@ import { retryDelay, wakeAction } from "./lifecycle";
 import { initOffline, read, write } from "./offline";
 import { resume } from "./outbox";
 import { TranscriptSync } from "../../shared/transcriptSync";
+import { newerChat } from "../../shared/chatRecency";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Bell, Gauge, MessageSquare } from "lucide-react";
+import { Bell, Gauge, MessageSquare, PanelsTopLeft } from "lucide-react";
+import { WorkView } from "./views/WorkView";
 import { disableWebPush } from "./push";
 import {
   applyAgentEvent,
@@ -48,7 +50,7 @@ import { PairingScreen } from "./views/PairingScreen";
 import { SessionScreen } from "./views/SessionScreen";
 import { StatusView } from "./views/StatusView";
 
-type Tab = "chats" | "inbox" | "status";
+type Tab = "chats" | "work" | "inbox" | "status";
 
 export function App() {
   const [pairing, setPairing] = useState<PairingRecord | null>(() => loadPairing());
@@ -79,6 +81,7 @@ export function App() {
   const [refreshing, setRefreshing] = useState(false);
   const [sessionRefreshKey, setSessionRefreshKey] = useState(0);
   const [hubUpdateTick, setHubUpdateTick] = useState(0);
+  const [workTick, setWorkTick] = useState(0);
 
   const openSessionRoot = useCallback((id: string) => {
     setSessionStack([id]);
@@ -173,6 +176,14 @@ export function App() {
     setSnapshotSavedAt(savedAt);
     saveSnapshot({ savedAt, ...snapStateRef.current });
   }, []);
+
+  const saveChatOrder = useRef(false);
+  useEffect(() => {
+    if (saveChatOrder.current) {
+      saveChatOrder.current = false;
+      flushSnapshot();
+    }
+  }, [agents, flushSnapshot]);
 
   useEffect(() => {
     const route = (hash: string) => {
@@ -305,7 +316,9 @@ export function App() {
             const nextAgents = (JSON.parse(res.body) as { agents: Agent[] }).agents ?? [];
             coreOk = true;
             bootstrapAgents.current = null;
-            const merged = changes.sort((a, b) => a.seq - b.seq).reduce(applyAgentEvent, nextAgents);
+            const cached = new Map(snapStateRef.current.agents.map(a => [a.id, a.last_chat_at]));
+            const initial = nextAgents.map(a => ({ ...a, last_chat_at: newerChat(a.last_chat_at, cached.get(a.id)) }));
+            const merged = changes.sort((a, b) => a.seq - b.seq).reduce<Agent[]>(applyAgentEvent, initial);
             snapStateRef.current.agents = merged;
             setAgents(merged);
             fetchAvatars(t, nextAgents, false);
@@ -377,7 +390,10 @@ export function App() {
       }
       const data = (ev.data ?? {}) as Record<string, unknown>;
 
+      if (/^(run|task|work)\./.test(ev.type)) setWorkTick(tick => tick + 1);
+      if (ev.type === "agent.input") saveChatOrder.current = true;
       switch (ev.type) {
+        case "agent.input":
         case "agent.created":
         case "agent.updated":
         case "agent.removed":
@@ -843,6 +859,10 @@ export function App() {
         />
       )}
 
+      {tab === "work" && (
+        <WorkView transport={isConnected ? transport : null} tick={workTick} agents={agents}
+          onOpenAgent={openSessionRoot} onOpenInbox={() => setTab("inbox")} />
+      )}
       {tab === "inbox" && (
         <InboxView
           questions={questions}
@@ -885,6 +905,10 @@ export function App() {
             <MessageSquare size={21} strokeWidth={tab === "chats" ? 2.1 : 1.7} />
           </span>
           <span>对话</span>
+        </button>
+        <button type="button" className={`tab-btn ${tab === "work" ? "active" : ""}`} onClick={() => setTab("work")}>
+          <span className="tab-icon-wrap"><PanelsTopLeft size={21} strokeWidth={tab === "work" ? 2.1 : 1.7} /></span>
+          <span>Work</span>
         </button>
         <button type="button" className={`tab-btn ${tab === "inbox" ? "active" : ""}`} onClick={() => setTab("inbox")}>
           <span className="tab-icon-wrap">

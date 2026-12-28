@@ -37,6 +37,21 @@ const projects = [
   { key: "/repo", name: "Project" },
   { key: "/other", name: "Other" },
 ];
+
+test("a new message promotes an older session before the fold, while pins stay first", () => {
+  const old = { ...agent("old"), created_at: "2026-01-01", last_chat_at: "2026-12-29" };
+  const rows = [agent("new", { created_at: "2026-12-20" }), old, agent("pinned", { created_at: "2026-01-02" })];
+  const tree = sidebarGroups(rows, [], projects, new Set(["s:pinned"]));
+  assert.deepEqual(tree.find(g => g.key === "/repo")?.members.map(m => m.agent.id), ["pinned", "old", "new"]);
+});
+
+test("runs belong to their execution node, even when two nodes have the same project path", () => {
+  const rows = [agent("a", {node:"node-a"}), agent("b")];
+  const tree = buildMachineGroups(rows, [run([], {node:"node-a", title:"Remote Work", updated_at:"2026-12-29"})], ["node-a"], new Set());
+  const members = (id: string) => tree.find(m => m.key === id)?.groups.find(g => g.key === "/repo")?.members;
+  assert.deepEqual(members("centre")?.map(m => m.agent.id), ["b"]);
+  assert.match(members("node-a")?.[0].summary ?? "", /Remote Work/);
+});
 const groups = (agents: Agent[], runs: RunDetail[] = [], pins = new Set<string>(), order: string[] = []) =>
   sidebarGroups(agents, runs, projects, pins, order);
 

@@ -27,7 +27,7 @@ import { UsageView } from "./views/Usage";
 import { ExpertiseView } from "./views/Expertise";
 import { LessonsView } from "./views/Lessons/Lessons";
 import { WorkspaceView } from "./views/Workspace";
-import { WorkView } from "./views/Work";
+import { WorkIndex, WorkView } from "./views/Work";
 import { GitView } from "./views/Git";
 import { ExtensionDetail } from "./extensions/page/Detail";
 import { ExtensionsView } from "./extensions/page/Extensions";
@@ -315,8 +315,9 @@ export function App() {
       main = a ? <WorkspaceView key={a} wsKey={a} /> : <HomeView />;
       break;
     // 一个工作组：主导的对话连续不断，各轮是其中的分隔（docs/tasks/G1.md §3.5）。
+    case "works":
     case "work":
-      main = orOff(work, FEATURE_LABELS.work, a ? <WorkView key={a} workId={a} roundId={b} /> : <HomeView />);
+      main = a ? orOff(work, FEATURE_LABELS.work, <WorkView key={a} workId={a} roundId={b} />) : <WorkIndex grouped={work.show && !work.disabled} reason={work.reason} />;
       if (a) tools = { run: b, onClose: closeTools };
       break;
     case "agents":

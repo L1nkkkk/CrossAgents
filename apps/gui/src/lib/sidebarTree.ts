@@ -1,5 +1,6 @@
 import type { Agent } from "@bindings/Agent";
 import type { RunDetail } from "@bindings/RunDetail";
+import { recentChatsFirst } from "../../../shared/chatRecency.ts";
 import { homeOf, isChat, lastWork, projectMembers, standaloneSessions, wsKey, wsName, type ProjectMember } from "./projectView.ts";
 
 /** A sidebar row: the member, and when the work its summary names last moved. */
@@ -48,7 +49,7 @@ export function sidebarGroups(
         if (rb === -1) return 1;
         return ra - rb;
       }
-      return b.created_at.localeCompare(a.created_at) || a.id.localeCompare(b.id);
+      return recentChatsFirst(a, b);
     };
   };
   const withWork = (m: ProjectMember, project: readonly RunDetail[]): SidebarMember => {
@@ -180,7 +181,7 @@ export function buildMachineGroups(
 
   return keys.map((key) => {
     const machineAgents = agents.filter((a) => agentMachine(a) === key);
-    const machineRuns = key === CENTRE_MACHINE ? runs : [];
+    const machineRuns = runs.filter(d => agentMachine(d.run) === key);
     const projMap = new Map<string, { key: string; name: string }>();
     for (const d of machineRuns) {
       const k = wsKey(d.run.repo);

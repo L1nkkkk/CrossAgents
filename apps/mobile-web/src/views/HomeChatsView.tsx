@@ -1,4 +1,5 @@
 import { useSyncExternalStore } from "react";
+import { chatAt, recentChatsFirst } from "../../../shared/chatRecency";
 import { subscribe, version, read } from "../offline";
 import { queue } from "../outbox";
 import { useGestures } from "../gestures";
@@ -57,14 +58,6 @@ type FilterMode = "active" | "running" | "archived";
 
 const FOLDER_CAP = 5;
 
-function statusRank(s: Agent["status"]): number {
-  if (s === "running") return 0;
-  if (s === "starting") return 1;
-  if (s === "error") return 2;
-  if (s === "idle") return 3;
-  return 4;
-}
-
 interface ProjectFolder {
   key: string;
   foldKey: string;
@@ -74,7 +67,7 @@ interface ProjectFolder {
   agents: Agent[];
   pendingCount: number;
   runningCount: number;
-  latestCreatedAt: string;
+  latestChat: number;
 }
 
 interface MachineTree {
@@ -296,21 +289,12 @@ export function HomeChatsView({
       }
 
       const folders: ProjectFolder[] = Array.from(folderMap.entries()).map(([pKey, entry]) => {
-        entry.list.sort((a, b) => {
-          const pa = pendingByAgent.get(a.id) ?? 0;
-          const pb = pendingByAgent.get(b.id) ?? 0;
-          if (pa !== pb) return pb - pa;
-          const r = statusRank(a.status) - statusRank(b.status);
-          if (r !== 0) return r;
-          return (b.created_at || "").localeCompare(a.created_at || "") || a.id.localeCompare(b.id);
-        });
+        entry.list.sort(recentChatsFirst);
         let pendingCount = 0;
         let runningCount = 0;
-        let latestCreatedAt = "";
         for (const a of entry.list) {
           pendingCount += pendingByAgent.get(a.id) ?? 0;
           if (a.status === "running" || a.status === "starting") runningCount++;
-          if ((a.created_at || "") > latestCreatedAt) latestCreatedAt = a.created_at || "";
         }
         return {
           key: pKey,
@@ -321,17 +305,11 @@ export function HomeChatsView({
           agents: entry.list,
           pendingCount,
           runningCount,
-          latestCreatedAt,
+          latestChat: Date.parse(chatAt(entry.list[0])) || 0,
         };
       });
 
-      // Keep standalone chats last (like Desktop `sidebarTree.ts`), otherwise prioritize active/recent repos.
-      folders.sort((a, b) => {
-        if (a.isChats !== b.isChats) return a.isChats ? 1 : -1;
-        if ((a.pendingCount > 0) !== (b.pendingCount > 0)) return a.pendingCount > 0 ? -1 : 1;
-        if ((a.runningCount > 0) !== (b.runningCount > 0)) return a.runningCount > 0 ? -1 : 1;
-        return b.latestCreatedAt.localeCompare(a.latestCreatedAt) || a.name.localeCompare(b.name);
-      });
+      folders.sort((a, b) => b.latestChat - a.latestChat || a.name.localeCompare(b.name));
 
       trees.push({
         key: mKey,
@@ -345,7 +323,7 @@ export function HomeChatsView({
       });
     }
 
-    return trees;
+    return trees.sort((a, b) => (b.folders[0]?.latestChat ?? 0) - (a.folders[0]?.latestChat ?? 0));
   }, [filter, filteredAgents, nodes, hubInfo, fallbackHost, searching, pendingByAgent]);
 
   const archivedList = useMemo(() => {

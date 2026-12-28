@@ -56,6 +56,7 @@ export interface AgentProfile {
 
 export interface Agent {
   id: string;
+  last_chat_at?: string;
   name: string;
   plugin: string;
   driver: string | null;

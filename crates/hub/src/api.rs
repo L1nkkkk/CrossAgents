@@ -794,7 +794,10 @@ async fn list_agents(
         .iter()
         .map(|a| relations.strengths_of(a.id).to_vec())
         .collect();
+    let mut times = state.store().last_chat_times().await?;
+    let last_chat_at = agents.iter().map(|a| times.remove(&a.id)).collect();
     Ok(Json(ListAgentsResponse {
+        last_chat_at,
         agents,
         unusable,
         unguarded,

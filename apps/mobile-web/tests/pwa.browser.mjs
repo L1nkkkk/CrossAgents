@@ -8,6 +8,9 @@ import {chromium} from "playwright-core";
 
 test("installed shell starts offline, preserves draft and drains exactly once", {timeout: 60000}, async t => {
   const agent = {id:"a",name:"PWA Fixture",plugin:"codex",status:"idle",home:"/a",cwd:"/a",profile:{},created_at:new Date().toISOString()};
+  const earlier = {...agent,id:"b",name:"Earlier chat",created_at:"2024-01-01T00:00:00Z"};
+  const work = {id:"w",title:"移动测试",repo:"/a",node:"desktop",lead:"a",updated_at:agent.created_at};
+  const run = {id:"r",work_id:"w",title:"首轮",planner:"a",repo:"/a",status:"running",created_at:agent.created_at,updated_at:agent.created_at};
   const messages = [];
   const errors = [];
   let broken = false;
@@ -45,7 +48,10 @@ test("installed shell starts offline, preserves draft and drains exactly once", 
     }
     if (path.startsWith("/v1/")) {
       const data = {
-        "/v1/agents":{agents:[agent]}, "/v1/info":{version:"test",plugins:[],machine:{hostname:"test",os:"windows"}},
+        "/v1/agents":{agents:[earlier,agent]}, "/v1/info":{version:"test",plugins:[],machine:{hostname:"test",os:"windows"}},
+        "/v1/works":{works:[work]}, "/v1/runs":{runs:[run]},
+        "/v1/works/w":{work,runs:[run],history:[]},
+        "/v1/runs/r":{run,tasks:[{id:"t",title:"检查工作组",status:"reviewing",reviewer:"a"}]},
         "/v1/agents/a/transcript":{agent,delivery:{state:"turn"},capabilities:{steer:true},turns:[],last_seq:1},
         "/v1/questions":{items:[]}, "/v1/nodes":{nodes:[]}, "/v1/quota":{accounts:[]},
       };
@@ -80,6 +86,22 @@ test("installed shell starts offline, preserves draft and drains exactly once", 
   await page.getByPlaceholder("cad_...").fill("fixture");
   await page.getByText("连接中心",{exact:true}).click();
   await page.waitForFunction(() => navigator.serviceWorker.controller !== null);
+  const firstChat = page.locator(".project-rows .agent-name").first();
+  assert.equal(await firstChat.innerText(),"PWA Fixture");
+  stream.write("data: "+JSON.stringify({
+    seq:1,type:"agent.input",ts:new Date().toISOString(),
+    data:{id:"b",message_id:"recent",from:{kind:"human"},text:"most recent"},
+  })+"\n\n");
+  await page.waitForFunction(() => document.querySelector(".project-rows .agent-name")?.textContent === "Earlier chat");
+  await page.getByRole("button",{name:"Work",exact:true}).click();
+  await page.getByText("移动测试",{exact:true}).click();
+  await page.getByText("首轮",{exact:true}).click();
+  await page.getByText("检查工作组",{exact:true}).waitFor();
+  await page.getByText("审核中",{exact:true}).waitFor();
+  await page.getByRole("button",{name:"返回",exact:true}).click();
+  await page.getByText("首轮",{exact:true}).waitFor();
+  await page.getByRole("button",{name:"对话",exact:true}).click();
+  assert.equal(await firstChat.innerText(),"Earlier chat");
   await page.goto(url+"/#session?id=a");
   const box = page.locator(".composer-textarea");
   await box.fill("first draft");

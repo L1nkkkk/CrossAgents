@@ -8,6 +8,8 @@ import type { RunDetail } from "@bindings/RunDetail";
 import type { SessionSearchHit } from "@bindings/SessionSearchHit";
 import type { Work } from "@bindings/Work";
 import type { WorkDetail } from "@bindings/WorkDetail";
+import { humanInput, newerChat, recentChatsFirst } from "../../shared/chatRecency";
+import { agentMachine } from "./lib/sidebarTree";
 import { deliveryOf, lastError, markAllSeen, useActivity, useDelivery, useUnread } from "./activity";
 import { agentHasRunningJobs, useAgentRunningJobs, useRunningJobs } from "./jobs";
 import { api, errorText } from "./api";
@@ -51,6 +53,15 @@ const Needs = createContext<readonly TodoItem[]>([]);
 const Runs = createContext<readonly RunDetail[]>([]);
 /** Persisted per-group session drag-and-drop order. */
 const SESSION_ORDER_KEY = "crossagents.sessionOrder";
+const CHAT_TIME_KEY = "crossagents.recentChatTimes";
+function readChatTimes(): Record<string, string> {
+  try {
+    const value = JSON.parse(localStorage.getItem(CHAT_TIME_KEY) ?? "{}");
+    return Object.fromEntries(Object.entries(value).filter(([, at]) => typeof at === "string" && Number.isFinite(Date.parse(at)))) as Record<string, string>;
+  } catch {
+    return {};
+  }
+}
 const sessionOrderListeners = new Set<() => void>();
 let sessionOrderRaw: string | null | undefined;
 let sessionOrderCache: Record<string, string[]> = {};
@@ -136,6 +147,9 @@ export function SidebarRail({ route, onExpand }: { route: string[]; onExpand: ()
       </button>
       <a className={`rail-btn ${!route[0] ? "active" : ""}`} href="#/" onClick={() => selectWorkspace("")} title="新建会话 (Ctrl+N)" aria-label="新建会话">
         <Icon name="plus" size={16} />
+      </a>
+      <a className={`rail-btn ${workRoute(route) ? "active" : ""}`} href="#/works" title="Work 工作组" aria-label="Work 工作组">
+        <Icon name="panel" size={16} />
       </a>
       <button
         type="button"
@@ -312,6 +326,7 @@ function useWorkDetail(workId: string, open: boolean): WorkDetail | undefined {
 
 /** A work group's project: the same path normalisation the sidebar already groups by. */
 const workProject = (work: Work) => wsKey(work.repo);
+const workRoute = (route: string[]) => ["works", "work", "runs"].includes(route[0]);
 
 /**
  * One work group: its title, the latest loaded round's state and mode; its rounds fold out
@@ -467,7 +482,22 @@ export function Sidebar({ route }: { route: string[] }) {
   const [query, setQuery] = useState("");
   const [contentHits, setContentHits] = useState<SessionSearchHit[]>([]);
   const [contentSearching, setContentSearching] = useState(false);
-  const everyone = agents.data ?? [];
+  const [recent, setRecent] = useState(readChatTimes);
+  useEffect(() => onHubEvent(e => {
+    const id = humanInput(e);
+    if (!id) return;
+    setRecent(prev => {
+      if (prev[id] && Date.parse(prev[id]) >= Date.parse(e.ts)) return prev;
+      return Object.fromEntries(Object.entries({ ...prev, [id]: e.ts })
+        .sort((a, b) => Date.parse(b[1]) - Date.parse(a[1])).slice(0, 300));
+    });
+  }), []);
+  useEffect(() => {
+    try { localStorage.setItem(CHAT_TIME_KEY, JSON.stringify(recent)); } catch { /* memory only */ }
+  }, [recent]);
+  const everyone = useMemo(() => (agents.data ?? []).map(a => ({
+    ...a, last_chat_at: newerChat(a.last_chat_at, recent[a.id]),
+  })), [agents.data, recent]);
   usePulseSeeds(everyone);
   const archiving = useArchiveNote();
   const runs = tree.data ?? [];
@@ -611,10 +641,8 @@ export function Sidebar({ route }: { route: string[] }) {
     : allMachines;
   const shownMachines = searchMachineGroups(filteredMachines, query);
   const shown = shownMachines.flatMap((m) => m.groups);
-  // A work group belongs to the project its `repo` names on the centre machine; one no project claims goes last.
-  const centreGroups = allMachines.find((m) => m.key === CENTRE_MACHINE)?.groups ?? [];
-  const projectKeys = new Set(centreGroups.map((g) => g.key));
-  const otherWorks = workList.filter((w) => !projectKeys.has(workProject(w)));
+  const otherWorks = workList.filter(w => !allMachines.some(machine =>
+    machine.key === agentMachine(w) && machine.groups.some(g => g.key === workProject(w))));
   const archived = everyone.filter((a) => a.archived_at);
   const isSession = (a: Agent) => route[0] === "s" && isAgent(a, route[1]);
   const reorderInGroup = (groupKey: string, currentIds: string[], fromId: string, toId: string, after: boolean) => {
@@ -646,6 +674,8 @@ export function Sidebar({ route }: { route: string[] }) {
     ).values(),
   ];
   const pinnedRuns = runs.filter((d) => pinned.has("run:" + d.run.id));
+  const latest = everyone.filter(a => a.last_chat_at && !a.archived_at && !pinned.has(sessionKey(a)))
+    .sort(recentChatsFirst).slice(0, 3);
   const done = Object.values(unread).filter((u) => u.kind === "done").length;
   return (
     <Confirmed.Provider value={loaded && !!questions.data && !agents.error && !tree.error && !questions.error}>
@@ -684,6 +714,10 @@ export function Sidebar({ route }: { route: string[] }) {
               <Icon name="plus" size={16} />
               <span>{t("sidebar.new")}</span>
               <kbd>Ctrl N</kbd>
+            </a>
+            <a className={"nav-new-full " + (workRoute(route) ? "active" : "")} href="#/works" title="全部工作组和独立任务">
+              <Icon name="panel" size={16} />
+              <span>Work 工作组</span>
             </a>
             <button
               type="button"
@@ -797,6 +831,12 @@ export function Sidebar({ route }: { route: string[] }) {
                 ))}
               </section>
             )}
+            {!searching && !onlyActive && latest.length > 0 && (
+              <section className="group">
+                <div className="group-head static"><span className="group-name">最近对话</span></div>
+                {latest.map(agent => row({ agent, project: "", status: agent.status, summary: null, lastAt: agent.last_chat_at ?? null }))}
+              </section>
+            )}
             {shownMachines.map((machine) => {
               const isRemote = machine.key !== CENTRE_MACHINE;
               const remoteNode = isRemote ? remoteNodeMap.get(machine.key) : undefined;
@@ -806,7 +846,7 @@ export function Sidebar({ route }: { route: string[] }) {
                   {machine.groups.map((g) => {
                     const isCentre = !isRemote;
                     const foldKey = isCentre ? g.key : `${machine.key}:${g.key}`;
-                    const groupWorks = isCentre ? workList.filter((w) => workProject(w) === g.key) : [];
+                    const groupWorks = workList.filter(w => agentMachine(w) === machine.key && workProject(w) === g.key);
                     const workLeads = new Set(groupWorks.map((w) => w.lead));
                     const sessionMembers = searching
                       ? g.members
@@ -824,7 +864,7 @@ export function Sidebar({ route }: { route: string[] }) {
                           g.key === CHATS || isRemote
                             ? undefined
                             : () => {
-                                const keys = centreGroups.filter((x) => x.key !== CHATS).map((x) => x.key);
+                                const keys = machine.groups.filter((x) => x.key !== CHATS).map((x) => x.key);
                                 const i = keys.indexOf(g.key);
                                 if (i > 0) [keys[i - 1], keys[i]] = [keys[i], keys[i - 1]];
                                 projectOrder.replace(keys);
@@ -838,7 +878,7 @@ export function Sidebar({ route }: { route: string[] }) {
                         >
                           {(m) => row(m, foldKey, sessionMembers.map((x) => x.agent.id), nodeOffline, g.key !== CHATS)}
                         </Capped>
-                        {!searching && isCentre && <WorkList works={groupWorks} runs={runs} agents={everyone} route={route} />}
+                        {!searching && <WorkList works={groupWorks} runs={runs} agents={everyone} route={route} />}
                       </Group>
                     );
                   })}

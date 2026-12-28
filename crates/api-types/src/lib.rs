@@ -314,11 +314,13 @@ pub struct UploadAvatarsResponse {
 #[ts(export)]
 pub struct ListAgentsResponse {
     #[ts(
-        type = "Array<import('./Agent').Agent & { unusable?: string, unguarded: boolean, now?: { kind: 'lead' | 'working' | 'reviewing', run_id: string, run_title: string, task_key: string | null } | null, session_of?: { id: string, name: string, task_key: string | null } | null, strengths?: Array<string> }>"
+        type = "Array<import('./Agent').Agent & { last_chat_at?: string, unusable?: string, unguarded: boolean, now?: { kind: 'lead' | 'working' | 'reviewing', run_id: string, run_title: string, task_key: string | null } | null, session_of?: { id: string, name: string, task_key: string | null } | null, strengths?: Array<string> }>"
     )]
     pub agents: Vec<Agent>,
     #[ts(skip)]
     pub unusable: Vec<Option<String>>,
+    #[ts(skip)]
+    pub last_chat_at: Vec<Option<String>>,
     #[ts(skip)]
     pub unguarded: Vec<bool>,
     /// What each agent is doing now (its claim), `None` when idle.
@@ -341,6 +343,8 @@ impl<'de> Deserialize<'de> for ListAgentsResponse {
             #[serde(default)]
             unusable: Option<String>,
             #[serde(default)]
+            last_chat_at: Option<String>,
+            #[serde(default)]
             unguarded: bool,
             #[serde(default)]
             now: Option<crossagents_core::AgentNow>,
@@ -357,6 +361,7 @@ impl<'de> Deserialize<'de> for ListAgentsResponse {
         let mut out = Self {
             agents: Vec::new(),
             unusable: Vec::new(),
+            last_chat_at: Vec::new(),
             unguarded: Vec::new(),
             now: Vec::new(),
             session_of: Vec::new(),
@@ -365,6 +370,7 @@ impl<'de> Deserialize<'de> for ListAgentsResponse {
         for e in entries {
             out.agents.push(e.agent);
             out.unusable.push(e.unusable);
+            out.last_chat_at.push(e.last_chat_at);
             out.unguarded.push(e.unguarded);
             out.now.push(e.now);
             out.session_of.push(e.session_of);
@@ -380,6 +386,9 @@ impl Serialize for ListAgentsResponse {
         let mut agents = Vec::with_capacity(self.agents.len());
         for (i, agent) in self.agents.iter().enumerate() {
             let mut value = serde_json::to_value(agent).map_err(S::Error::custom)?;
+            if let Some(Some(at)) = self.last_chat_at.get(i) {
+                value["last_chat_at"] = serde_json::Value::String(at.clone());
+            }
             if let Some(Some(reason)) = self.unusable.get(i) {
                 value["unusable"] = serde_json::Value::String(reason.clone());
             }
@@ -4694,6 +4703,7 @@ mod tests {
         let response = ListAgentsResponse {
             agents: vec![agent.clone(), agent],
             unusable: vec![Some("unavailable".into()), None],
+            last_chat_at: vec![Some("2026-12-29T01:20:00Z".into()), None],
             unguarded: vec![true, false],
             now: vec![
                 Some(crossagents_core::AgentNow {
@@ -4716,6 +4726,8 @@ mod tests {
         };
         let value = serde_json::to_value(&response).unwrap();
         assert_eq!(value["agents"][0]["unusable"], "unavailable");
+        assert_eq!(value["agents"][0]["last_chat_at"], "2026-12-29T01:20:00Z");
+        assert!(value["agents"][1].get("last_chat_at").is_none());
         assert!(value["agents"][1].get("unusable").is_none());
         assert_eq!(value["agents"][0]["now"]["kind"], "reviewing");
         assert_eq!(value["agents"][0]["now"]["task_key"], "auth");

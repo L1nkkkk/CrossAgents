@@ -25,6 +25,35 @@ import { StateWord } from "../parts";
 import { Ending, ProgressChip, RunRail, useRun } from "./Run";
 import { SessionView, useSideSlot, type RoundMark } from "./Session";
 import "../work.css";
+import { workIndex, workStates } from "../../../shared/workIndex";
+import "../../../shared/workIndex.css";
+
+export function WorkIndex({ grouped, reason }: { grouped: boolean; reason?: string }) {
+  const [query, setQuery] = useState("");
+  const changed = (e: { type: string }) => /^(work|run)\./.test(e.type);
+  const groups = useHubData(async () => grouped ? (await api.listWorks()).works : [], [grouped], changed);
+  const runs = useHubData(async () => (await api.listRuns()).runs, [], changed);
+  const rows = workIndex(groups.data ?? [], runs.data ?? [], query);
+  const loading = groups.loading || runs.loading;
+  const error = groups.error || runs.error || reason;
+  return (
+    <div className="work-index">
+      <header><h1>Work 工作组</h1>
+        <button type="button" disabled={loading} onClick={() => { void groups.reload(); void runs.reload(); }}>刷新</button>
+      </header>
+      <input type="search" value={query} onChange={e => setQuery(e.target.value)} placeholder="搜索工作组、任务或项目" aria-label="搜索 Work" />
+      {error && <p role="alert">{error}</p>}
+      {rows.map(row => (
+        <a className="work-entry" key={row.id} href={`#/${row.work ? "work" : "runs"}/${encodeURIComponent(row.id)}`}>
+          <strong>{row.title}</strong>
+          <span className="work-state" data-state={row.latest?.status}>{row.latest ? workStates[row.latest.status] : "暂无轮次"}</span>
+          <small>{row.repo} · {row.rounds} 轮 · {ago(row.updated)}</small>
+        </a>
+      ))}
+      {!rows.length && !error && <p className="muted">{loading ? "加载中…" : query ? "没有匹配的工作组" : "暂无 Work，可在会话里发起工作。"}</p>}
+    </div>
+  );
+}
 
 /** How a round reads in the pane and in the conversation's separator. */
 function marksOf(runs: Run[]): RoundMark[] {
