@@ -1,5 +1,6 @@
 import { execFileSync } from "node:child_process";
-import { copyFileSync, mkdirSync, readFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { copyFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -24,20 +25,29 @@ const binaries = join(gui, "src-tauri", "binaries");
 mkdirSync(binaries, { recursive: true });
 // The desktop and the CLI it ships are one version; the Hub is a build of its own, and the
 // desktop reads its version from the binary at startup.
+const desktopVersion = JSON.parse(readFileSync(join(gui, "package.json"), "utf8")).version;
 const expected = {
-  crossagents: JSON.parse(readFileSync(join(gui, "package.json"), "utf8")).version,
+  crossagents: desktopVersion,
+  "crossagents-link": desktopVersion,
   "crossagents-hub": /^version\s*=\s*"([^"]+)"/m.exec(readFileSync(join(repo, "crates", "hub", "Cargo.toml"), "utf8"))?.[1],
 };
-for (const name of ["crossagents", "crossagents-link", "crossagents-hub"]) {
+const checks = [];
+for (const name of Object.keys(expected)) {
   const source = join(metadata.target_directory, "release", name + suffix);
   const output = execFileSync(source, ["--version"], { encoding: "utf8" }).trim();
   const version = output.split(/\s+/).at(-1) ?? "";
   if (!/^\d+\.\d+\.\d+/.test(version)) throw new Error(`${name} did not report a version: ${output}`);
-  if (expected[name] && version !== expected[name]) {
+  if (version !== expected[name]) {
     throw new Error(`${name} reports ${version}, but ${expected[name]} was expected`);
   }
-  copyFileSync(source, join(binaries, `${name}-${host}${suffix}`));
+  const dest = join(binaries, `${name}-${host}${suffix}`);
+  copyFileSync(source, dest);
+  if (windows) {
+    const hash = createHash("sha256").update(readFileSync(dest)).digest("hex");
+    checks.push(`!define CA_HASH_${name} "${hash}"`);
+  }
 }
+if (windows) writeFileSync(join(binaries, "sidecar-hashes.nsh"), checks.join("\n") + "\n");
 
 npm(["exec", "--", "tsc", "--noEmit"]);
 npm(["exec", "--", "vite", "build", "--mode", "tauri", "--outDir", "dist-tauri"]);
