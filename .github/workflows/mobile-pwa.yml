@@ -5,6 +5,11 @@ on:
     branches: [main]
     paths:
       - "apps/mobile-web/**"
+      - "apps/shared/**"
+      - "apps/gui/src/lib/accountCatalog.ts"
+      - "apps/gui/src/lib/connectionScope.ts"
+      - "apps/gui/src/lib/models.ts"
+      - "apps/gui/src/lib/modelFamily.ts"
       - ".github/workflows/mobile-pwa.yml"
   workflow_dispatch:
 

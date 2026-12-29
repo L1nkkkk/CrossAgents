@@ -1,4 +1,8 @@
 import { useEffect, useRef, useState } from "react";
+import { PlanApproval } from "./PlanApproval";
+import { Landing, ContinueWork } from "./RoundActions";
+import { planKey } from "../workPlan";
+import "./work.css";
 import { ChevronLeft, RefreshCw } from "lucide-react";
 import type { WorkDetail } from "../../../../bindings/WorkDetail";
 import type { RunDetail } from "../../../../bindings/RunDetail";
@@ -53,6 +57,14 @@ export function WorkView({ transport, tick, agents, onOpenAgent, onOpenInbox }: 
     }, 400);
     return () => clearTimeout(timer);
   }, [tick]);
+  useEffect(() => {
+    if (!transport) return;
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === "visible") refresh(v=>v+1);
+    },15000);
+    return () => clearInterval(timer);
+  },[transport]);
+  const reload = () => refresh(v=>v+1);
   const list = !work && !run;
   const groups = useRead<ListWorksResponse>(transport, list ? "/v1/works" : "", revision);
   const rounds = useRead<ListRunsResponse>(transport, list ? "/v1/runs" : "", revision);
@@ -87,6 +99,7 @@ export function WorkView({ transport, tick, agents, onOpenAgent, onOpenInbox }: 
         {lead && name(lead) && <button className="work-link" onClick={() => onOpenAgent(lead)}>打开协调者会话 · {name(lead)}</button>}
       </>}
       {group && <>
+        {transport && group.work.lead && <ContinueWork key={group.work.id} lead={group.work.lead} transport={transport} refresh={reload} />}
         {group.runs.slice().sort((a, b) => b.created_at.localeCompare(a.created_at)).map(r =>
           <button className="work-entry" key={r.id} onClick={() => setRun(r.id)}>
             <strong>{r.title}</strong><span className="work-state" data-state={r.status}>{workStates[r.status]}</span>
@@ -101,11 +114,20 @@ export function WorkView({ transport, tick, agents, onOpenAgent, onOpenInbox }: 
         <p>{workStates[current.status]} · {relativeTime(current.updated_at)}</p>
         {current.status === "awaiting_approval" && <button className="work-link" onClick={onOpenInbox}>查看待办</button>}
         <p style={{whiteSpace: "pre-wrap", overflowWrap: "anywhere"}}>{current.summary || current.request}</p>
+        {current.note && <p className="work-box">{current.note}</p>}
+        {transport && current.status === "awaiting_approval" && <PlanApproval key={planKey(current)} transport={transport}
+          run={current} agents={agents} refresh={reload} />}
+        {transport && current.status === "completed" && <Landing key={current.id} transport={transport} run={current} refresh={reload} />}
+        {execution.value.tasks.length > 0 && <>
+          <p>已完成 {execution.value.tasks.filter(t=>t.status === "merged" || t.status === "passed").length} / {execution.value.tasks.length}</p>
+          <progress style={{width:"100%"}} max={execution.value.tasks.length} value={execution.value.tasks.filter(t=>t.status === "merged" || t.status === "passed").length} />
+        </>}
         {execution.value.tasks.length ? execution.value.tasks.map(task =>
           <div key={task.id} className="work-entry">
             <strong>{task.title}</strong><span className="work-state" data-state={task.status}>{taskStates[task.status]}</span>
-            <small>{name(task.assignee) ?? "待分配"}{name(task.reviewer) && " · 审核 " + name(task.reviewer)}</small>
-          </div>) : current.plan?.map(task => <div key={task.key} className="work-entry"><strong>{task.title}</strong><span className="work-state">计划</span></div>)}
+            <small>{name(task.assignee || task.worker_template) ?? "待分配"}{name(task.reviewer || task.reviewer_template) && " · 审核 " + name(task.reviewer || task.reviewer_template)}</small>
+            {task.progress && <small>{task.progress}</small>}
+          </div>) : current.status !== "awaiting_approval" && current.plan?.map(task => <div key={task.key} className="work-entry"><strong>{task.title}</strong><span className="work-state">计划</span></div>)}
       </>}
     </div>
   </>;

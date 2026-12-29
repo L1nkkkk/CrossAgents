@@ -21,6 +21,8 @@ CrossAgents 是一个本地优先的多 Agent 编码编排器与 Tauri 桌面工
 
 ![CrossAgents 效率模式桌面工作台](docs/screens/showcase/workbench-dark.png)
 
+[0.4.0 使用说明](docs/RELEASE-0.4.0.md) · [插件中心与本地包格式](docs/EXTENSIONS.md#插件中心与本地包)
+
 ## 界面与功能一览
 
 ### 三形态桌面窗口与跨节点调度

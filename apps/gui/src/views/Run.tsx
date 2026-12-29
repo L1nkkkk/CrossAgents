@@ -74,7 +74,8 @@ import { StateWord, TaskChanges } from "../parts";
 import { RunChanges, TaskReview } from "../review";
 import { WorkReviewDialog } from "../WorkReviewDialog";
 import { ReviewerPicker } from "../ReviewerPicker";
-import { landingMessage, reviewCatalog, reviewRequest, type ReviewerOverrides, type Reviewer } from "../lib/workReview";
+import { landingProblem } from "../../../shared/workLanding";
+import { reviewCatalog, reviewRequest, type ReviewerOverrides, type Reviewer } from "../lib/workReview";
 import { InlineNeeds } from "../inlineask";
 import { RelayBanner } from "../relay";
 import { useQuestions } from "../questions";
@@ -772,6 +773,7 @@ export function Ending({ run, closing, onDone }: { run: Run; closing: boolean; o
   const diff = useHubData(() => (landed || run.in_place ? Promise.resolve(undefined) : api.runDiff(run.id)), [run.id, !!landed, closing], () => false);
   const empty = !!diff.data && !diff.data.diff.trim();
   const landable = !landed && !run.in_place && !empty;
+  const blocked = error ? landingProblem(error, run) : undefined;
   const reviewable = landable && !closing && !!run.branch && !!run.base_branch;
   // The line's gist: what the lead concluded, else where it ended.
   const gist = run.summary
@@ -829,7 +831,15 @@ export function Ending({ run, closing, onDone }: { run: Run; closing: boolean; o
           </button>
         )}
       </div>
-      {error && <div role="alert" style={{ width: "100%", maxHeight: "22vh", overflow: "auto" }}><ErrorBox error={landingMessage(error, run)} /></div>}
+      {blocked && <div role="alert" style={{ width: "100%", maxHeight: "32vh", overflow: "auto" }}>
+        <ErrorBox error={blocked.summary} />
+        {blocked.files.length > 0 && <div style={{padding:12}}>
+          <strong>涉及 {blocked.files.length} 个文件</strong>
+          <ul>{blocked.files.map((file, i) => <li key={i}><code>{file}</code></li>)}</ul>
+          <button className="ghost small" onClick={() => {setError(undefined); diff.reload();}}>重新检查分支差异</button>
+          <details><summary>查看本轮改动</summary><RunChanges run={run} /></details>
+        </div>}
+      </div>}
       {reviewing && reviewable && <WorkReviewDialog run={run} close={() => setReviewing(false)} />}
     </div>
   );

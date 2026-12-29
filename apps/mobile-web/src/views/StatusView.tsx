@@ -1,3 +1,4 @@
+import { PoolActions } from "./PoolActions";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Activity, Bell, BellOff, Download, RefreshCw, Send, ShieldAlert, Unlink, Zap } from "lucide-react";
 import {
@@ -912,6 +913,8 @@ export function StatusView({
                         ) : null}
                       </div>
 
+                      {transport && connection.kind === "connected" && <PoolActions
+                        transport={transport} members={members} groups={grouped} refresh={onRefresh} />}
                       {riskReason && (
                         <div className="error-box" style={{ display: "flex", alignItems: "center", gap: 6 }}>
                           <ShieldAlert size={14} style={{ flex: "none" }} />

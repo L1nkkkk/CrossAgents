@@ -1,5 +1,7 @@
 # CrossAgents 移动版 PWA（WASM `iroh` + 免费 iOS 锁屏推送）
 
+[0.4.0 工作组与账号池](../../docs/RELEASE-0.4.0.md) · 手机端入口为 PWA，概览显示构建时的包版本。
+
 无需 Apple 开发者年费、无需 7 天续签、手机和电脑两端都**不占 VPN** 的 CrossAgents iPhone/移动端客户端。
 
 ## 架构概览

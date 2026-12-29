@@ -1,3 +1,4 @@
+import { landingProblem } from "../../../shared/workLanding.ts";
 import type { AccountQuota } from "@bindings/AccountQuota";
 import type { PluginInfo } from "@bindings/PluginInfo";
 import type { Run } from "@bindings/Run";
@@ -187,9 +188,6 @@ export function reviewPrompt(run: Pick<Run, "title" | "base_branch" | "branch" |
 
 /** Keep the conflicting filenames, without the tool instructions intended for a run lead. */
 export function landingMessage(message: string, run: Pick<Run, "base_branch" | "branch">) {
-  const staged = message.includes("has staged changes on ");
-  if (!message.includes("Landing refused.") || (!staged && !message.includes("has uncommitted changes on "))) return message;
-  const files = message.split("\n").slice(1).join("\n").trim();
-  const why = staged ? "有已暂存的改动，合并会一起提交这些文件" : "有未提交的改动，与待合并的文件重叠";
-  return `未合并。${run.base_branch} 上${why}。请先处理这些改动。结果仍保留在 ${run.branch}，可以先审核。${files ? "\n" + files : ""}`;
+  const { summary, files } = landingProblem(message, run);
+  return [summary, ...files].join("\n");
 }

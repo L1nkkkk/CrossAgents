@@ -11,6 +11,13 @@ test("installed shell starts offline, preserves draft and drains exactly once", 
   const earlier = {...agent,id:"b",name:"Earlier chat",created_at:"2024-01-01T00:00:00Z"};
   const work = {id:"w",title:"移动测试",repo:"/a",node:"desktop",lead:"a",updated_at:agent.created_at};
   const run = {id:"r",work_id:"w",title:"首轮",planner:"a",repo:"/a",status:"running",created_at:agent.created_at,updated_at:agent.created_at};
+  run.status = "awaiting_approval";
+  run.config = {worker:"b",reviewer:null,policy:{land:"manual",budget:{}},max_parallel:2};
+  run.plan = [{key:"first",title:"移动审批",spec:{goal:"验证手机审批"},depends_on:[]}];
+  let approval, created, landed, merged, split;
+  const account = (id,node)=>({node,account:{id,label:id,provider:"codex"},status:{logged_in:true,limits:[],rate_limits:[]},agents:[],
+    models_known:true,models:[{id:"demo",efforts:["high"]}]});
+  const accounts = [account("local-user","local"), account("other-user","pc")];
   const messages = [];
   const errors = [];
   let broken = false;
@@ -46,14 +53,52 @@ test("installed shell starts offline, preserves draft and drains exactly once", 
       })),180);
       return;
     }
+    if (req.method === "POST" && (path === "/v1/runs/r/land" || path.startsWith("/v1/accounts/groups/"))) {
+      let body = "";
+      req.on("data", chunk => body+=chunk);
+      req.on("end", () => {
+        if (path.endsWith("/land")) {
+          landed = JSON.parse(body);
+          res.writeHead(409);
+          res.end("repo has uncommitted changes on main. Landing refused. Call run_finish:\nconflict.ts");
+        } else {
+          if (path.endsWith("/merge")) {
+            merged = JSON.parse(body);
+            for (const a of accounts) a.pool_group="demo";
+          } else {
+            split = JSON.parse(body);
+            for (const a of accounts) delete a.pool_group;
+          }
+          res.end("{}");
+        }
+      });
+      return;
+    }
+    if (req.method === "POST" && (path === "/v1/agents" || path === "/v1/runs/r/approve")) {
+      let body = "";
+      req.on("data", chunk => body+=chunk);
+      req.on("end", () => {
+        if (path === "/v1/agents") {
+          created = JSON.parse(body);
+          res.end(JSON.stringify({...agent,id:"review"}));
+        } else {
+          approval = JSON.parse(body);
+          run.status = "running";
+          res.end(JSON.stringify({run,tasks:[]}));
+        }
+      });
+      return;
+    }
     if (path.startsWith("/v1/")) {
       const data = {
-        "/v1/agents":{agents:[earlier,agent]}, "/v1/info":{version:"test",plugins:[],machine:{hostname:"test",os:"windows"}},
+        "/v1/agents":{agents:[earlier,agent]}, "/v1/info":{version:"test",features:["plan_reviewers"],plugins:[],machine:{hostname:"test",os:"windows"}},
+        "/v1/plugins":{plugins:[{name:"codex",models:["demo"],efforts_by_model:{demo:["high"]}}]},
         "/v1/works":{works:[work]}, "/v1/runs":{runs:[run]},
         "/v1/works/w":{work,runs:[run],history:[]},
-        "/v1/runs/r":{run,tasks:[{id:"t",title:"检查工作组",status:"reviewing",reviewer:"a"}]},
+        "/v1/runs/r/diff":{head:"work",base:"main",diff:"+ New change",truncated:false},
+        "/v1/runs/r":{run,tasks:run.status === "awaiting_approval" ? [] : [{id:"t",title:"检查工作组",status:"reviewing",reviewer:"a"}]},
         "/v1/agents/a/transcript":{agent,delivery:{state:"turn"},capabilities:{steer:true},turns:[],last_seq:1},
-        "/v1/questions":{items:[]}, "/v1/nodes":{nodes:[]}, "/v1/quota":{accounts:[]},
+        "/v1/questions":{items:[]}, "/v1/nodes":{nodes:[]}, "/v1/quota":{accounts},
       };
       res.end(JSON.stringify(data[path] ?? {}));
       return;
@@ -96,12 +141,42 @@ test("installed shell starts offline, preserves draft and drains exactly once", 
   await page.getByRole("button",{name:"Work",exact:true}).click();
   await page.getByText("移动测试",{exact:true}).click();
   await page.getByText("首轮",{exact:true}).click();
+  await page.getByLabel("执行人",{exact:true}).selectOption("id:b");
+  await page.getByLabel("审核人",{exact:true}).selectOption("new:codex:local-user");
+  await page.getByLabel("审核人模型",{exact:true}).selectOption("demo");
+  await page.getByLabel("审核人推理强度",{exact:true}).selectOption("high");
+  assert.ok(await page.locator(".work-index").evaluate(e=>e.scrollWidth <= e.clientWidth+1));
+  await page.getByRole("button",{name:"批准并开工"}).click();
   await page.getByText("检查工作组",{exact:true}).waitFor();
+  assert.equal(created.model,"demo");
+  assert.equal(created.config.effort,"high");
+  assert.equal(created.role,"reviewer");
+  assert.equal(created.config.account,"local-user");
+  assert.equal(approval.assignees.first,"b");
+  assert.deepEqual(approval.reviewers.first,{agent:"review",fresh:true});
   await page.getByText("审核中",{exact:true}).waitFor();
+  Object.assign(run,{status:"completed",branch:"work",base_branch:"main"});
+  await page.getByRole("button",{name:"刷新",exact:true}).click();
+  await page.getByRole("button",{name:"查看改动"}).click();
+  await page.getByRole("button",{name:"合并分支"}).click();
+  assert.equal(landed, undefined);
+  await page.getByRole("button",{name:"确认合并"}).click();
+  await page.getByText("conflict.ts",{exact:true}).waitFor();
+  assert.equal(landed.mode,"merge");
   await page.getByRole("button",{name:"返回",exact:true}).click();
   await page.getByText("首轮",{exact:true}).waitFor();
   await page.getByRole("button",{name:"对话",exact:true}).click();
   assert.equal(await firstChat.innerText(),"Earlier chat");
+  await page.getByRole("button",{name:"概览",exact:true}).click();
+  await page.getByText(/管理账号分组/).first().click();
+  await page.getByLabel("更改账号分组").first().selectOption({index:1});
+  await page.getByRole("button",{name:"确认合并分组"}).click();
+  await page.getByText("管理账号分组 · 2 个实例",{exact:true}).click();
+  assert.equal(merged.members.length,2);
+  await page.getByLabel("更改账号分组").first().selectOption({index:1});
+  await page.getByRole("button",{name:"确认拆分"}).click();
+  await page.getByText("管理账号分组 · 1 个实例",{exact:true}).first().waitFor();
+  assert.ok(split.member.account_id);
   await page.goto(url+"/#session?id=a");
   const box = page.locator(".composer-textarea");
   await box.fill("first draft");

@@ -65,7 +65,8 @@ function arrayBufferToBase64Url(buffer: ArrayBuffer | null): string {
   return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 }
 
-export const PWA_BUILD_LABEL = "v18";
+declare const __PWA_VERSION__: string;
+export const PWA_BUILD_LABEL = typeof __PWA_VERSION__ === "string" ? "v" + __PWA_VERSION__ : "dev";
 
 let registration: Promise<ServiceWorkerRegistration | null> | undefined;
 export function registerServiceWorker() {
