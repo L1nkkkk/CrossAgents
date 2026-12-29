@@ -214,7 +214,7 @@ export function SidebarRail({ route, onExpand }: { route: string[]; onExpand: ()
             </a>
             <a className="menu-item" href="#/extensions" onClick={() => setToolsOpen(false)}>
               <Icon name="panel" size={14} />
-              <span className="menu-label">扩展</span>
+              <span className="menu-label">插件中心</span>
             </a>
           </div>
         </>
@@ -770,7 +770,7 @@ export function Sidebar({ route }: { route: string[] }) {
                 )}
                 <a className={route[0] === "extensions" || route[0] === "ext" ? "active" : ""} href="#/extensions">
                   <Icon name="panel" size={14} />
-                  <span>扩展</span>
+                  <span>插件中心</span>
                 </a>
               </div>
             )}

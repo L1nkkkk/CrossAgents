@@ -1677,6 +1677,12 @@ pub struct ExtensionServiceInfo {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct ExtensionVersion {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub requires_hub: Option<String>,
     /// Hash of every path and its content in the snapshot, taken after the copy finished.
     pub fingerprint: String,
     pub api: u32,

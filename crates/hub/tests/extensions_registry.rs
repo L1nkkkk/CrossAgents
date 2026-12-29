@@ -595,3 +595,64 @@ fn extensions_unchanged_records_do_not_rewrite_state_after_bad_or_deleted_source
         assert_eq!(fs::metadata(&state).unwrap().modified().unwrap(), before);
     }
 }
+
+#[test]
+fn package_import_checks_compatibility_and_rollback_preserves_leases() {
+    let home = tempfile::tempdir().unwrap();
+    let r = Arc::new(Registry::load(home.path()).unwrap());
+    let package = |version: &str, req: &str| {
+        std::collections::BTreeMap::from([
+            (
+                "extension.toml".to_owned(),
+                format!(
+                    "name = \"demo\"\napi = 1\nversion = \"{version}\"\nrequires_hub = \"{req}\"\n[gui]\nentry = \"gui/main.js\""
+                ),
+            ),
+            ("gui/main.js".to_owned(), format!("// {version}")),
+        ])
+    };
+    let mut invalid = package("1.0.0", "*");
+    invalid.insert("../escaped".into(), "no".into());
+    assert!(r.import("demo", invalid, None).is_err());
+    assert!(
+        r.import("demo", package("1.0.0", ">=999.0.0"), None)
+            .is_err()
+    );
+    assert!(r.import("demo", package("oops", "*"), None).is_err());
+    let info = r.import("demo", package("1.0.0", "*"), None).unwrap();
+    assert!(!info.enabled);
+    let a = pending(&r);
+    r.enable("demo", &a).unwrap();
+    assert!(
+        r.import("demo", package("1.1.0", "*"), Some("old"))
+            .is_err()
+    );
+    let info = r.import("demo", package("1.1.0", "*"), Some(&a)).unwrap();
+    assert_eq!(info.current.unwrap().fingerprint, a);
+    let b = pending(&r);
+    r.enable("demo", &b).unwrap();
+    let lease = r.acquire("demo").unwrap();
+    r.set_auto_trust("demo", true).unwrap();
+    assert!(r.rollback("demo", "stale").is_err());
+    let info = r.rollback("demo", &a).unwrap();
+    assert!(!info.auto_trust);
+    assert_eq!(info.current.unwrap().version.as_deref(), Some("1.0.0"));
+    assert_eq!(lease.enabled.version.fingerprint, b);
+    assert_eq!(pending(&r), b);
+    drop(lease);
+    drop(r);
+    let r = Registry::load(home.path()).unwrap();
+    assert_eq!(r.enabled("demo").unwrap().version.fingerprint, a);
+    r.disable("demo").unwrap();
+    assert!(!r.rollback("demo", &b).unwrap().enabled);
+    r.rollback("demo", &a).unwrap();
+    assert!(r.import("demo", package("1.2.0", "*"), Some(&a)).is_err());
+    let next = r.import("demo", package("1.2.0", "*"), Some(&b)).unwrap();
+    assert_eq!(next.current.unwrap().fingerprint, a);
+    assert_eq!(
+        next.pending.unwrap().version.version.as_deref(),
+        Some("1.2.0")
+    );
+    assert!(!next.enabled);
+    assert!(r.import("demo", package("1.3.0", "*"), Some(&a)).is_err());
+}

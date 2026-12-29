@@ -9,7 +9,7 @@ import type { ExtensionToolInfo } from "./ExtensionToolInfo";
  * One snapshot of an extension: what it declares, as the hub read it from the snapshot it
  * took (not from the source directory, which may have changed since).
  */
-export type ExtensionVersion = { 
+export type ExtensionVersion = { version?: string, requires_hub?: string,
 /**
  * Hash of every path and its content in the snapshot, taken after the copy finished.
  */

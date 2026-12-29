@@ -399,6 +399,168 @@ impl Registry {
         self.fire_version_changed(switched);
         Ok(info)
     }
+    /// A package only replaces a reviewed source tree. The scanner still requires a
+    /// separate human approval and never executes the uploaded bytes on import.
+    pub fn import(
+        &self,
+        name: &str,
+        files: BTreeMap<String, String>,
+        expected: Option<&str>,
+    ) -> Result<ExtensionInfo> {
+        use std::io::Write;
+        check_extension_name(name).map_err(CoreError::InvalidName)?;
+        if files.len() > 256 || files.values().map(String::len).sum::<usize>() > 1024 * 1024 {
+            return Err(conflict("extension package exceeds 256 files or 1 MiB"));
+        }
+        let stage = tempfile::tempdir_in(&self.home).map_err(storage)?;
+        let tree = stage.path().join("package");
+        fs::create_dir(&tree).map_err(storage)?;
+        for (relative, text) in files {
+            if relative.len() > 200
+                || relative.split('/').any(|part| {
+                    part.is_empty()
+                        || part.ends_with('.')
+                        || matches!(
+                            part.split('.')
+                                .next()
+                                .unwrap_or("")
+                                .to_ascii_lowercase()
+                                .as_str(),
+                            "con"
+                                | "prn"
+                                | "aux"
+                                | "nul"
+                                | "com0"
+                                | "com1"
+                                | "com2"
+                                | "com3"
+                                | "com4"
+                                | "com5"
+                                | "com6"
+                                | "com7"
+                                | "com8"
+                                | "com9"
+                                | "lpt0"
+                                | "lpt1"
+                                | "lpt2"
+                                | "lpt3"
+                                | "lpt4"
+                                | "lpt5"
+                                | "lpt6"
+                                | "lpt7"
+                                | "lpt8"
+                                | "lpt9"
+                        )
+                        || !part
+                            .bytes()
+                            .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
+                })
+            {
+                return Err(conflict("invalid extension package path"));
+            }
+            let path = tree.join(relative);
+            fs::create_dir_all(path.parent().unwrap()).map_err(storage)?;
+            fs::File::create_new(&path)
+                .map_err(storage)?
+                .write_all(text.as_bytes())
+                .map_err(storage)?;
+        }
+        let (_, incoming) = snapshot::inspect(&tree, name).map_err(conflict)?;
+        let mut state = self.state.lock().unwrap();
+        let dest = self.sources().join(name);
+        let record = state.records.get(name).cloned().unwrap_or_default();
+        // After a rollback, the rejected release is still on disk. It is safe to
+        // replace that exact previously approved tree without enabling it again.
+        let source = match &record.pending {
+            Some(p) if record.previous.as_ref() == Some(&p.fingerprint) => Some(&p.fingerprint),
+            Some(_) => return Err(conflict("unapproved source edits must be resolved first")),
+            None => record.current.as_ref(),
+        };
+        if record.auto_trust || source.map(String::as_str) != expected {
+            return Err(conflict(
+                "refresh extensions, resolve pending changes and turn off auto-trust before importing",
+            ));
+        }
+        let backup = stage.path().join("original");
+        if let Some(fp) = expected {
+            let (_, original) = snapshot::inspect(&dest, name).map_err(conflict)?;
+            if original.fingerprint != fp || incoming.fingerprint == fp {
+                return Err(conflict(
+                    "source has changed or package is already installed",
+                ));
+            }
+            fs::rename(&dest, &backup).map_err(storage)?;
+        } else if dest.try_exists().map_err(storage)? {
+            return Err(conflict("extension directory already exists"));
+        }
+        let result = fs::rename(&tree, &dest).map_err(storage).and_then(|()| {
+            let scan = self.scan_one(&mut state, name, true).and_then(|()| {
+                let info = state
+                    .infos
+                    .get(name)
+                    .cloned()
+                    .ok_or_else(|| missing(name))?;
+                if info.pending.as_ref().map(|p| &p.version.fingerprint)
+                    != Some(&incoming.fingerprint)
+                {
+                    return Err(conflict(
+                        info.error
+                            .unwrap_or_else(|| "package changed during import".into()),
+                    ));
+                }
+                Ok(info)
+            });
+            if scan.is_err() {
+                fs::rename(&dest, &tree).map_err(storage)?;
+            }
+            scan
+        });
+        if result.is_err() && expected.is_some() && fs::rename(&backup, &dest).is_err() {
+            return Err(storage(format!(
+                "source backup retained at {}",
+                stage.keep().display()
+            )));
+        }
+        result
+    }
+
+    /// Revert to a previously approved immutable version, leaving source edits intact.
+    pub fn rollback(&self, name: &str, fingerprint: &str) -> Result<ExtensionInfo> {
+        check_extension_name(name).map_err(CoreError::InvalidName)?;
+        let mut state = self.state.lock().unwrap();
+        let mut rec = state
+            .records
+            .get(name)
+            .cloned()
+            .ok_or_else(|| missing(name))?;
+        if rec.previous.as_deref() != Some(fingerprint)
+            || self.read_version(name, fingerprint).is_none()
+        {
+            return Err(conflict("previous snapshot unavailable or changed"));
+        }
+        let enabled = rec.enabled;
+        let pending = rec.pending.take();
+        Self::switch(&mut rec, fingerprint.to_owned());
+        rec.enabled = enabled;
+        rec.auto_trust = false;
+        rec.pending = pending.filter(|p| p.fingerprint != fingerprint);
+        if rec.pending.is_none()
+            && let Ok((_, source)) = snapshot::inspect(&self.sources().join(name), name)
+            && rec.previous.as_ref() == Some(&source.fingerprint)
+        {
+            rec.pending = Some(Pending {
+                fingerprint: source.fingerprint,
+                requested_at: chrono::Utc::now(),
+                requested_by: None,
+            });
+        }
+        let info = self.update(&mut state, name, rec)?;
+        state.metadata.remove(name);
+        let switched = std::mem::take(&mut state.switched);
+        drop(state);
+        self.fire_version_changed(switched);
+        Ok(info)
+    }
     pub fn disable(&self, name: &str) -> Result<ExtensionInfo> {
         check_extension_name(name).map_err(CoreError::InvalidName)?;
         let mut s = self.state.lock().unwrap();

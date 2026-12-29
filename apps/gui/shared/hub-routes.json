@@ -50,6 +50,8 @@
   {"method":"GET","path":"^/v1/extensions$","level":"read","note":"Extensions (docs/EXTENSIONS.md §3, §5). Enabling one and switching auto-trust are the person's: the hub's admin level is the real check. A GUI-side call's tool name is bare."},
   {"method":"GET","path":"^/v1/extensions/[^/]+/logs$","level":"read"},
   {"method":"POST","path":"^/v1/extensions/[^/]+/enable$","level":"admin"},
+  {"method":"POST","path":"^/v1/extensions/[^/]+/import$","level":"admin"},
+  {"method":"POST","path":"^/v1/extensions/[^/]+/rollback$","level":"admin"},
   {"method":"POST","path":"^/v1/extensions/[^/]+/disable$","level":"write"},
   {"method":"POST","path":"^/v1/extensions/[^/]+/auto-trust$","level":"admin"},
   {"method":"GET","path":"^/v1/extensions/[^/]+/pending/diff$","level":"read"},

@@ -525,6 +525,10 @@ export const api = {
   /** Approves one exact snapshot (`admin`); a stale fingerprint is refused by the hub. */
   enableExtension: (name: string, fingerprint: string) =>
     request<ExtensionInfo>("POST", `/v1/extensions/${enc(name)}/enable`, { fingerprint } satisfies EnableExtensionRequest),
+  importExtension: (name: string, files: Record<string, string>, expected?: string) =>
+    request<ExtensionInfo>("POST", `/v1/extensions/${enc(name)}/import`, { files, expected }),
+  rollbackExtension: (name: string, fingerprint: string) =>
+    request<ExtensionInfo>("POST", `/v1/extensions/${enc(name)}/rollback`, { fingerprint }),
   disableExtension: (name: string) => request<ExtensionInfo>("POST", `/v1/extensions/${enc(name)}/disable`),
   /** Turns this one extension's auto-trust on or off (`admin`, person only). */
   setExtensionAutoTrust: (name: string, auto_trust: boolean) =>

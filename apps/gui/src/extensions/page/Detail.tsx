@@ -61,6 +61,7 @@ function ExtensionBody({ info, page, reload }: { info: ExtensionInfo; page?: Ext
   /** A fingerprint this window just approved, so the card does not come back while the list reloads. */
   const [approved, setApproved] = useState<string>();
   const [busy, setBusy] = useState(false);
+  const [rollback, setRollback] = useState<string>();
   const [error, setError] = useState<string>();
   const [notice, setNotice] = useState<string>();
   const [diff, setDiff] = useState<ExtensionDiffResponse>();
@@ -143,6 +144,7 @@ function ExtensionBody({ info, page, reload }: { info: ExtensionInfo; page?: Ext
       <header className="ext-head">
         <h1 className="ext-title">{info.name}</h1>
         <Chips badges={badges(info, { safeMode: false, page })} />
+        {info.pending && <p className="small">请先核对来源和文件差异。进程令牌的权限不限制本机脚本{info.pending.version.gui_entry ? "，界面脚本还可使用你的桌面权限" : ""}。</p>}
         <div className="ext-source mono small" title={info.source}>
           {info.source}
         </div>
@@ -162,6 +164,22 @@ function ExtensionBody({ info, page, reload }: { info: ExtensionInfo; page?: Ext
         {info.service && <p className="ext-service-status">服务状态：{serviceStateText(info.service.state)} · 重启次数：{info.service.restarts} · 最近退出原因：{info.service.last_exit ? explainedText(info.service.last_exit) : "暂无"}</p>}
         {info.current ? <VersionCard version={info.current} /> : <p className="muted small">批准一次之后，调用和界面才用得上它。</p>}
       </section>
+
+      {info.previous_fingerprint && <section className="ext-card">
+        <h2>回退版本</h2>
+        <p className="muted small">切回已批准的 {shortFingerprint(info.previous_fingerprint)}，关闭自动信任。保留源文件和插件数据，常驻服务会重新启动。</p>
+        {rollback === info.previous_fingerprint ? <>
+          <button className="ghost danger" disabled={busy} onClick={() => {
+            setRollback(undefined);
+            void run(async () => {
+              await api.rollbackExtension(info.name, rollback);
+              setApproved(undefined);
+              setSeen(undefined);
+            }, "已切回上一个快照。");
+          }}>确认回退</button>
+          <button className="ghost" onClick={() => setRollback(undefined)}>取消</button>
+        </> : <button className="ghost" disabled={busy} onClick={() => setRollback(info.previous_fingerprint)}>回退到上一版</button>}
+      </section>}
 
       <section className="ext-actions">
         <div className="ext-action">

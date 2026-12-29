@@ -179,8 +179,8 @@ export function autoTrustBlockedReason(info: ExtensionInfo): string | undefined 
 /** What a version's `access` lets it do, in the page's words. */
 export function accessText(access: ExtensionAccess): { label: string; detail: string } {
   return access === "write"
-    ? { label: "可写", detail: "它调 hub 时能读也能改：可以替你做写操作（会话、任务、笔记等）。" }
-    : { label: "只读", detail: "它调 hub 时只能读，改不了任何东西。" };
+    ? { label: "可写", detail: "扩展进程使用此令牌调用 Hub 时能读也能改，可修改会话、任务和笔记。" }
+    : { label: "只读", detail: "扩展进程使用此令牌调用 Hub 时只能读取数据。" };
 }
 
 /** An error as the hub or a process wrote it, with a Chinese lead when the original is English.
@@ -272,7 +272,7 @@ export function pluginRequestDraft(want: string): { title: string; text: string 
       "1. 先调 extension_api，看接口版本、事件、group 和 GUI 插槽；",
       "2. 写在 ~/.crossagents/extensions/<名字>/ 下：extension.toml，工具脚本，要面板就加 gui/index.js；",
       "3. 写完用 extension_check 静态校验，再用 extension_request_enable 建一条待批准记录。",
-      "不要自己想办法启用它：启用和自动信任只有我能点，我会在「扩展」页里看这一版的工具、说明、面板和权限（access），再决定。",
+      "不要自己想办法启用它：启用和自动信任只有我能点，我会在「插件中心」里看这一版的工具、说明、面板和权限（access），再决定。",
     ].join("\n"),
   };
 }

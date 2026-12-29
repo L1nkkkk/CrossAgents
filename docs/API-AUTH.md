@@ -82,6 +82,8 @@ A3 放开 `listen` 后，健康检查不能再白送版本指纹和运行时长�
 | GET | `/v1/extensions/{name}/logs` | read | GUI；与 `extension_logs` 相同的日志尾部 |
 | GET | `/v1/extensions/{name}/assets/{fingerprint}/{*path}` | read | GUI `serveExtension`；指纹须为当前或上一版，超快照上限 50 MiB 回 413 |
 | POST | `/v1/extensions/{name}/enable` | admin | GUI |
+| POST | `/v1/extensions/{name}/import` | admin | 插件中心导入待审批源码 |
+| POST | `/v1/extensions/{name}/rollback` | admin | 回退到上一份已批准快照，关闭自动信任 |
 | POST | `/v1/extensions/{name}/disable` | write | GUI |
 | POST | `/v1/extensions/{name}/auto-trust` | admin | GUI |
 | GET | `/v1/extensions/{name}/pending/diff` | read | GUI |
@@ -100,7 +102,9 @@ A3 放开 `listen` 后，健康检查不能再白送版本指纹和运行时长�
 | GET | `/v1/accounts/{id}/usage` | read | GUI、CLI |
 | GET | `/v1/accounts/{id}/models` | read | CLI |
 | POST | `/v1/accounts/{id}/login` | admin | GUI、CLI |
-| GET | `/v1/quota` | read | GUI |
+| GET | `/v1/quota` | read | GUI、PWA |
+| POST | `/v1/accounts/groups/merge` | admin | GUI、PWA，同厂商实例合并展示 |
+| POST | `/v1/accounts/groups/split` | admin | GUI、PWA，拆分单个实例 |
 | GET | `/v1/questions` | read | GUI |
 | POST | `/v1/questions/{id}/answer` | write | GUI |
 | POST | `/v1/questions/{id}/dismiss` | write | GUI |

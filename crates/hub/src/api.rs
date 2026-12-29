@@ -217,6 +217,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/v1/extensions", get(list_extensions))
         .route("/v1/extensions/{name}/logs", get(extension_logs))
         .route("/v1/extensions/{name}/enable", post(enable_extension))
+        .route("/v1/extensions/{name}/import", post(import_extension))
+        .route("/v1/extensions/{name}/rollback", post(rollback_extension))
         .route("/v1/extensions/{name}/disable", post(disable_extension))
         .route(
             "/v1/extensions/{name}/auto-trust",
@@ -5495,6 +5497,39 @@ async fn enable_extension(
             .map_err(|e| CoreError::Storage(e.to_string()))??,
     ))
 }
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExtensionImport {
+    files: std::collections::BTreeMap<String, String>,
+    expected: Option<String>,
+}
+
+async fn import_extension(
+    State(s): State<Arc<AppState>>,
+    Path(name): Path<String>,
+    Json(req): Json<ExtensionImport>,
+) -> ApiResult<Json<crossagents_api_types::ExtensionInfo>> {
+    let r = s.extensions.clone();
+    Ok(Json(
+        tokio::task::spawn_blocking(move || r.import(&name, req.files, req.expected.as_deref()))
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))??,
+    ))
+}
+
+async fn rollback_extension(
+    State(s): State<Arc<AppState>>,
+    Path(name): Path<String>,
+    Json(req): Json<crossagents_api_types::EnableExtensionRequest>,
+) -> ApiResult<Json<crossagents_api_types::ExtensionInfo>> {
+    let r = s.extensions.clone();
+    Ok(Json(
+        tokio::task::spawn_blocking(move || r.rollback(&name, &req.fingerprint))
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))??,
+    ))
+}
+
 async fn disable_extension(
     State(s): State<Arc<AppState>>,
     Path(name): Path<String>,

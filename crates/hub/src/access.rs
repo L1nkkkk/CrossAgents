@@ -135,7 +135,10 @@ fn is_node_control(method: &Method, pattern: &str) -> bool {
 fn is_extension_trust(method: &Method, pattern: &str) -> bool {
     matches!(
         (method.as_str(), pattern),
-        ("POST", "/v1/extensions/{name}/enable") | ("POST", "/v1/extensions/{name}/auto-trust")
+        ("POST", "/v1/extensions/{name}/enable")
+            | ("POST", "/v1/extensions/{name}/import")
+            | ("POST", "/v1/extensions/{name}/rollback")
+            | ("POST", "/v1/extensions/{name}/auto-trust")
     )
 }
 
@@ -368,6 +371,9 @@ mod tests {
     /// write, reading is read.
     #[test]
     fn extensions_routes_split_trust_from_use() {
+        for route in ["/v1/extensions/{name}/import", "/v1/extensions/{name}/rollback"] {
+            assert_eq!(required(&Method::POST, route), Level::Admin);
+        }
         for (method, pattern) in [
             (Method::POST, "/v1/extensions/{name}/enable"),
             (Method::POST, "/v1/extensions/{name}/auto-trust"),

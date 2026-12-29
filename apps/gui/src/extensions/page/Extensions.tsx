@@ -8,6 +8,7 @@
 // safe-mode one — plus 自动信任更新 and 未启用, so nothing has to be guessed from an absence.
 // The blocks themselves are in panels.ts, where the tests render them.
 
+import { PackageInstaller } from "./PackageInstaller";
 import { useState } from "react";
 import type { ExtensionInfo } from "@bindings/ExtensionInfo";
 import { api, errorText } from "../../api";
@@ -61,7 +62,7 @@ export function ExtensionsView() {
   return (
     <>
       <div className="topbar">
-        <span className="title">扩展</span>
+        <span className="title">插件中心</span>
       </div>
       <div className="page">
         <div className="page-inner ext-page">
@@ -69,6 +70,7 @@ export function ExtensionsView() {
           <p className="settings-lead">
             扩展是随手写的小工具、附加说明和面板：不编译、不重启，改完批一次就能用上。hub 只跑你批准过的版本；源目录变了，旧版本照旧跑，除非你在这里批准新的，或者为它打开了自动信任。
           </p>
+          <PackageInstaller rows={rows} reload={list.reload} />
           <MakePlugin want={want} onWant={setWant} onMake={makePlugin} />
           {error && <ErrorBox error={error} />}
           {list.error && <ErrorBox error={list.error} />}

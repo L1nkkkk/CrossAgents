@@ -68,11 +68,15 @@ export function VersionCard({ version }: { version: ExtensionVersion }) {
         <dd className="mono" title=${version.fingerprint}>${facts.short}</dd>
       </div>
       <div>
+        <dt>版本</dt>
+        <dd>${version.version ?? facts.short} · Hub ${version.requires_hub ?? "不限"}</dd>
+      </div>
+      <div>
         <dt>接口</dt>
         <dd>api ${facts.api}</dd>
       </div>
       <div>
-        <dt>权限</dt>
+        <dt>进程令牌权限</dt>
         <dd>
           <span className=${`chip small ${version.access === "write" ? "warn" : ""}`}>${access.label}</span>
           <span className="muted small"> ${access.detail}</span>

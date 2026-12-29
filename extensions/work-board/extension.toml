@@ -1,0 +1,9 @@
+name = "work-board"
+api = 1
+version = "1.0.0"
+requires_hub = ">=0.4.13, <1.0.0"
+description = "按待审批、需关注和执行中汇总各项目的 Work，点击进入对应轮次。"
+access = "read"
+
+[gui]
+entry = "gui/index.js"

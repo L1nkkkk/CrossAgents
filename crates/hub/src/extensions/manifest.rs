@@ -51,6 +51,8 @@ pub struct Service {
 }
 #[derive(Debug, Clone, Deserialize)]
 pub struct Manifest {
+    pub version: Option<String>,
+    pub requires_hub: Option<String>,
     pub name: String,
     pub api: u32,
     #[serde(default)]
@@ -135,6 +137,18 @@ impl Manifest {
             "unsupported extension api {}; expected 1",
             m.api
         );
+        if let Some(version) = &m.version {
+            semver::Version::parse(version).context("invalid extension version")?;
+        }
+        if let Some(req) = &m.requires_hub {
+            let hub = semver::Version::parse(env!("CARGO_PKG_VERSION"))?;
+            ensure!(
+                semver::VersionReq::parse(req)
+                    .context("invalid requires_hub")?
+                    .matches(&hub),
+                "extension requires Hub {req}, installed {hub}"
+            );
+        }
         let mut names = BTreeSet::new();
         for t in &m.tools {
             extension_tool_name(name, &t.name).map_err(anyhow::Error::msg)?;
@@ -216,6 +230,8 @@ impl Manifest {
         Ok(ExtensionVersion {
             fingerprint,
             api: self.api,
+            version: self.version.clone(),
+            requires_hub: self.requires_hub.clone(),
             description: self.description.clone(),
             access: self.access,
             tools: self
