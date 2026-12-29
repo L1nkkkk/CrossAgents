@@ -78,18 +78,6 @@ export function registerServiceWorker() {
   return registration;
 }
 
-export async function forceRefreshPwa() {
-  const reg = await registerServiceWorker();
-  if (!reg) return "服务工作线程不可用";
-  try {
-    await reg.update();
-    if (reg.waiting) window.dispatchEvent(new Event("pwa-ready"));
-    return reg.installing ? "正在下载更新…" : reg.waiting ? "新版已就绪" : "已是最新版";
-  } catch {
-    return "无法检查更新，仍可使用本机已缓存版本";
-  }
-}
-
 export async function getCurrentPushEndpoint(): Promise<string | null> {
   if (!("serviceWorker" in navigator) || !("PushManager" in window)) return null;
   try {

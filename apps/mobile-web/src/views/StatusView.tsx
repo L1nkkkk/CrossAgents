@@ -1,3 +1,4 @@
+import { checkPwaUpdate } from "../pwaUpdate";
 import { PoolActions } from "./PoolActions";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Activity, Bell, BellOff, Download, RefreshCw, Send, ShieldAlert, Unlink, Zap } from "lucide-react";
@@ -14,7 +15,6 @@ import {
 import {
   disableWebPush,
   enableWebPush, preferences,
-  forceRefreshPwa,
   getCurrentPushEndpoint,
   getPushSupport,
   PWA_BUILD_LABEL,
@@ -92,6 +92,17 @@ export function StatusView({
     void navigator.storage?.estimate?.().then(e => setUsage(e.usage)).catch(() => {});
   }, []);
   const [updateNote, setUpdateNote] = useState("");
+  const [checkingPwa, setCheckingPwa] = useState(false);
+  async function checkFrontend() {
+    if (checkingPwa) return;
+    setCheckingPwa(true);
+    setUpdateNote("正在核对当前页面和发布版本…");
+    try {
+      setUpdateNote(await checkPwaUpdate());
+    } finally {
+      setCheckingPwa(false);
+    }
+  }
   const [prefs, setPrefs] = useState(preferences);
   const [pushEndpoint, setPushEndpoint] = useState<string | null>(null);
   const [pushBusy, setPushBusy] = useState(false);
@@ -327,7 +338,8 @@ export function StatusView({
           type="button"
           className="secondary-btn"
           style={{ height: 30, padding: "0 10px", fontSize: 12 }}
-          onClick={() => void forceRefreshPwa().then(setUpdateNote)}
+          disabled={checkingPwa}
+          onClick={() => void checkFrontend()}
           title="检查移动前端更新"
         >
           前端更新
@@ -338,7 +350,10 @@ export function StatusView({
       </div>
 
       <div className="page-scroll">
-        {updateNote && <div role="status" className="card">{updateNote}</div>}
+        {updateNote && <div role="status" className="card" style={{overflowWrap:"anywhere"}}>
+          {updateNote}
+          <div className="muted small" style={{marginTop:6}}>当前 {PWA_BUILD_LABEL} · 更新来源 {new URL("./", location.href).host}{new URL("./", location.href).pathname}</div>
+        </div>}
         <div style={{fontSize:12, color:"var(--muted)"}}>
           {connectMs !== undefined && <>上次建立连接 {connectMs} ms · </>}
           {usage !== undefined && <>本站存储 {(usage/1048576).toFixed(1)} MB</>}

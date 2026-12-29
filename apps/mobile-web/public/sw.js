@@ -16,6 +16,7 @@ self.addEventListener("install", event => {
       new Request(new URL(path,self.registration.scope), {cache:"reload", integrity})))));
 });
 self.addEventListener("message", event => {
+  if (event.data?.type === "GET_BUILD") event.ports[0]?.postMessage(BUILD);
   if (event.data?.type === "APPLY_UPDATE") event.waitUntil(self.skipWaiting());
 });
 self.addEventListener("activate", event => {

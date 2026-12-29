@@ -21,6 +21,8 @@ test("installed shell starts offline, preserves draft and drains exactly once", 
   const messages = [];
   const errors = [];
   let broken = false;
+  let releaseOverride;
+  let checks = 0;
   let upgrade = false;
   let streams = 0;
   let stream;
@@ -110,6 +112,11 @@ test("installed shell starts offline, preserves draft and drains exactly once", 
       res.setHeader("Content-Type",type ?? "application/octet-stream");
       res.setHeader("Cache-Control","no-store");
       let content = readFileSync("dist"+file);
+      if (file === "/version.json") {
+        checks++;
+        if (releaseOverride === "offline") { res.writeHead(503); res.end(); return; }
+        content = JSON.stringify({...JSON.parse(content), ...releaseOverride});
+      }
       if (upgrade && file==="/sw.js") content = content.toString().replace('const BUILD = "', 'const BUILD = "upgrade');
       if (broken && file==="/sw.js") content = content.toString().replace('const BUILD = "', 'const BUILD = "broken');
       if (broken && file.endsWith(".css")) content = "truncated";
@@ -168,6 +175,22 @@ test("installed shell starts offline, preserves draft and drains exactly once", 
   await page.getByRole("button",{name:"对话",exact:true}).click();
   assert.equal(await firstChat.innerText(),"Earlier chat");
   await page.getByRole("button",{name:"概览",exact:true}).click();
+  const check = page.getByRole("button",{name:"前端更新",exact:true});
+  const checkStatus = page.locator('.card[role="status"]');
+  await check.click();
+  await checkStatus.filter({hasText:"已核对当前站点"}).waitFor();
+  releaseOverride = {build:"aaaaaaaaaaaaaaaa",version:"9.0.0"};
+  await check.click();
+  await checkStatus.filter({hasText:"本机还未启用"}).waitFor();
+  releaseOverride = "offline";
+  await check.click();
+  await checkStatus.filter({hasText:"无法核对服务器版本"}).waitFor();
+  releaseOverride = {entry:"assets/index-replaced.js"};
+  await check.click();
+  await checkStatus.filter({hasText:"当前页面尚未切换"}).waitFor();
+  await page.locator(".update-prompt").getByText("稍后").click();
+  assert.equal(checks,4);
+  releaseOverride = undefined;
   await page.getByText(/管理账号分组/).first().click();
   await page.getByLabel("更改账号分组").first().selectOption({index:1});
   await page.getByRole("button",{name:"确认合并分组"}).click();
