@@ -533,6 +533,33 @@ pub trait Store: DeliveryStore {
     async fn list_accounts(&self) -> Result<Vec<Account>, CoreError>;
     async fn delete_account(&self, id: &str) -> Result<(), CoreError>;
 
+    /// Lists all manual account-pool grouping overrides (merges and explicit splits).
+    async fn list_account_pool_links(&self) -> Result<Vec<crate::AccountPoolLink>, CoreError> {
+        Ok(Vec::new())
+    }
+    /// Upserts one manual account-pool grouping override for `(link.node, link.account_id)`.
+    async fn upsert_account_pool_link(
+        &self,
+        link: &crate::AccountPoolLink,
+    ) -> Result<(), CoreError> {
+        let _ = link;
+        Ok(())
+    }
+    /// Removes the manual account-pool grouping override for `(node, account_id)`.
+    async fn delete_account_pool_link(
+        &self,
+        node: &str,
+        account_id: &str,
+    ) -> Result<(), CoreError> {
+        let _ = (node, account_id);
+        Ok(())
+    }
+    /// Removes all manual account-pool grouping overrides belonging to `node`.
+    async fn delete_account_pool_links_for_node(&self, node: &str) -> Result<(), CoreError> {
+        let _ = node;
+        Ok(())
+    }
+
     /// Records an observation. By default no fingerprint records are stored.
     async fn insert_egress_record(&self, record: &EgressRecord) -> Result<(), CoreError> {
         let _ = record;

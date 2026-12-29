@@ -636,6 +636,7 @@ mod tests {
                 logged_in: true,
                 auth_mode: None,
                 email: None,
+                identity: None,
                 plan: Some("pro".into()),
                 subscription_until: None,
                 rate_limits: vec![RateWindow {
@@ -740,6 +741,7 @@ mod tests {
             logged_in: true,
             auth_mode: None,
             email: None,
+            identity: None,
             plan: None,
             subscription_until: None,
             rate_limits: vec![RateWindow {

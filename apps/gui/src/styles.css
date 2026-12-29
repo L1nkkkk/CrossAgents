@@ -1659,6 +1659,7 @@ button.ghost.icon, .icon-btn { background: transparent; border-color: transparen
 .account-identity { flex: 1; min-width: 0; }
 .account-heading .account-name { margin: 0; font-size: 15px; line-height: 1.35; overflow-wrap: anywhere; }
 .account-meta { margin: 2px 0 0; color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+.account-node-chips { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px; margin-right: 6px; vertical-align: middle; }
 .account-heading .health { flex: none; white-space: nowrap; }
 .account-meters { display: grid; gap: 12px; min-width: 0; }
 .account-meter { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 4px 10px; min-width: 0; }
@@ -1685,6 +1686,34 @@ button.ghost.icon, .icon-btn { background: transparent; border-color: transparen
 button.account-who { display: inline-flex; align-items: center; gap: 4px; }
 
 .account-detail { display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; padding: 16px; border-top: 1px solid var(--border); }
+.account-pool-bar {
+  display: grid; gap: 8px; padding: 10px 12px;
+  border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface-sunk);
+}
+.account-pool-bar-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
+.account-pool-bar-actions { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.account-pool-tabs { display: flex; flex-wrap: wrap; gap: 6px; }
+.account-pool-tab {
+  display: inline-flex; align-items: center; gap: 6px;
+  padding: 4px 10px; border-radius: 999px; font-size: 12px;
+  border: 1px solid var(--border); background: var(--surface); color: var(--text-2);
+  cursor: pointer; transition: border-color 0.12s, background 0.12s, color 0.12s;
+}
+.account-pool-tab:hover { border-color: var(--accent); color: var(--text); }
+.account-pool-tab.active {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 12%, var(--surface));
+  color: var(--text); font-weight: 600;
+}
+.account-pool-tab.is-offline { opacity: 0.72; }
+.account-pool-tab .dot { width: 6px; height: 6px; flex-shrink: 0; }
+.account-pool-tab .dot.muted { background: var(--muted); }
+.account-merge-box {
+  display: grid; gap: 8px; padding: 10px 12px;
+  border: 1px dashed var(--border); border-radius: var(--radius); background: var(--surface-sunk);
+}
+.account-merge-box .row { align-items: center; flex-wrap: wrap; }
+.account-merge-box select { flex: 1 1 200px; min-width: 0; }
 .account-detail-heading { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 .account-detail h4 { margin: 0; font-size: 13px; font-weight: 600; }
 .account-detail-heading h4 { margin-inline-end: auto; }

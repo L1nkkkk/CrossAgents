@@ -31,7 +31,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use crossagents_core::{
     Account, AccountProvider, AccountProviderMeta, AccountStatus, CoreError, DataSource,
-    LimitGroup, LoginCommand, ModelInfo, RateWindow, SessionUsage, mask_email,
+    LimitGroup, LoginCommand, ModelInfo, RateWindow, SessionUsage, account_identity, mask_email,
 };
 use crossagents_drivers::locate::{Cli, os_name};
 use crossagents_drivers::process::{hide_console, resolve_program, system_proxy_env};
@@ -285,6 +285,7 @@ fn blank_status() -> AccountStatus {
         logged_in: false,
         auth_mode: None,
         email: None,
+        identity: None,
         plan: None,
         subscription_until: None,
         rate_limits: Vec::new(),
@@ -307,10 +308,32 @@ fn read_status_json(status: &mut AccountStatus, value: &Value) {
         .and_then(Value::as_bool)
         .unwrap_or(false);
     status.auth_mode = status.logged_in.then(|| "cursor".to_owned());
-    status.email = value
-        .pointer("/userInfo/email")
-        .and_then(Value::as_str)
-        .map(mask_email);
+    let field = |ptr: &str| {
+        value
+            .pointer(ptr)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    };
+    let raw_email = field("/userInfo/email");
+    let raw_user_id = field("/userInfo/userId");
+    let raw_team_id = field("/userInfo/teamId");
+    status.email = raw_email.map(mask_email);
+    status.identity = if status.logged_in {
+        if let Some(uid) = raw_user_id {
+            account_identity("cursor", raw_team_id, uid)
+        } else if let Some(email) = raw_email {
+            account_identity(
+                "cursor",
+                raw_team_id.or(Some("email")),
+                &email.to_ascii_lowercase(),
+            )
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     status.source = Some(DataSource::Live);
     status.as_of = Some(Utc::now());
     status.note = if status.logged_in {
@@ -723,6 +746,7 @@ mod tests {
         assert!(status.logged_in);
         assert_eq!(status.auth_mode.as_deref(), Some("cursor"));
         assert_eq!(status.email.as_deref(), Some("z***@gmail.com"));
+        assert_eq!(status.identity, account_identity("cursor", None, "user-1"));
         assert_eq!(status.source, Some(DataSource::Live));
         assert!(status.note.is_none());
         assert!(status.rate_limits.is_empty());
@@ -1045,6 +1069,10 @@ mod tests {
         assert!(status.logged_in);
         assert_eq!(status.auth_mode.as_deref(), Some("cursor"));
         assert_eq!(status.email.as_deref(), Some("z***@gmail.com"));
+        assert_eq!(
+            status.identity,
+            account_identity("cursor", Some("email"), "zhang@gmail.com")
+        );
         assert_eq!(status.source, Some(DataSource::Live));
         assert_eq!(status.as_of, before.as_of);
         assert!(status.rate_limits.is_empty() && status.limits.is_empty());

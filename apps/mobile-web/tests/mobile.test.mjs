@@ -72,7 +72,7 @@ test("recovered in-flight entries require a decision, storage failure cannot sta
   resume(null);
 });
 
-import {retryDelay, wakeAction} from "../src/lifecycle.ts";
+import {retryDelay, wakeAction, computeAppHeight} from "../src/lifecycle.ts";
 test("wake distinguishes short interruption, reclaimed stream and network switch",()=>{
   assert.equal(wakeAction(100,false,true),"keep");
   assert.equal(wakeAction(5000,false,true),"probe");
@@ -80,6 +80,19 @@ test("wake distinguishes short interruption, reclaimed stream and network switch
   assert.equal(wakeAction(5,true,true),"reconnect");
   assert.equal(wakeAction(5,false,false),"reconnect");
   assert.deepEqual([0,1,4,5,80].map(i=>retryDelay(i,1)),[1000,2000,16000,30000,30000]);
+});
+
+test("computeAppHeight does not overflow non-translucent standalone WebClips while preserving legacy fix and keyboard shrink",()=>{
+  // Newly installed iOS standalone icon without black-translucent: safeTop is 0, layoutH is full WebView height.
+  assert.equal(computeAppHeight({isStandalone:true, physicalH:932, layoutH:870, safeTop:0, visualViewportH:870, innerHeight:870}), null);
+  // Legacy black-translucent icon hitting WebKit bottom-gap bug: safeTop ~59 matches missing height.
+  assert.equal(computeAppHeight({isStandalone:true, physicalH:932, layoutH:873, safeTop:59, visualViewportH:873, innerHeight:873}), "932px");
+  // Software keyboard open shrinks to visualViewport height.
+  assert.equal(computeAppHeight({isStandalone:true, physicalH:932, layoutH:870, safeTop:0, visualViewportH:540, innerHeight:870}), "540px");
+  // Non-fullscreen standalone window (e.g. iPad Split View / Stage Manager) must not inflate.
+  assert.equal(computeAppHeight({isStandalone:true, physicalH:1024, layoutH:900, safeTop:24, visualViewportH:900, innerHeight:900}), null);
+  // Regular Safari tab never overrides.
+  assert.equal(computeAppHeight({isStandalone:false, physicalH:932, layoutH:870, safeTop:59, visualViewportH:870, innerHeight:870}), null);
 });
 
 test("streaming copies only the affected turn and handles early steer read",()=>{

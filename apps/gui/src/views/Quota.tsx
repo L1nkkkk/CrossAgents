@@ -1,6 +1,7 @@
 // Account quota at a glance, with management and usage history on demand.
 
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type FormEvent } from "react";
+import type { AccountInstanceRef } from "@bindings/AccountInstanceRef";
 import type { AccountProviderMeta } from "@bindings/AccountProviderMeta";
 import type { AccountQuota } from "@bindings/AccountQuota";
 import type { AccountUsageGroup } from "@bindings/AccountUsageGroup";
@@ -17,7 +18,17 @@ import { ErrorBox, Field, Icon, VendorMark, ago, vendorName } from "../component
 import { onHubEvent, quotaCatalog, useConnectionStatus, useHubData, usePlugins } from "../hub";
 import { accountNodeId, nodeHasCapability, pickDefaultCatalogNode, useNodes } from "../nodes";
 import type { RemoteNodeInfo } from "@bindings/RemoteNodeInfo";
-import { creditText, egressOf, level, planLabel, resetText, windowLabel, type Level } from "../lib/quota";
+import { creditText, egressOf, level, planLabel, resetText, windowLabel } from "../lib/quota";
+import {
+  accountInstanceKey,
+  groupPoolAccounts,
+  memberNodeLabel,
+  mergeCandidatesFor,
+  singlePoolEntry,
+  type AccountHealth,
+  type MergeCandidate,
+  type PoolAccountEntry,
+} from "../lib/accountPool";
 import { prettyModel, providerLabel, regionLabel, vendorRegion } from "../lib/models";
 import { cursorMode, usesVariantReasoning } from "../lib/reasoning";
 import { EgressPicker } from "../egressPicks";
@@ -57,7 +68,6 @@ export function useQuota() {
 
 type ViewLayout = "deck" | "list";
 type MeterMode = "remain" | "used";
-type AccountHealth = Level | "unknown";
 
 const HEALTH_LABEL: Record<AccountHealth, string> = {
   ok: "充足",
@@ -66,14 +76,8 @@ const HEALTH_LABEL: Record<AccountHealth, string> = {
   unknown: "暂无额度数据",
 };
 
-function accountHealth({ status, at_risk, egress_block }: AccountQuota): AccountHealth {
-  if (!status.logged_in || at_risk || egress_block || status.limit_reached) return "danger";
-  const windows = [...status.rate_limits, ...status.limits.slice(1).flatMap((g) => g.windows)];
-  return windows.length ? level(Math.max(...windows.map((w) => w.used_percent))) : "unknown";
-}
-
-function accountRowKey(a: AccountQuota): string {
-  return `${accountNodeId(a) || "local"}:${a.account.id}`;
+function instanceRefOf(a: AccountQuota): AccountInstanceRef {
+  return { node: accountNodeId(a) || "local", account_id: a.account.id };
 }
 
 export function QuotaSection() {
@@ -116,6 +120,11 @@ export function QuotaSection() {
   const accounts = quota.data?.accounts ?? [];
   const providerMeta = quota.data?.provider_meta ?? {};
   const hasMultipleNodes = nodeList.length > 1 || accounts.some((a) => !!accountNodeId(a));
+  const nodeInstanceCounts = new Map<string, number>();
+  for (const a of accounts) {
+    const nid = accountNodeId(a) || "local";
+    nodeInstanceCounts.set(nid, (nodeInstanceCounts.get(nid) ?? 0) + 1);
+  }
   const nodeOptions = (() => {
     const map = new Map<string, { id: string; label: string; online: boolean }>();
     for (const n of nodeList) {
@@ -134,21 +143,46 @@ export function QuotaSection() {
     }
     return [...map.values()];
   })();
+
+  // Deduplicated logical pool accounts for "all nodes" view and merge candidate lookup.
+  const allPoolEntries = groupPoolAccounts(accounts);
+  const sharedGroupSizeByInstance = new Map<string, number>();
+  for (const entry of allPoolEntries) {
+    if (entry.merged) {
+      for (const m of entry.members) {
+        sharedGroupSizeByInstance.set(accountInstanceKey(m), entry.members.length);
+      }
+    }
+  }
+  const poolIndexByKey = new Map<string, number>(allPoolEntries.map((e, i) => [e.key, i]));
+
   const activeNodeFilter = nodeFilter === "all" || nodeOptions.some((n) => n.id === nodeFilter) ? nodeFilter : "all";
-  const byNode = accounts.filter((a) => activeNodeFilter === "all" || (accountNodeId(a) || "local") === activeNodeFilter);
-  const vendors = [...new Set(byNode.map(({ account }) => account.provider))];
+  const byNodeEntries =
+    activeNodeFilter === "all"
+      ? allPoolEntries
+      : accounts
+          .filter((a) => (accountNodeId(a) || "local") === activeNodeFilter)
+          .map(singlePoolEntry);
+
+  const vendors = [...new Set(byNodeEntries.map((e) => e.provider))];
   const vendor = vendors.includes(vendorFilter) ? vendorFilter : "all";
-  const filtered = byNode.filter((a) => vendor === "all" || a.account.provider === vendor);
-  const counts = { ok: 0, warn: 0, danger: 0, unknown: 0 };
-  for (const a of filtered) counts[accountHealth(a)]++;
-  const visible = filtered.filter((a) => statusFilter === "all" || accountHealth(a) === statusFilter);
+  const filtered = byNodeEntries.filter((e) => vendor === "all" || e.provider === vendor);
+  const counts: Record<AccountHealth, number> = { ok: 0, warn: 0, danger: 0, unknown: 0 };
+  for (const e of filtered) counts[e.health]++;
+  const visible = filtered.filter((e) => statusFilter === "all" || e.health === statusFilter);
   const localAccounts = accounts.filter((a) => !accountNodeId(a));
+  const mergedDuplicates = accounts.length - allPoolEntries.length;
 
   return (
     <section className="settings-section quota-section">
       <div className="settings-head quota-header">
         <h2>订阅与额度</h2>
-        {accounts.length > 0 && <span className="muted small">{accounts.length} 个账号</span>}
+        {accounts.length > 0 && (
+          <span className="muted small">
+            {activeNodeFilter === "all" ? allPoolEntries.length : byNodeEntries.length} 个账号
+            {activeNodeFilter === "all" && mergedDuplicates > 0 ? `（已合并 ${mergedDuplicates} 个同号节点实例）` : ""}
+          </span>
+        )}
         <div className="spacer" />
         {accounts.length > 0 && (
           <div className="segmented small" role="group" aria-label="账号视图">
@@ -181,10 +215,10 @@ export function QuotaSection() {
           <div className="quota-filters">
             {hasMultipleNodes && (
               <select aria-label="按节点筛选" value={activeNodeFilter} onChange={(e) => setNodeFilter(e.target.value)}>
-                <option value="all">全部节点（{accounts.length}）</option>
+                <option value="all">全部节点（{allPoolEntries.length}）</option>
                 {nodeOptions.map((n) => (
                   <option key={n.id} value={n.id}>
-                    {n.label} {!n.online ? "· 离线" : ""}
+                    {n.label}（{nodeInstanceCounts.get(n.id) ?? 0}）{!n.online ? " · 离线" : ""}
                   </option>
                 ))}
               </select>
@@ -210,20 +244,34 @@ export function QuotaSection() {
 
           {visible.length > 0 ? (
             <div className={`accounts accounts-${layout}`}>
-              {visible.map((a) => {
-                const rowKey = accountRowKey(a);
+              {visible.map((entry, idx) => {
+                const colorIdx = poolIndexByKey.get(entry.key) ?? idx;
+                const sharedSize =
+                  !entry.merged && entry.members.length === 1
+                    ? (sharedGroupSizeByInstance.get(accountInstanceKey(entry.members[0])) ?? 1)
+                    : entry.members.length;
+                const mergeSourceEntry =
+                  entry.merged
+                    ? entry
+                    : allPoolEntries.find((e) =>
+                        e.members.some((m) => accountInstanceKey(m) === accountInstanceKey(entry.members[0])),
+                      ) ?? entry;
+                const candidates =
+                  activeNodeFilter === "all" ? mergeCandidatesFor(mergeSourceEntry, allPoolEntries) : [];
                 return (
                   <AccountRow
-                    key={rowKey}
-                    quota={a}
-                    meta={providerMeta[a.account.provider]}
+                    key={entry.key}
+                    entry={entry}
+                    meta={providerMeta[entry.provider]}
                     showNodeBadge={hasMultipleNodes}
                     localNodeName={localNodeName}
-                    color={seriesColor(accounts.indexOf(a))}
+                    sharedGroupSize={sharedSize}
+                    mergeCandidates={candidates}
+                    color={seriesColor(colorIdx)}
                     meterMode={meterMode}
-                    open={open === rowKey}
-                    signingIn={signingIn.includes(a.account.id)}
-                    onToggle={() => setOpen(open === rowKey ? undefined : rowKey)}
+                    open={open === entry.key}
+                    signingIn={signingIn}
+                    onToggle={() => setOpen(open === entry.key ? undefined : entry.key)}
                     onChange={quota.reload}
                   />
                 );
@@ -277,11 +325,20 @@ function QuotaMeter({ window: w, reached, mode, group }: { window: RateWindow; r
     </div>
   );
 }
+function candidateOptionLabel(c: MergeCandidate, localNodeName: string): string {
+  const nodes = c.entry.members.map((m) => memberNodeLabel(m, localNodeName));
+  const nodePart = nodes.length > 2 ? `${nodes.slice(0, 2).join("、")} 等 ${nodes.length} 节点` : nodes.join("、");
+  const emailHint = c.sameMaskedEmail ? " · 邮箱相近" : "";
+  return `${c.entry.displayName}（${nodePart}${emailHint}）`;
+}
+
 function AccountRow({
-  quota,
+  entry,
   meta,
   showNodeBadge,
   localNodeName,
+  sharedGroupSize,
+  mergeCandidates,
   color,
   meterMode,
   open,
@@ -289,15 +346,316 @@ function AccountRow({
   onToggle,
   onChange,
 }: {
+  entry: PoolAccountEntry;
+  meta?: AccountProviderMeta;
+  showNodeBadge: boolean;
+  localNodeName: string;
+  sharedGroupSize: number;
+  mergeCandidates: MergeCandidate[];
+  color: string;
+  meterMode: MeterMode;
+  open: boolean;
+  signingIn: string[];
+  onToggle: () => void;
+  onChange: () => void;
+}) {
+  const { primary, members, merged, atRisk, egressBlock, health } = entry;
+  const { account, status } = primary;
+  const plugins = usePlugins();
+  const plugin = plugins.data?.find((p) => p.name === entry.provider);
+  const providerLabelText = vendorName(entry.provider, meta ?? plugin);
+  const region = vendorRegion(meta ?? plugin);
+  const siteLabel = account.codebuddy_site
+    ? (meta?.sites?.find((s) => s.id === account.codebuddy_site)?.label ??
+        (account.codebuddy_site === "china" ? "国内站" : "国际站"))
+    : undefined;
+  const name = entry.displayName;
+  const plan = planLabel(status.plan);
+  const credits = status.credits;
+  const balance = credits && (credits.has_credits || credits.unlimited)
+    ? credits.unlimited ? "不限" : creditText(credits.balance) ?? "—"
+    : null;
+  const windows = status.rate_limits;
+  const extraGroups = status.limits.slice(1).filter((g) => g.windows.length > 0);
+  const hasWindows = windows.length > 0 || extraGroups.length > 0;
+  const cursor = usesVariantReasoning(plugin);
+  const models = cursor ? byBase(primary.models) : primary.models;
+  const stateLabel = entry.allOffline
+    ? "离线快照"
+    : atRisk
+      ? "风控暂停"
+      : entry.allEgressBlocked
+        ? "出口待确认"
+        : !entry.anyLoggedIn
+          ? "未登录"
+          : status.limit_reached
+            ? "已达限额"
+            : health === "danger"
+              ? "快用完"
+              : health === "warn"
+                ? "偏紧"
+                : undefined;
+  const detailId = `quota-detail-${entry.key.replace(/[^a-zA-Z0-9_-]/g, "-")}`;
+
+  const [selectedKey, setSelectedKey] = useState<string>(() => accountInstanceKey(members[0]));
+  const activeMember = members.find((m) => accountInstanceKey(m) === selectedKey) ?? members[0];
+  const [mergeOpen, setMergeOpen] = useState(false);
+  const [mergeTargetKey, setMergeTargetKey] = useState<string>("");
+  const [poolBusy, setPoolBusy] = useState(false);
+  const [poolError, setPoolError] = useState<string>();
+
+  const selectedCandidate =
+    mergeCandidates.find((c) => c.entry.key === mergeTargetKey) ?? mergeCandidates[0];
+
+  const memberNodeCounts = new Map<string, number>();
+  for (const m of members) {
+    const label = memberNodeLabel(m, localNodeName);
+    memberNodeCounts.set(label, (memberNodeCounts.get(label) ?? 0) + 1);
+  }
+  const visibleNodeChips = members.slice(0, 3);
+  const hiddenNodeCount = members.length - visibleNodeChips.length;
+  const allNodesTooltip = members
+    .map((m) => `${memberNodeLabel(m, localNodeName)}${m.node_online === false ? "（离线）" : ""}`)
+    .join(" / ");
+
+  async function doMerge() {
+    if (!selectedCandidate) return;
+    setPoolBusy(true);
+    setPoolError(undefined);
+    try {
+      await api.mergeAccountGroup([instanceRefOf(primary), instanceRefOf(selectedCandidate.target)]);
+      setMergeOpen(false);
+      onChange();
+    } catch (err) {
+      setPoolError(errorText(err));
+    } finally {
+      setPoolBusy(false);
+    }
+  }
+
+  async function doSplit(member: AccountQuota) {
+    setPoolBusy(true);
+    setPoolError(undefined);
+    try {
+      await api.splitAccountGroup(instanceRefOf(member));
+      onChange();
+    } catch (err) {
+      setPoolError(errorText(err));
+    } finally {
+      setPoolBusy(false);
+    }
+  }
+
+  return (
+    <article className={`account-row ${open ? "open" : ""} ${atRisk ? "is-risk" : egressBlock ? "is-blocked" : ""}`}>
+      <div className="account-summary">
+        <header className="account-heading">
+          <span className="account-vendor" style={{ borderColor: color }}>
+            <VendorMark plugin={plugin ?? entry.provider} size={19} />
+          </span>
+          <div className="account-identity">
+            <h3 className="account-name" title={merged ? `${name}（${allNodesTooltip}）` : name}>{name}</h3>
+            <p className="account-meta">
+              {showNodeBadge && (
+                <span className="account-node-chips" title={allNodesTooltip}>
+                  {visibleNodeChips.map((m) => {
+                    const offline = !!accountNodeId(m) && m.node_online === false;
+                    const label = memberNodeLabel(m, localNodeName);
+                    return (
+                      <span key={accountInstanceKey(m)} className={`chip small ${offline ? "muted" : ""}`}>
+                        {label}
+                        {offline ? "·离线" : ""}
+                      </span>
+                    );
+                  })}
+                  {hiddenNodeCount > 0 && <span className="chip small muted">+{hiddenNodeCount}</span>}
+                  {!merged && sharedGroupSize > 1 && (
+                    <span className="chip small muted" title={`此账号与另外 ${sharedGroupSize - 1} 个节点共用`}>
+                      共用·{sharedGroupSize}节点
+                    </span>
+                  )}
+                </span>
+              )}
+              {providerLabelText}
+              {region && ` · ${regionLabel(region)}`}
+              {siteLabel && ` · ${siteLabel}`}
+              {plan && ` · ${plan}`}
+            </p>
+          </div>
+          {stateLabel && (
+            <span className={`health ${entry.allOffline ? "unknown" : egressBlock && !atRisk ? "warn" : health}`}>
+              {stateLabel}
+            </span>
+          )}
+        </header>
+
+        {entry.anyLoggedIn && hasWindows && (
+          <div className="account-meters">
+            {windows.map((w) => <QuotaMeter key={w.name} window={w} reached={status.limit_reached} mode={meterMode} />)}
+            {extraGroups.map((g) => g.windows.map((w) => (
+              <QuotaMeter key={`${g.id}-${w.name}`} window={w} reached={g.reached} mode={meterMode} group={g.name ?? g.model ?? g.id} />
+            )))}
+          </div>
+        )}
+        {entry.anyLoggedIn && !hasWindows && (
+          <div className="account-missing">
+            <span>{status.note ? "额度暂不可用" : "暂无额度数据"}</span>
+            {models.length > 0 && <span className="muted small">{models.length} 个可用模型</span>}
+          </div>
+        )}
+        {entry.anyLoggedIn && balance != null && (
+          <div className="account-balance" title="限额用完后从额外额度扣费">
+            <span>额外额度</span><strong>{balance}</strong>
+          </div>
+        )}
+
+        <footer className="account-summary-footer">
+          <span className="muted small">
+            {entry.agents.length} 个智能体
+            {entry.observedAt ? ` · 采样于 ${ago(entry.observedAt)}` : ""}
+          </span>
+          <button
+            className="ghost small account-who"
+            type="button"
+            aria-expanded={open}
+            aria-controls={open ? detailId : undefined}
+            onClick={onToggle}
+          >
+            {open ? "收起详情" : "账号详情"}
+            <span className={`disclose ${open ? "open" : ""}`}><Icon name="chevron" size={13} /></span>
+          </button>
+        </footer>
+      </div>
+
+      {open && (
+        <div className="account-detail" id={detailId}>
+          {merged && (
+            <div className="account-pool-bar">
+              <div className="account-pool-bar-head">
+                <span className="muted small">
+                  {entry.groupSource === "auto" ? "已自动识别为同一账号" : "已手动合并为同一账号"} · 共 {members.length} 个节点实例
+                </span>
+                <div className="account-pool-bar-actions">
+                  {mergeCandidates.length > 0 && (
+                    <button
+                      type="button"
+                      className="ghost small"
+                      disabled={poolBusy}
+                      onClick={() => (setMergeOpen((v) => !v), setPoolError(undefined))}
+                    >
+                      {mergeOpen ? "取消关联" : "+ 关联同账号"}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="ghost small"
+                    disabled={poolBusy}
+                    title="将当前选中的节点实例拆出为独立账号"
+                    onClick={() => void doSplit(activeMember)}
+                  >
+                    {poolBusy ? "处理中…" : "拆出当前节点"}
+                  </button>
+                </div>
+              </div>
+              <div className="account-pool-tabs" role="tablist" aria-label="选择要管理的节点实例">
+                {members.map((m) => {
+                  const key = accountInstanceKey(m);
+                  const active = key === accountInstanceKey(activeMember);
+                  const nodeLabel = memberNodeLabel(m, localNodeName);
+                  const dupOnNode = (memberNodeCounts.get(nodeLabel) ?? 0) > 1;
+                  const offline = !!accountNodeId(m) && m.node_online === false;
+                  const warn = !!m.at_risk || !!m.egress_block || !m.status.logged_in;
+                  return (
+                    <button
+                      key={key}
+                      type="button"
+                      role="tab"
+                      aria-selected={active}
+                      className={`account-pool-tab ${active ? "active" : ""} ${offline ? "is-offline" : ""}`}
+                      onClick={() => setSelectedKey(key)}
+                    >
+                      <span className={`dot ${offline ? "muted" : warn ? "warn" : "ok"}`} aria-hidden="true" />
+                      <span>
+                        {nodeLabel}
+                        {dupOnNode ? ` (${m.account.id})` : ""}
+                        {offline ? " · 离线" : ""}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          {!merged && sharedGroupSize > 1 && (
+            <div className="notice">
+              在「全部节点」视图中，此账号已与另外 {sharedGroupSize - 1} 个节点合并为同一个账号展示。
+            </div>
+          )}
+
+          {mergeOpen && mergeCandidates.length > 0 && (
+            <div className="account-merge-box">
+              <span className="muted small">选择同服务商下属于同一个号的另一账号合并：</span>
+              <div className="row">
+                <select
+                  aria-label="选择要合并的同账号"
+                  value={selectedCandidate?.entry.key ?? ""}
+                  onChange={(e) => setMergeTargetKey(e.target.value)}
+                >
+                  {mergeCandidates.map((c) => (
+                    <option key={c.entry.key} value={c.entry.key}>
+                      {candidateOptionLabel(c, localNodeName)}
+                    </option>
+                  ))}
+                </select>
+                <button type="button" className="primary small" disabled={poolBusy || !selectedCandidate} onClick={() => void doMerge()}>
+                  {poolBusy ? "合并中…" : "确认合并"}
+                </button>
+                <button type="button" className="ghost small" disabled={poolBusy} onClick={() => setMergeOpen(false)}>
+                  取消
+                </button>
+              </div>
+            </div>
+          )}
+          <ErrorBox error={poolError} />
+
+          <AccountInstanceDetail
+            key={accountInstanceKey(activeMember)}
+            quota={activeMember}
+            meta={meta}
+            showNodeBadge={showNodeBadge}
+            localNodeName={localNodeName}
+            signingIn={signingIn.includes(activeMember.account.id)}
+            canOfferMerge={!merged && mergeCandidates.length > 0}
+            mergeOpen={mergeOpen}
+            onToggleMerge={() => (setMergeOpen((v) => !v), setPoolError(undefined))}
+            onChange={onChange}
+          />
+        </div>
+      )}
+    </article>
+  );
+}
+
+function AccountInstanceDetail({
+  quota,
+  meta,
+  showNodeBadge,
+  localNodeName,
+  signingIn,
+  canOfferMerge,
+  mergeOpen,
+  onToggleMerge,
+  onChange,
+}: {
   quota: AccountQuota;
   meta?: AccountProviderMeta;
   showNodeBadge: boolean;
   localNodeName: string;
-  color: string;
-  meterMode: MeterMode;
-  open: boolean;
   signingIn: boolean;
-  onToggle: () => void;
+  canOfferMerge: boolean;
+  mergeOpen: boolean;
+  onToggleMerge: () => void;
   onChange: () => void;
 }) {
   const { account, status, at_risk: atRisk, egress_block: blocked } = quota;
@@ -319,43 +677,12 @@ function AccountRow({
   const cli = isRemoteAccount ? undefined : plugin?.cli;
   const cliMissing = !!cli && !cli.installed;
   const providerLabelText = vendorName(account.provider, meta ?? plugin);
-  const region = vendorRegion(meta ?? plugin);
   // Providers with `local_browser_only` sign in on the owning machine's desktop browser.
   const localBrowserOnly = meta?.local_browser_only ?? false;
   const remoteLocalOnly = !isRemoteAccount && localBrowserOnly && connection?.mode === "remote";
-  const siteLabel = account.codebuddy_site
-    ? (meta?.sites?.find((s) => s.id === account.codebuddy_site)?.label ??
-        (account.codebuddy_site === "china" ? "国内站" : "国际站"))
-    : undefined;
-  const name = account.label || account.id;
-  const plan = planLabel(status.plan);
-  const credits = status.credits;
-  const balance = credits && (credits.has_credits || credits.unlimited)
-    ? credits.unlimited ? "不限" : creditText(credits.balance) ?? "—"
-    : null;
-  const windows = status.rate_limits;
-  const extraGroups = status.limits.slice(1).filter((g) => g.windows.length > 0);
-  const hasWindows = windows.length > 0 || extraGroups.length > 0;
   const cursor = usesVariantReasoning(plugin);
   const models = cursor ? byBase(quota.models) : quota.models;
   const egress = egressOf(quota.egress);
-  const health = accountHealth(quota);
-  const stateLabel = offlineReadOnly
-    ? "离线快照"
-    : atRisk
-      ? "风控暂停"
-      : blocked
-        ? "出口待确认"
-        : !status.logged_in
-          ? "未登录"
-          : status.limit_reached
-            ? "已达限额"
-            : health === "danger"
-              ? "快用完"
-              : health === "warn"
-                ? "偏紧"
-                : undefined;
-  const detailId = `quota-detail-${rowNode || "local"}-${account.id}`;
 
   // 1 while a sign-in this row started is in flight, else 0. The hub can publish
   // `login_finished` before the POST answer comes back (a CLI that fails at once, or one
@@ -450,272 +777,218 @@ function AccountRow({
   }
 
   return (
-    <article className={`account-row ${open ? "open" : ""} ${atRisk ? "is-risk" : blocked ? "is-blocked" : ""}`}>
-      <div className="account-summary">
-        <header className="account-heading">
-          <span className="account-vendor" style={{ borderColor: color }}>
-            <VendorMark plugin={plugin ?? account.provider} size={19} />
-          </span>
-          <div className="account-identity">
-            <h3 className="account-name" title={name}>{name}</h3>
-            <p className="account-meta">
-              {showNodeBadge && (
-                <span className={`chip small ${offlineReadOnly ? "muted" : ""}`} style={{ marginRight: 6 }}>
-                  {nodeLabel}
-                </span>
-              )}
-              {providerLabelText}
-              {region && ` · ${regionLabel(region)}`}
-              {siteLabel && ` · ${siteLabel}`}
-              {plan && ` · ${plan}`}
-            </p>
-          </div>
-          {stateLabel && <span className={`health ${offlineReadOnly ? "unknown" : blocked && !atRisk ? "warn" : health}`}>{stateLabel}</span>}
-        </header>
-
-        {status.logged_in && hasWindows && (
-          <div className="account-meters">
-            {windows.map((w) => <QuotaMeter key={w.name} window={w} reached={status.limit_reached} mode={meterMode} />)}
-            {extraGroups.map((g) => g.windows.map((w) => (
-              <QuotaMeter key={`${g.id}-${w.name}`} window={w} reached={g.reached} mode={meterMode} group={g.name ?? g.model ?? g.id} />
-            )))}
-          </div>
-        )}
-        {status.logged_in && !hasWindows && (
-          <div className="account-missing">
-            <span>{status.note ? "额度暂不可用" : "暂无额度数据"}</span>
-            {models.length > 0 && <span className="muted small">{models.length} 个可用模型</span>}
-          </div>
-        )}
-        {status.logged_in && balance != null && (
-          <div className="account-balance" title="限额用完后从额外额度扣费">
-            <span>额外额度</span><strong>{balance}</strong>
-          </div>
-        )}
-
-        <footer className="account-summary-footer">
-          <span className="muted small">
-            {quota.agents.length} 个智能体
-            {quota.observed_at ? ` · 采样于 ${ago(quota.observed_at)}` : ""}
-          </span>
+    <>
+      <div className="account-detail-heading">
+        <h4>账号管理{showNodeBadge ? ` · ${nodeLabel}` : ""}</h4>
+        {canOfferMerge && (
           <button
-            className="ghost small account-who"
             type="button"
-            aria-expanded={open}
-            aria-controls={open ? detailId : undefined}
-            onClick={onToggle}
+            className="ghost small"
+            onClick={onToggleMerge}
+            title="与同服务商其他节点的同一账号合并展示"
           >
-            {open ? "收起详情" : "账号详情"}
-            <span className={`disclose ${open ? "open" : ""}`}><Icon name="chevron" size={13} /></span>
+            {mergeOpen ? "取消合并" : "合并同账号"}
           </button>
-        </footer>
+        )}
+        <button
+          className="ghost small"
+          onClick={startLogin}
+          disabled={offlineReadOnly || !!atRisk || remoteLocalOnly || (localBrowserOnly && cliMissing) || localSigningIn}
+          title={
+            offlineReason ??
+            (atRisk
+              ? "账号因风控暂停，请先完成厂商验证，再手动解除暂停"
+              : remoteLocalOnly
+                ? `${providerLabelText} 授权只能在本机（Hub 所在电脑）上完成，请到中心电脑发起登录`
+                : localBrowserOnly && cliMissing
+                  ? `本机没有找到 ${providerLabelText} CLI，先在「本机的 CLI」里安装，或确认它在 Hub 所在电脑的 PATH 中`
+                  : localSigningIn
+                    ? `${providerLabelText} 授权正在进行：请在厂商页面上完成，或先取消当前授权`
+                    : undefined)
+          }
+        >
+          {status.logged_in ? "重新登录" : "登录"}
+        </button>
+        <button
+          className={`ghost small danger ${remove.armed ? "armed" : ""}`}
+          disabled={offlineReadOnly}
+          onClick={() => remove.click(() => api.deleteAccount(account.id, rowNode || undefined).then(onChange, (err) => setError(errorText(err))))}
+          title={offlineReason ?? "从 CrossAgents 移除账号，保留账号目录里的文件"}
+        >
+          {remove.armed ? "再点一次移除" : "移除"}
+        </button>
       </div>
-
-      {open && (
-        <div className="account-detail" id={detailId}>
-          <div className="account-detail-heading">
-            <h4>账号管理{showNodeBadge ? ` · ${nodeLabel}` : ""}</h4>
-            <button
-              className="ghost small"
-              onClick={startLogin}
-              disabled={offlineReadOnly || !!atRisk || remoteLocalOnly || (localBrowserOnly && cliMissing) || localSigningIn}
-              title={
-                offlineReason ??
-                (atRisk
-                  ? "账号因风控暂停，请先完成厂商验证，再手动解除暂停"
-                  : remoteLocalOnly
-                    ? `${providerLabelText} 授权只能在本机（Hub 所在电脑）上完成，请到中心电脑发起登录`
-                    : localBrowserOnly && cliMissing
-                      ? `本机没有找到 ${providerLabelText} CLI，先在「本机的 CLI」里安装，或确认它在 Hub 所在电脑的 PATH 中`
-                      : localSigningIn
-                        ? `${providerLabelText} 授权正在进行：请在厂商页面上完成，或先取消当前授权`
-                        : undefined)
-              }
-            >
-              {status.logged_in ? "重新登录" : "登录"}
-            </button>
-            <button
-              className={`ghost small danger ${remove.armed ? "armed" : ""}`}
-              disabled={offlineReadOnly}
-              onClick={() => remove.click(() => api.deleteAccount(account.id, rowNode || undefined).then(onChange, (err) => setError(errorText(err))))}
-              title={offlineReason ?? "从 CrossAgents 移除账号，保留账号目录里的文件"}
-            >
-              {remove.armed ? "再点一次移除" : "移除"}
-            </button>
-          </div>
-          {offlineReadOnly && (
-            <div className="notice">
-              节点「{nodeLabel}」当前离线。这里展示的是上次在线时上报的只读快照；登录、移除或修改代理需要等该节点重新连线。
-            </div>
-          )}
-          {atRisk && (
-            <div className="account-alert danger">
-              <span className="account-alert-title">
-                <span aria-hidden="true">✕</span> 风控暂停
-              </span>
-              <span className="account-alert-text">{atRisk}</span>
-              <span className="account-alert-hint">
-                CrossAgents 不会自动重试这个账号——重试只会让厂家更怀疑。要恢复：先在厂家那边完成身份验证或人机校验，再由人手动解除暂停；界面目前还没有解除按钮。
-                {quota.agents.length > 0 && ` 绑在它上面的 ${quota.agents.length} 个智能体已经停下。`}
-              </span>
-            </div>
-          )}
-          {blocked && (
-            <div className="account-alert warn">
-              <span className="account-alert-title">
-                <span aria-hidden="true">!</span> 出口变了 · 等你确认
-              </span>
-              <span className="account-alert-text">{blocked}</span>
-              <span className="account-alert-hint">确认前不会用这个出口启动会话。在通知里选「允许」，再重新启动就能解开。</span>
-            </div>
-          )}
-          {remoteLocalOnly && (
-            <div className="notice">
-              当前是远程连接。{providerLabelText} 授权只能在 Hub 所在电脑的桌面上完成；这里只能查看中心已有的账号，发起或取消登录请到中心电脑。
-            </div>
-          )}
-          {localBrowserOnly && !remoteLocalOnly && signingIn && !login && (
-            <div className="notice">
-              这个账号的 {providerLabelText} 授权正在进行：请先在厂商页面上完成，或在发起授权的等待提示里取消。
-            </div>
-          )}
-
-          {login && (
-            <div className="notice">
-              {login.manual ? (
-                <>
-                  这个账号要在终端里登录：
-                  {login.manual.map((step, i) => (
-                    <span key={step}>
-                      {i === 0 ? "运行 " : "，再输入 "}
-                      <code>{step}</code>
-                    </span>
-                  ))}
-                  。登录好后这里会在一分钟内变成已登录。
-                </>
-              ) : login.url ? (
-                <>
-                  在浏览器里完成登录：
-                  <a href={login.url} target="_blank" rel="noreferrer">
-                    打开登录页
-                  </a>
-                  ，登录好后这里会自动变成已登录。
-                </>
-              ) : (
-                <div className="account-login-pending">
-                  <span title={login.command}>
-                    {meta?.login_notice
-                      ? `已在 Hub 所在电脑的浏览器打开 ${providerLabelText} 授权页。${meta.login_notice}`
-                      : `已在 Hub 所在电脑的浏览器打开 ${providerLabelText} 授权页，完成授权后这里会自动变成已登录。`}
-                  </span>
-                  <button className="ghost small" onClick={cancelLogin} disabled={cancelling}>
-                    {cancelling ? "正在取消…" : "取消登录"}
-                  </button>
-                </div>
-              )}
-            </div>
-          )}
-          <ErrorBox error={error} />
-          {status.email && <p className="account-detail-note">{status.email}</p>}
-          <div className={`account-egress ${egress.route}`}>
-            <span className="account-egress-label" title="最后一次确认到的出口；采集不到时不写新记录，所以它可能来自上一次启动，而不是此刻正在用的">出口</span>
-            {egress.known ? (
-              <>
-                <code className="egress-value" title="出口 IP">{egress.ip}</code>
-                <span className="egress-value" title="国家">{egress.country}</span>
-                <span className="egress-value muted egress-asn" title="ASN">{egress.asn}</span>
-                <span className={`egress-route ${egress.route}`} title={egress.route === "unknown" ? "代理出口无法确认：allow_direct 可能回退直连，NO_PROXY 也可能绕过代理" : undefined}>
-                  {egress.routeLabel}
-                </span>
-                <span className="muted egress-time" title={egress.changed ? `上次变化 ${egress.changed}` : "上次变化时间未知"}>
-                  {egress.changed ?? "时间未知"}
-                </span>
-              </>
-            ) : (
-              <span className="muted" title="还没有记录到出口；下一次经代理启动会话时会采一次。">未记录（下次启动采集）</span>
-            )}
-            <EgressPicker
-              value={account.proxy ?? null}
-              node={rowNode || undefined}
-              disabled={offlineReadOnly}
-              title={offlineReason}
-              defaultLabel="默认代理"
-              onChange={(next) => {
-                setError(undefined);
-                api
-                  .setAccountEgress(account.id, { proxy: next }, rowNode || undefined)
-                  .then(onChange, (err) => setError(errorText(err)));
-              }}
-            />
-          </div>
-          {quota.agents.length > 0 && (
-            <div className="account-members">
-              <h4>绑定的智能体</h4>
-              <div className="models">
-                {quota.agents.map((agent) => <span key={agent} className="chip">@{agent}</span>)}
-              </div>
-            </div>
-          )}
-          <ResetCredits credits={status.reset_credits} hint={meta?.reset_credit_hint} />
-          {meta?.token_hint && (
-            <div>
-              <p className="account-detail-note">{meta.token_hint}</p>
-              <div className="row">
-                <input
-                  type="password"
-                  value={token}
-                  autoComplete="off"
-                  placeholder="个人访问令牌"
-                  onChange={(e) => setToken(e.target.value)}
-                />
-                <button
-                  className="ghost small"
-                  disabled={offlineReadOnly || savingToken || !token.trim()}
-                  title={offlineReason}
-                  onClick={() => saveToken(token.trim())}
-                >
-                  {savingToken ? "保存中…" : "保存令牌"}
-                </button>
-                <button className="ghost small" disabled={offlineReadOnly || savingToken} title={offlineReason} onClick={() => saveToken("")}>
-                  清除
-                </button>
-              </div>
-            </div>
-          )}
-          {models.length > 0 && (
-            <details className="account-models">
-              <summary>{models.length} 个可用模型{quota.model_revision ? ` · ${quota.model_revision.slice(0, 8)}` : ""}</summary>
-              <div className="models">
-                {models.map((m) => (
-                  <span key={m.id} className="chip" title={[m.description, m.aliases?.length ? `别名 ${m.aliases.join(" / ")}` : undefined].filter(Boolean).join(" · ") || undefined}>
-                    {cursor ? prettyModel(cursorMode(m.id).base) : m.name || m.id}
-                    {m.context_window ? ` · ${Math.round(m.context_window / 1000)}k` : ""}
-                    {m.image === false ? " · 不支持图片" : ""}
-                    {m.efforts !== undefined && m.efforts.length === 0 ? " · 无推理档位" : ""}
-                    {m.credit_multiplier != null && <span className="muted"> · ×{m.credit_multiplier}</span>}
-                  </span>
-                ))}
-              </div>
-            </details>
-          )}
-          {quota.models_known === true && models.length === 0 && (
-            <p className="account-detail-note">已确认该登录当前没有可用模型。</p>
-          )}
-          {quota.models_known === false && models.length === 0 && (
-            <p className="account-detail-note">该登录尚未确认模型列表，当前显示可能不完整。</p>
-          )}
-          <div className="account-foot">
-            <span>
-              {status.source === "live" ? "实时" : status.source === "snapshot" ? "来自本地会话记录" : "暂无额度数据"}
-              {status.as_of ? ` · ${ago(status.as_of)}更新` : ""}
-              {quota.observed_at ? ` · 节点上报于 ${ago(quota.observed_at)}` : ""}
-            </span>
-            {status.note && <p className="account-detail-note">{status.note}</p>}
-          </div>
-          {!isRemoteAccount && <TokenUsage id={account.id} />}
+      {offlineReadOnly && (
+        <div className="notice">
+          节点「{nodeLabel}」当前离线。这里展示的是上次在线时上报的只读快照；登录、移除或修改代理需要等该节点重新连线。
         </div>
       )}
-    </article>
+      {atRisk && (
+        <div className="account-alert danger">
+          <span className="account-alert-title">
+            <span aria-hidden="true">✕</span> 风控暂停
+          </span>
+          <span className="account-alert-text">{atRisk}</span>
+          <span className="account-alert-hint">
+            CrossAgents 不会自动重试这个账号——重试只会让厂家更怀疑。要恢复：先在厂家那边完成身份验证或人机校验，再由人手动解除暂停；界面目前还没有解除按钮。
+            {quota.agents.length > 0 && ` 绑在它上面的 ${quota.agents.length} 个智能体已经停下。`}
+          </span>
+        </div>
+      )}
+      {blocked && (
+        <div className="account-alert warn">
+          <span className="account-alert-title">
+            <span aria-hidden="true">!</span> 出口变了 · 等你确认
+          </span>
+          <span className="account-alert-text">{blocked}</span>
+          <span className="account-alert-hint">确认前不会用这个出口启动会话。在通知里选「允许」，再重新启动就能解开。</span>
+        </div>
+      )}
+      {remoteLocalOnly && (
+        <div className="notice">
+          当前是远程连接。{providerLabelText} 授权只能在 Hub 所在电脑的桌面上完成；这里只能查看中心已有的账号，发起或取消登录请到中心电脑。
+        </div>
+      )}
+      {localBrowserOnly && !remoteLocalOnly && signingIn && !login && (
+        <div className="notice">
+          这个账号的 {providerLabelText} 授权正在进行：请先在厂商页面上完成，或在发起授权的等待提示里取消。
+        </div>
+      )}
+
+      {login && (
+        <div className="notice">
+          {login.manual ? (
+            <>
+              这个账号要在终端里登录：
+              {login.manual.map((step, i) => (
+                <span key={step}>
+                  {i === 0 ? "运行 " : "，再输入 "}
+                  <code>{step}</code>
+                </span>
+              ))}
+              。登录好后这里会在一分钟内变成已登录。
+            </>
+          ) : login.url ? (
+            <>
+              在浏览器里完成登录：
+              <a href={login.url} target="_blank" rel="noreferrer">
+                打开登录页
+              </a>
+              ，登录好后这里会自动变成已登录。
+            </>
+          ) : (
+            <div className="account-login-pending">
+              <span title={login.command}>
+                {meta?.login_notice
+                  ? `已在 Hub 所在电脑的浏览器打开 ${providerLabelText} 授权页。${meta.login_notice}`
+                  : `已在 Hub 所在电脑的浏览器打开 ${providerLabelText} 授权页，完成授权后这里会自动变成已登录。`}
+              </span>
+              <button className="ghost small" onClick={cancelLogin} disabled={cancelling}>
+                {cancelling ? "正在取消…" : "取消登录"}
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+      <ErrorBox error={error} />
+      {status.email && <p className="account-detail-note">{status.email}</p>}
+      <div className={`account-egress ${egress.route}`}>
+        <span className="account-egress-label" title="最后一次确认到的出口；采集不到时不写新记录，所以它可能来自上一次启动，而不是此刻正在用的">出口</span>
+        {egress.known ? (
+          <>
+            <code className="egress-value" title="出口 IP">{egress.ip}</code>
+            <span className="egress-value" title="国家">{egress.country}</span>
+            <span className="egress-value muted egress-asn" title="ASN">{egress.asn}</span>
+            <span className={`egress-route ${egress.route}`} title={egress.route === "unknown" ? "代理出口无法确认：allow_direct 可能回退直连，NO_PROXY 也可能绕过代理" : undefined}>
+              {egress.routeLabel}
+            </span>
+            <span className="muted egress-time" title={egress.changed ? `上次变化 ${egress.changed}` : "上次变化时间未知"}>
+              {egress.changed ?? "时间未知"}
+            </span>
+          </>
+        ) : (
+          <span className="muted" title="还没有记录到出口；下一次经代理启动会话时会采一次。">未记录（下次启动采集）</span>
+        )}
+        <EgressPicker
+          value={account.proxy ?? null}
+          node={rowNode || undefined}
+          disabled={offlineReadOnly}
+          title={offlineReason}
+          defaultLabel="默认代理"
+          onChange={(next) => {
+            setError(undefined);
+            api
+              .setAccountEgress(account.id, { proxy: next }, rowNode || undefined)
+              .then(onChange, (err) => setError(errorText(err)));
+          }}
+        />
+      </div>
+      {quota.agents.length > 0 && (
+        <div className="account-members">
+          <h4>绑定的智能体</h4>
+          <div className="models">
+            {quota.agents.map((agent) => <span key={agent} className="chip">@{agent}</span>)}
+          </div>
+        </div>
+      )}
+      <ResetCredits credits={status.reset_credits} hint={meta?.reset_credit_hint} />
+      {meta?.token_hint && (
+        <div>
+          <p className="account-detail-note">{meta.token_hint}</p>
+          <div className="row">
+            <input
+              type="password"
+              value={token}
+              autoComplete="off"
+              placeholder="个人访问令牌"
+              onChange={(e) => setToken(e.target.value)}
+            />
+            <button
+              className="ghost small"
+              disabled={offlineReadOnly || savingToken || !token.trim()}
+              title={offlineReason}
+              onClick={() => saveToken(token.trim())}
+            >
+              {savingToken ? "保存中…" : "保存令牌"}
+            </button>
+            <button className="ghost small" disabled={offlineReadOnly || savingToken} title={offlineReason} onClick={() => saveToken("")}>
+              清除
+            </button>
+          </div>
+        </div>
+      )}
+        {models.length > 0 && (
+          <details className="account-models">
+            <summary>{models.length} 个可用模型{quota.model_revision ? ` · ${quota.model_revision.slice(0, 8)}` : ""}</summary>
+            <div className="models">
+              {models.map((m) => (
+                <span key={m.id} className="chip" title={[m.description, m.aliases?.length ? `别名 ${m.aliases.join(" / ")}` : undefined].filter(Boolean).join(" · ") || undefined}>
+                  {cursor ? prettyModel(cursorMode(m.id).base) : m.name || m.id}
+                  {m.context_window ? ` · ${Math.round(m.context_window / 1000)}k` : ""}
+                  {m.image === false ? " · 不支持图片" : ""}
+                  {m.efforts !== undefined && m.efforts.length === 0 ? " · 无推理档位" : ""}
+                  {m.credit_multiplier != null && <span className="muted"> · ×{m.credit_multiplier}</span>}
+                </span>
+              ))}
+            </div>
+          </details>
+        )}
+        {quota.models_known === true && models.length === 0 && (
+          <p className="account-detail-note">已确认该登录当前没有可用模型。</p>
+        )}
+        {quota.models_known === false && models.length === 0 && (
+          <p className="account-detail-note">该登录尚未确认模型列表，当前显示可能不完整。</p>
+        )}
+      <div className="account-foot">
+        <span>
+          {status.source === "live" ? "实时" : status.source === "snapshot" ? "来自本地会话记录" : "暂无额度数据"}
+          {status.as_of ? ` · ${ago(status.as_of)}更新` : ""}
+          {quota.observed_at ? ` · 节点上报于 ${ago(quota.observed_at)}` : ""}
+        </span>
+        {status.note && <p className="account-detail-note">{status.note}</p>}
+      </div>
+      {!isRemoteAccount && <TokenUsage id={account.id} />}
+    </>
   );
 }
 

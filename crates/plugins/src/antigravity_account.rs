@@ -334,6 +334,7 @@ impl AccountProvider for AntigravityAccounts {
             auth_mode: logged_in.then(|| "google".to_owned()),
             // The credential is in the keyring and the CLI never prints the address.
             email: None,
+            identity: None,
             plan: None,
             subscription_until: None,
             rate_limits: Vec::new(),
@@ -959,6 +960,7 @@ console.log('gemini-3.8-flash-high');
             logged_in: true,
             auth_mode: Some("google".into()),
             email: None,
+            identity: None,
             plan: None,
             subscription_until: None,
             rate_limits: Vec::new(),

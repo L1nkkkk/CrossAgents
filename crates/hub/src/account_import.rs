@@ -215,6 +215,7 @@ mod tests {
                 logged_in: false,
                 auth_mode: None,
                 email: None,
+                identity: None,
                 plan: None,
                 subscription_until: None,
                 rate_limits: Vec::new(),

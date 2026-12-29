@@ -2,6 +2,7 @@
 
 pub mod access;
 pub mod account_import;
+pub mod account_pool;
 pub mod accounts;
 pub mod api;
 pub mod api_bytes;

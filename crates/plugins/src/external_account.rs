@@ -26,7 +26,7 @@ use chrono::Utc;
 use crossagents_core::process::spawn_tree_strict;
 use crossagents_core::{
     Account, AccountModels, AccountProvider, AccountProviderMeta, AccountStatus, CoreError,
-    EgressPolicy, LoginCommand, ModelInfo, SessionUsage, VendorRegion,
+    EgressPolicy, LoginCommand, ModelInfo, SessionUsage, VendorRegion, account_identity,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -294,6 +294,24 @@ impl ExternalAccountProvider {
                 status.logged_in = logged_in;
                 if status.as_of.is_none() {
                     status.as_of = Some(Utc::now());
+                }
+                status.identity = status
+                    .identity
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                if status.logged_in
+                    && status.identity.is_none()
+                    && let Some(email) = status.email.as_deref().map(str::trim)
+                    && email.contains('@')
+                    && !email.contains('*')
+                {
+                    status.identity = account_identity(
+                        &self.name,
+                        Some("email"),
+                        &email.to_ascii_lowercase(),
+                    );
                 }
                 status
             }

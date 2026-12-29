@@ -351,6 +351,8 @@ impl Accounts {
                 node_name: None,
                 node_online: Some(true),
                 observed_at: Some(now),
+                pool_group: None,
+                pool_group_source: None,
             })
         }))
         .await
@@ -2099,6 +2101,7 @@ fn paused_status(reason: String) -> AccountStatus {
         logged_in: false,
         auth_mode: None,
         email: None,
+        identity: None,
         plan: None,
         subscription_until: None,
         rate_limits: Vec::new(),
@@ -2209,6 +2212,8 @@ fn keep_last_quota(previous: Option<&AccountStatus>, fresh: AccountStatus) -> Ac
     let has_quota = |s: &AccountStatus| !s.rate_limits.is_empty() || !s.limits.is_empty();
     match previous {
         Some(last) if fresh.logged_in && !has_quota(&fresh) && has_quota(last) => AccountStatus {
+            email: fresh.email.or_else(|| last.email.clone()),
+            identity: fresh.identity.or_else(|| last.identity.clone()),
             rate_limits: last.rate_limits.clone(),
             limits: last.limits.clone(),
             limit_reached: last.limit_reached,
@@ -2494,6 +2499,7 @@ mod tests {
             logged_in,
             auth_mode: None,
             email: None,
+            identity: None,
             plan: Some("pro".into()),
             subscription_until: None,
             rate_limits: used
@@ -2944,6 +2950,7 @@ mod login_tests {
                 logged_in: self.logged_in,
                 auth_mode: None,
                 email: None,
+                identity: None,
                 plan: None,
                 subscription_until: None,
                 rate_limits: Vec::new(),
@@ -4148,6 +4155,7 @@ mod login_tests {
                 logged_in: self.0.load(Ordering::SeqCst),
                 auth_mode: None,
                 email: None,
+                identity: None,
                 plan: None,
                 subscription_until: None,
                 rate_limits: Vec::new(),

@@ -36,12 +36,13 @@ use crossagents_api_types::{
     GraphRefKind, HealthResponse, HubInfo, ImageContent, InitRepoRequest, LandRequest,
     ListAccountsResponse, ListAgentsResponse, ListAvatarsResponse, ListCouncilsResponse,
     ListHistoryResponse, ListNotesResponse, ListPluginsResponse, ListQuestionsResponse,
-    ListRunsResponse, ListToolsResponse, ListWorksResponse, LoginStarted, MediaContent, PluginInfo,
+    ListRunsResponse, ListToolsResponse, ListWorksResponse, LoginStarted, MediaContent,
+    MergeAccountGroupRequest, PluginInfo,
     QueuedReason, QuotaResponse, RejectRunRequest, RenameAgentRequest, ResolvePathsRequest,
     ResolvePathsResponse, ResolvedPath, RunCostResponse, RunDetail, RunTrace,
     SaveEgressProxyRequest, SearchSessionsResponse, SendMessageRequest, SendMessageResponse,
     SetAccountEgressRequest, SetAccountTokenRequest, SetModelRequest, SetPluginModelsRequest,
-    SetTopicRequest,
+    SetTopicRequest, SplitAccountGroupRequest,
     StartCouncilRequest, TaskReviewRequest, TaskTrace, ToolCallDetailResponse, Transcript,
     TurnDiffResponse,
     UpdateRunPolicyRequest, UploadAvatarsRequest, UploadAvatarsResponse, UsageGroup, UsageResponse,
@@ -260,6 +261,8 @@ pub fn router(state: Arc<AppState>) -> Router {
             get(crate::account_import::import_candidates)
                 .post(crate::account_import::import_account),
         )
+        .route("/v1/accounts/groups/merge", post(merge_account_group))
+        .route("/v1/accounts/groups/split", post(split_account_group))
         .route("/v1/quota", get(quota))
         .route("/v1/questions", get(list_questions))
         .route("/v1/questions/{id}/answer", post(answer_question))
@@ -4777,6 +4780,8 @@ async fn quota(
                     node_name: Some(local_name),
                     node_online: Some(true),
                     observed_at: Some(now),
+                    pool_group: None,
+                    pool_group_source: None,
                 })
             }
         }))
@@ -4795,11 +4800,85 @@ async fn quota(
         views.extend(remote_views);
     }
 
+    let pool_links = state.store().list_account_pool_links().await?;
+    crate::account_pool::apply_pool_groups(&mut views, &pool_links);
+
     Ok(Json(QuotaResponse {
         accounts: views,
         providers: state.accounts.provider_names(),
         provider_meta: state.accounts.provider_meta(),
     }))
+}
+
+async fn collect_pool_accounts_fast(state: &AppState) -> Result<Vec<AccountQuota>, CoreError> {
+    let mut views = Vec::new();
+    let local_accounts = state.store().list_accounts().await?;
+    for account in local_accounts {
+        let status = match state.accounts.cached_status(&account.id) {
+            Some(s) => s,
+            None => state
+                .accounts
+                .status(&account.id)
+                .await
+                .unwrap_or_default(),
+        };
+        views.push(AccountQuota {
+            account,
+            status,
+            models: Vec::new(),
+            agents: Vec::new(),
+            egress: None,
+            at_risk: None,
+            egress_block: None,
+            node: Some("local".into()),
+            node_name: None,
+            node_online: Some(true),
+            observed_at: None,
+            model_revision: None,
+            models_known: None,
+            pool_group: None,
+            pool_group_source: None,
+        });
+    }
+    views.extend(
+        state
+            .remote_nodes
+            .all_remote_accounts(state.store().as_ref(), None)
+            .await,
+    );
+    Ok(views)
+}
+
+async fn merge_account_group(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<MergeAccountGroupRequest>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let all_accounts = collect_pool_accounts_fast(&state).await?;
+    let pool_group =
+        crate::account_pool::merge_members(state.store().as_ref(), &all_accounts, &req.members)
+            .await?;
+    let _ = state
+        .bus
+        .publish(EventKind::AccountQuotaUpdated {
+            id: "pool:groups".into(),
+        })
+        .await;
+    Ok(Json(serde_json::json!({ "pool_group": pool_group })))
+}
+
+async fn split_account_group(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<SplitAccountGroupRequest>,
+) -> ApiResult<StatusCode> {
+    let all_accounts = collect_pool_accounts_fast(&state).await?;
+    crate::account_pool::split_member(state.store().as_ref(), &all_accounts, &req.member).await?;
+    let _ = state
+        .bus
+        .publish(EventKind::AccountQuotaUpdated {
+            id: "pool:groups".into(),
+        })
+        .await;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn create_account(
@@ -4871,10 +4950,11 @@ async fn delete_account_route(
             .remote_nodes
             .call(
                 &info.id,
-                crossagents_api_types::NodeRpcOp::AccountRemove { id },
+                crossagents_api_types::NodeRpcOp::AccountRemove { id: id.clone() },
                 Duration::from_secs(30),
             )
             .await?;
+        let _ = state.store().delete_account_pool_link(&info.id, &id).await;
         refresh_remote_accounts_snapshot(&state, &info.id).await;
         return Ok(StatusCode::NO_CONTENT);
     }

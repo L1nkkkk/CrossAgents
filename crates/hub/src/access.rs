@@ -72,6 +72,7 @@ pub fn required(method: &Method, pattern: &str) -> Level {
             | ("POST", "/v1/shutdown")
             | ("POST", "/v1/accounts")
             | ("POST", "/v1/accounts/import")
+            | ("POST", "/v1/accounts/groups/merge" | "/v1/accounts/groups/split")
             | ("DELETE", "/v1/accounts/{id}")
             | ("POST" | "DELETE", "/v1/accounts/{id}/login")
             | ("POST", "/v1/accounts/{id}/egress")
@@ -481,6 +482,8 @@ mod tests {
             (Method::POST, "/v1/shutdown"),
             (Method::POST, "/v1/accounts"),
             (Method::POST, "/v1/accounts/import"),
+            (Method::POST, "/v1/accounts/groups/merge"),
+            (Method::POST, "/v1/accounts/groups/split"),
             (Method::GET, "/v1/terminals"),
         ] {
             let why = refusal(&write, &method, pattern).expect(pattern);

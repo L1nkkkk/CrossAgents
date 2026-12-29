@@ -308,16 +308,24 @@ export interface LimitGroup {
 
 export interface AccountQuota {
   node?: string | null;
+  node_name?: string | null;
+  node_online?: boolean;
+  observed_at?: string | null;
+  pool_group?: string;
+  pool_group_source?: "auto" | "manual";
   models?: { id: string; efforts?: string[] }[];
   account: { id: string; provider: string; label: string };
   status: {
     logged_in: boolean;
     email: string | null;
+    identity?: string;
     plan: string | null;
     rate_limits: RateWindow[];
     limit_reached: boolean;
     credits: { has_credits: boolean; unlimited: boolean; balance: string | null } | null;
     limits: LimitGroup[];
+    source?: "live" | "snapshot" | null;
+    as_of?: string | null;
     note: string | null;
   };
   agents: string[];

@@ -24,7 +24,7 @@ use chrono::{DateTime, Utc};
 use crossagents_core::{
     Account, AccountCreateInput, AccountProvider, AccountProviderMeta, AccountStatus,
     CodebuddySite, CoreError, DataSource, LoginCommand, ModelInfo, QuotaPolicy, RateWindow,
-    RequestUsage, SessionUsage, SiteOption, TokenTotals,
+    RequestUsage, SessionUsage, SiteOption, TokenTotals, account_identity,
 };
 use crossagents_drivers::codebuddy_native;
 use crossagents_drivers::locate::Cli;
@@ -201,6 +201,7 @@ impl CodebuddyAccounts {
             logged_in: false,
             auth_mode: None,
             email: None,
+            identity: None,
             plan: None,
             subscription_until: None,
             rate_limits: Vec::new(),
@@ -231,7 +232,7 @@ impl CodebuddyAccounts {
             },
         };
         let shares_login = account.codebuddy_site.is_none() && !self.env_for(account).is_empty();
-        read_initialize(&mut status, &entry.init, shares_login);
+        read_initialize(&mut status, &entry.init, shares_login, account.codebuddy_site);
         if account.codebuddy_site == Some(CodebuddySite::International) && status.logged_in {
             // Do not send an international credential to the mainland billing API.
             status.note = Some("International CodeBuddy login and models are available; its billing endpoint is not integrated".into());
@@ -254,7 +255,12 @@ impl CodebuddyAccounts {
                         match self.probe_init(account, &command).await {
                             Ok(fresh) => {
                                 entry = fresh;
-                                read_initialize(&mut status, &entry.init, shares_login);
+                                read_initialize(
+                                    &mut status,
+                                    &entry.init,
+                                    shares_login,
+                                    account.codebuddy_site,
+                                );
                                 if let Some((token, uid)) = entry
                                     .init
                                     .get("account")
@@ -448,7 +454,12 @@ const NO_QUOTA: &str = "CodeBuddy reports no plan or quota";
 /// Login state from an `initialize` answer: `account` is null when signed out. Only
 /// harmless fields are read here; the login's token in it is used only to ask for the
 /// billing summary.
-fn read_initialize(status: &mut AccountStatus, init: &Value, shares_login: bool) {
+fn read_initialize(
+    status: &mut AccountStatus,
+    init: &Value,
+    shares_login: bool,
+    site: Option<CodebuddySite>,
+) {
     let account = init.get("account").filter(|a| a.is_object());
     status.login_unknown = !matches!(init.get("account"), Some(Value::Object(_) | Value::Null));
     status.logged_in = account.is_some();
@@ -456,6 +467,14 @@ fn read_initialize(status: &mut AccountStatus, init: &Value, shares_login: bool)
         .and_then(|a| a.get("type"))
         .and_then(Value::as_str)
         .map(str::to_owned);
+    let site_scope = match site {
+        Some(CodebuddySite::International) => "international",
+        Some(CodebuddySite::China) | None => "china",
+    };
+    status.identity = account
+        .and_then(|a| a.get("uid"))
+        .and_then(Value::as_str)
+        .and_then(|uid| account_identity("codebuddy", Some(site_scope), uid));
     status.source = Some(DataSource::Live);
     status.as_of = Some(Utc::now());
     status.note = Some(
@@ -904,6 +923,7 @@ mod tests {
             logged_in: true,
             auth_mode: Some("personal".into()),
             email: None,
+            identity: None,
             plan: None,
             subscription_until: None,
             rate_limits: Vec::new(),
@@ -971,6 +991,7 @@ mod tests {
             logged_in: false,
             auth_mode: None,
             email: None,
+            identity: None,
             plan: None,
             subscription_until: None,
             rate_limits: Vec::new(),
@@ -988,9 +1009,13 @@ mod tests {
             "models": [ { "id": "hy4-preview", "name": "Hy4 preview" }, { "id": "hy3", "name": "Hy3" } ],
         });
         let mut status = blank();
-        read_initialize(&mut status, &init, false);
+        read_initialize(&mut status, &init, false, None);
         assert!(status.logged_in);
         assert_eq!(status.auth_mode.as_deref(), Some("personal"));
+        assert_eq!(
+            status.identity,
+            account_identity("codebuddy", Some("china"), "u")
+        );
         assert!(!format!("{status:?}").contains("secret"));
         let models = models_of(&init);
         assert_eq!(
@@ -1000,8 +1025,9 @@ mod tests {
         assert_eq!(models[1].name, "Hy4 preview");
 
         let mut signed_out = blank();
-        read_initialize(&mut signed_out, &json!({ "account": null }), false);
+        read_initialize(&mut signed_out, &json!({ "account": null }), false, None);
         assert!(!signed_out.logged_in);
+        assert!(signed_out.identity.is_none());
         assert_eq!(signed_out.note.as_deref(), Some("not logged in"));
     }
 

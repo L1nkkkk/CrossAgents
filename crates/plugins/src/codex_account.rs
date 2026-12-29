@@ -17,7 +17,7 @@ use chrono::{DateTime, TimeZone, Utc};
 use crossagents_core::{
     Account, AccountImportSource, AccountProvider, AccountProviderMeta, AccountStatus, CoreError,
     Credits, DataSource, EgressPolicy, LoginCommand, ModelInfo, RateWindow, RequestUsage,
-    SessionUsage, TokenTotals, mask_email,
+    SessionUsage, TokenTotals, account_identity, mask_email,
 };
 use serde_json::Value;
 
@@ -104,6 +104,8 @@ struct Auth {
     api_key: bool,
     access_token: Option<String>,
     account_id: Option<String>,
+    /// Non-reversible fingerprint derived locally from ChatGPT account+user or API key.
+    identity: Option<String>,
     claims: Value,
 }
 
@@ -124,17 +126,61 @@ impl Auth {
             .as_str()
             .and_then(jwt_claims)
             .unwrap_or(Value::Null);
+        let api_key_raw = json["OPENAI_API_KEY"]
+            .as_str()
+            .map(str::trim)
+            .filter(|k| !k.is_empty());
+        let access_token = tokens["access_token"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_owned);
+        let account_id = tokens["account_id"].as_str().map(str::to_owned);
+        let auth_claim = |key: &str| {
+            claims
+                .get("https://api.openai.com/auth")
+                .and_then(|c| c.get(key))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        };
+        let acct = account_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| auth_claim("chatgpt_account_id"));
+        let user_lower = claims["email"]
+            .as_str()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .or_else(|| auth_claim("chatgpt_user_id").map(str::to_owned))
+            .or_else(|| {
+                claims["sub"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            });
+        let identity = if access_token.is_some() {
+            match (acct, user_lower.as_deref()) {
+                (Some(a), Some(u)) => {
+                    account_identity("codex", Some("chatgpt"), &format!("{a}:{u}"))
+                }
+                (Some(a), None) => account_identity("codex", Some("chatgpt"), a),
+                (None, Some(u)) => account_identity("codex", Some("chatgpt"), u),
+                (None, None) => None,
+            }
+        } else if let Some(key) = api_key_raw {
+            account_identity("codex", Some("api_key"), key)
+        } else {
+            None
+        };
         Ok(Some(Self {
             stamp: (meta.modified()?, meta.len()),
             mode: json["auth_mode"].as_str().map(str::to_owned),
-            api_key: json["OPENAI_API_KEY"]
-                .as_str()
-                .is_some_and(|k| !k.trim().is_empty()),
-            access_token: tokens["access_token"]
-                .as_str()
-                .filter(|s| !s.trim().is_empty())
-                .map(str::to_owned),
-            account_id: tokens["account_id"].as_str().map(str::to_owned),
+            api_key: api_key_raw.is_some(),
+            access_token,
+            account_id,
+            identity,
             claims,
         }))
     }
@@ -627,6 +673,7 @@ impl AccountProvider for CodexAccounts {
             logged_in: false,
             auth_mode: None,
             email: None,
+            identity: None,
             plan: None,
             subscription_until: None,
             rate_limits: Vec::new(),
@@ -661,6 +708,7 @@ impl AccountProvider for CodexAccounts {
             if auth.api_key { "api_key" } else { "chatgpt" }.to_owned(),
         ));
         status.email = auth.claims["email"].as_str().map(mask_email);
+        status.identity = status.logged_in.then(|| auth.identity.clone()).flatten();
         status.plan = auth
             .openai_claim("chatgpt_plan_type")
             .and_then(Value::as_str)
@@ -964,6 +1012,10 @@ pub(crate) mod tests {
         let status = provider.status(&account(home.path())).await;
         assert!(status.logged_in);
         assert_eq!(status.email.as_deref(), Some("s***@example.com"));
+        assert_eq!(
+            status.identity,
+            account_identity("codex", Some("chatgpt"), "acct-1:someone@example.com")
+        );
         assert_eq!(status.plan.as_deref(), Some("plus"));
         assert_eq!(status.source, Some(DataSource::Snapshot));
         assert_eq!(status.rate_limits[0].used_percent, 12.5);

@@ -4,6 +4,7 @@ import type { ApplyRerun } from "@bindings/ApplyRerun";
 // browser they go to the same origin (the Vite dev server forwards them, see vite.config.ts).
 
 import type { Account } from "@bindings/Account";
+import type { AccountInstanceRef } from "@bindings/AccountInstanceRef";
 import type { AccountUsageGroup } from "@bindings/AccountUsageGroup";
 import type { AccountUsageResponse } from "@bindings/AccountUsageResponse";
 import type { ChangesResponse } from "@bindings/ChangesResponse";
@@ -722,6 +723,12 @@ export const api = {
    * never returns it. */
   setAccountToken: (id: string, token: string, node?: string) =>
     request<Account>("POST", `/v1/accounts/${enc(id)}/token${node ? `?node=${enc(node)}` : ""}`, { token }),
+  /** Merges two or more same-provider node account instances into one logical pool account. */
+  mergeAccountGroup: (members: AccountInstanceRef[]) =>
+    request<{ pool_group: string }>("POST", "/v1/accounts/groups/merge", { members }),
+  /** Detaches one node account instance from its current logical pool group. */
+  splitAccountGroup: (member: AccountInstanceRef) =>
+    request<void>("POST", "/v1/accounts/groups/split", { member }),
   egressCandidates: (node?: string) =>
     request<EgressCandidatesResponse>("GET", `/v1/egress/candidates${node ? `?node=${enc(node)}` : ""}`),
   saveEgressProxy: (req: SaveEgressProxyRequest) =>

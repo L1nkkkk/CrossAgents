@@ -18,6 +18,12 @@ auth_mode: string | null,
  */
 email: string | null, 
 /**
+ * Opaque, non-reversible fingerprint of the underlying vendor login, computed locally
+ * on the owning node so the hub can deduplicate identical logins across nodes without
+ * transmitting raw emails or user IDs.
+ */
+identity?: string,
+/**
  * e.g. `free`, `plus`, `pro`.
  */
 plan: string | null, subscription_until: string | null, rate_limits: Array<RateWindow>, limit_reached: boolean, credits: Credits | null, 

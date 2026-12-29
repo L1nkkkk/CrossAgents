@@ -1453,6 +1453,8 @@ async fn p0_persisted_snapshots_proxy_sanitization_and_incremental_models_surviv
                 node_name: None,
                 node_online: None,
                 observed_at: None,
+                pool_group: None,
+                pool_group_source: None,
             }]),
             observed_at: Some(chrono::Utc::now()),
         })
@@ -1898,6 +1900,8 @@ async fn p1_p2_account_binding_guardrail_remote_terminal_and_remote_worktree() {
                 node_name: None,
                 node_online: None,
                 observed_at: None,
+                pool_group: None,
+                pool_group_source: None,
             }]),
             observed_at: Some(chrono::Utc::now()),
         })
@@ -2043,6 +2047,310 @@ async fn p1_p2_account_binding_guardrail_remote_terminal_and_remote_worktree() {
 
     legacy_task.abort();
     cap_task.abort();
+    hub.shutdown();
+    let _ = hub.wait().await;
+}
+
+/// Multi-node account pool deduplication:
+/// - Two nodes reporting the same vendor `status.identity` are automatically grouped in
+///   `GET /v1/quota` (`pool_group_source = "auto"`), while different identities stay separate.
+/// - Providers without a vendor identity (e.g. Antigravity) can be manually merged via
+///   `POST /v1/accounts/groups/merge`, detached via `POST /v1/accounts/groups/split`, and
+///   cross-provider merges are rejected with 409 Conflict.
+#[tokio::test]
+async fn multi_node_account_pool_auto_groups_and_supports_manual_merge_and_split() {
+    use crossagents_api_types::{
+        AccountInstanceRef, AccountPoolGroupSource, AccountQuota, MergeAccountGroupRequest,
+        NodeSnapshotUpload, QuotaResponse, SplitAccountGroupRequest,
+    };
+    use crossagents_core::{Account, AccountStatus};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = HubConfig::new(Paths::new(dir.path().to_path_buf()), 0);
+    cfg.detect_accounts = false;
+    let hub = crossagents_hub::start(cfg).await.unwrap();
+    let base = format!("http://{}", hub.addr);
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    let issue_node = |name: &str| {
+        let http = http.clone();
+        let base = base.clone();
+        let token = hub.token.clone();
+        let name = name.to_owned();
+        async move {
+            http.post(format!("{base}/v1/devices"))
+                .bearer_auth(&token)
+                .json(&CreateDeviceRequest {
+                    name,
+                    kind: Some(DeviceKind::Node),
+                    level: None,
+                    os: None,
+                })
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json::<CreateDeviceResponse>()
+                .await
+                .unwrap()
+        }
+    };
+
+    let node_a = issue_node("WinBox").await;
+    let node_b = issue_node("MacMini").await;
+
+    let stream_a = http
+        .get(format!(
+            "{base}/v1/node/stream?os=windows&arch=x86_64&hostname=WINBOX&shell=powershell&version=0.4.8"
+        ))
+        .bearer_auth(&node_a.token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let task_a = tokio::spawn(async move {
+        let mut s = stream_a.bytes_stream();
+        while let Some(Ok(_)) = s.next().await {}
+    });
+    let stream_b = http
+        .get(format!(
+            "{base}/v1/node/stream?os=macos&arch=aarch64&hostname=MACMINI&shell=zsh&version=0.4.8"
+        ))
+        .bearer_auth(&node_b.token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let task_b = tokio::spawn(async move {
+        let mut s = stream_b.bytes_stream();
+        while let Some(Ok(_)) = s.next().await {}
+    });
+
+    for _ in 0..40 {
+        let list: ListNodesResponse = http
+            .get(format!("{base}/v1/nodes"))
+            .bearer_auth(&hub.token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if list.nodes.iter().any(|n| n.id == node_a.device.id && n.online)
+            && list.nodes.iter().any(|n| n.id == node_b.device.id && n.online)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+
+    let make_acc = |id: &str, provider: &str, identity: Option<&str>| AccountQuota {
+        account: Account {
+            id: id.into(),
+            provider: provider.into(),
+            label: format!("本机 {provider} 登录"),
+            home: std::path::PathBuf::from(format!("/tmp/{id}")),
+            proxy: None,
+            egress: None,
+            codebuddy_site: None,
+            created_at: chrono::Utc::now(),
+        },
+        status: AccountStatus {
+            logged_in: true,
+            identity: identity.map(str::to_owned),
+            ..Default::default()
+        },
+        models: vec![],
+        agents: vec![],
+        egress: None,
+        at_risk: None,
+        egress_block: None,
+        node: None,
+        node_name: None,
+        node_online: None,
+        observed_at: None,
+        model_revision: None,
+        models_known: None,
+        pool_group: None,
+        pool_group_source: None,
+    };
+
+    let same_codex_id =
+        crossagents_core::account_identity("codex", Some("chatgpt"), "acct-1:a@x.com");
+    let other_codex_id =
+        crossagents_core::account_identity("codex", Some("chatgpt"), "acct-2:b@x.com");
+
+    http.post(format!("{base}/v1/node/snapshot"))
+        .bearer_auth(&node_a.token)
+        .json(&NodeSnapshotUpload {
+            capabilities: Some(vec!["accounts".into()]),
+            plugins: Some(vec![]),
+            accounts: Some(vec![
+                make_acc("codex", "codex", same_codex_id.as_deref()),
+                make_acc("antigravity", "antigravity", None),
+            ]),
+            observed_at: Some(chrono::Utc::now()),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    http.post(format!("{base}/v1/node/snapshot"))
+        .bearer_auth(&node_b.token)
+        .json(&NodeSnapshotUpload {
+            capabilities: Some(vec!["accounts".into()]),
+            plugins: Some(vec![]),
+            accounts: Some(vec![
+                make_acc("codex", "codex", same_codex_id.as_deref()),
+                make_acc("codex-work", "codex", other_codex_id.as_deref()),
+                make_acc("antigravity", "antigravity", None),
+            ]),
+            observed_at: Some(chrono::Utc::now()),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    // 1. Auto-grouping: both `codex` logins share one auto pool_group; `codex-work` and both
+    //    `antigravity` logins remain standalone.
+    let q1: QuotaResponse = http
+        .get(format!("{base}/v1/quota"))
+        .bearer_auth(&hub.token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    fn find<'a>(q: &'a QuotaResponse, node: &str, id: &str) -> &'a AccountQuota {
+        q.accounts
+            .iter()
+            .find(|a| a.node.as_deref() == Some(node) && a.account.id == id)
+            .unwrap()
+    }
+    let codex_a = find(&q1, &node_a.device.id, "codex");
+    let codex_b = find(&q1, &node_b.device.id, "codex");
+    assert!(codex_a.pool_group.is_some());
+    assert_eq!(codex_a.pool_group, codex_b.pool_group);
+    assert_eq!(codex_a.pool_group_source, Some(AccountPoolGroupSource::Auto));
+    assert_eq!(find(&q1, &node_b.device.id, "codex-work").pool_group, None);
+    assert_eq!(find(&q1, &node_a.device.id, "antigravity").pool_group, None);
+    assert_eq!(find(&q1, &node_b.device.id, "antigravity").pool_group, None);
+
+    // 2. Manual merge for Antigravity across both nodes.
+    http.post(format!("{base}/v1/accounts/groups/merge"))
+        .bearer_auth(&hub.token)
+        .json(&MergeAccountGroupRequest {
+            members: vec![
+                AccountInstanceRef {
+                    node: Some(node_a.device.id.clone()),
+                    account_id: "antigravity".into(),
+                },
+                AccountInstanceRef {
+                    node: Some(node_b.device.id.clone()),
+                    account_id: "antigravity".into(),
+                },
+            ],
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    let q2: QuotaResponse = http
+        .get(format!("{base}/v1/quota"))
+        .bearer_auth(&hub.token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let agy_a = find(&q2, &node_a.device.id, "antigravity");
+    let agy_b = find(&q2, &node_b.device.id, "antigravity");
+    assert!(agy_a.pool_group.is_some());
+    assert_eq!(agy_a.pool_group, agy_b.pool_group);
+    assert_eq!(agy_a.pool_group_source, Some(AccountPoolGroupSource::Manual));
+
+    // 3. Cross-provider merge must be refused with 409 Conflict.
+    let cross = http
+        .post(format!("{base}/v1/accounts/groups/merge"))
+        .bearer_auth(&hub.token)
+        .json(&MergeAccountGroupRequest {
+            members: vec![
+                AccountInstanceRef {
+                    node: Some(node_a.device.id.clone()),
+                    account_id: "codex".into(),
+                },
+                AccountInstanceRef {
+                    node: Some(node_b.device.id.clone()),
+                    account_id: "antigravity".into(),
+                },
+            ],
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cross.status(), reqwest::StatusCode::CONFLICT);
+
+    // 4. Split one node out of both the manual group and the auto group.
+    http.post(format!("{base}/v1/accounts/groups/split"))
+        .bearer_auth(&hub.token)
+        .json(&SplitAccountGroupRequest {
+            member: AccountInstanceRef {
+                node: Some(node_b.device.id.clone()),
+                account_id: "antigravity".into(),
+            },
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    http.post(format!("{base}/v1/accounts/groups/split"))
+        .bearer_auth(&hub.token)
+        .json(&SplitAccountGroupRequest {
+            member: AccountInstanceRef {
+                node: Some(node_b.device.id.clone()),
+                account_id: "codex".into(),
+            },
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    let q3: QuotaResponse = http
+        .get(format!("{base}/v1/quota"))
+        .bearer_auth(&hub.token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(find(&q3, &node_a.device.id, "antigravity").pool_group, None);
+    assert_eq!(find(&q3, &node_b.device.id, "antigravity").pool_group, None);
+    assert_eq!(find(&q3, &node_a.device.id, "codex").pool_group, None);
+    assert_eq!(find(&q3, &node_b.device.id, "codex").pool_group, None);
+
+    task_a.abort();
+    task_b.abort();
     hub.shutdown();
     let _ = hub.wait().await;
 }

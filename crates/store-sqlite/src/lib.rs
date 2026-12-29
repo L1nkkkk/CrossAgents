@@ -2419,6 +2419,10 @@ impl Store for SqliteStore {
                 .bind(id)
                 .execute(&self.pool)
                 .await;
+            let _ = sqlx::query("DELETE FROM account_pool_links WHERE node = ?")
+                .bind(id)
+                .execute(&self.pool)
+                .await;
             return Ok((device_row(row)?, true));
         }
         let row = sqlx::query("SELECT * FROM devices WHERE id = ?")
@@ -2523,6 +2527,10 @@ impl Store for SqliteStore {
             .execute(&self.pool)
             .await
             .map_err(storage)?;
+        let _ = sqlx::query("DELETE FROM account_pool_links WHERE node = ?")
+            .bind(device_id)
+            .execute(&self.pool)
+            .await;
         Ok(())
     }
     async fn insert_account(&self, account: &Account) -> Result<(), CoreError> {
@@ -2595,6 +2603,83 @@ impl Store for SqliteStore {
                 id: id.to_owned(),
             });
         }
+        let _ = sqlx::query("DELETE FROM account_pool_links WHERE node = 'local' AND account_id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await;
+        Ok(())
+    }
+
+    async fn list_account_pool_links(
+        &self,
+    ) -> Result<Vec<crossagents_core::AccountPoolLink>, CoreError> {
+        let rows = sqlx::query(
+            "SELECT node, account_id, provider, group_key, updated_at FROM account_pool_links \
+             ORDER BY node, account_id",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(storage)?;
+        rows.into_iter()
+            .map(|row| {
+                let ts: String = row.try_get("updated_at").map_err(storage)?;
+                let updated_at = DateTime::parse_from_rfc3339(&ts)
+                    .map(|dt| dt.with_timezone(&Utc))
+                    .unwrap_or_else(|_| Utc::now());
+                Ok(crossagents_core::AccountPoolLink {
+                    node: row.try_get("node").map_err(storage)?,
+                    account_id: row.try_get("account_id").map_err(storage)?,
+                    provider: row.try_get("provider").map_err(storage)?,
+                    group_key: row.try_get("group_key").map_err(storage)?,
+                    updated_at,
+                })
+            })
+            .collect()
+    }
+
+    async fn upsert_account_pool_link(
+        &self,
+        link: &crossagents_core::AccountPoolLink,
+    ) -> Result<(), CoreError> {
+        sqlx::query(
+            "INSERT INTO account_pool_links (node, account_id, provider, group_key, updated_at) \
+             VALUES (?, ?, ?, ?, ?) \
+             ON CONFLICT(node, account_id) DO UPDATE SET \
+               provider = excluded.provider, \
+               group_key = excluded.group_key, \
+               updated_at = excluded.updated_at",
+        )
+        .bind(&link.node)
+        .bind(&link.account_id)
+        .bind(&link.provider)
+        .bind(&link.group_key)
+        .bind(link.updated_at.to_rfc3339())
+        .execute(&self.pool)
+        .await
+        .map_err(storage)?;
+        Ok(())
+    }
+
+    async fn delete_account_pool_link(
+        &self,
+        node: &str,
+        account_id: &str,
+    ) -> Result<(), CoreError> {
+        sqlx::query("DELETE FROM account_pool_links WHERE node = ? AND account_id = ?")
+            .bind(node)
+            .bind(account_id)
+            .execute(&self.pool)
+            .await
+            .map_err(storage)?;
+        Ok(())
+    }
+
+    async fn delete_account_pool_links_for_node(&self, node: &str) -> Result<(), CoreError> {
+        sqlx::query("DELETE FROM account_pool_links WHERE node = ?")
+            .bind(node)
+            .execute(&self.pool)
+            .await
+            .map_err(storage)?;
         Ok(())
     }
 
@@ -4881,5 +4966,63 @@ mod tests {
         store.upsert_council(&council).await.unwrap();
         assert_eq!(store.get_council("cnc-1").await.unwrap(), council);
         assert_eq!(store.list_councils(10).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn account_pool_links_crud_and_cleanup() {
+        let store = SqliteStore::open_in_memory().await.unwrap();
+        let now = Utc::now();
+        let local_acc = Account {
+            codebuddy_site: None,
+            egress: None,
+            proxy: None,
+            id: "agy-main".into(),
+            provider: "antigravity".into(),
+            label: "Antigravity".into(),
+            home: std::path::PathBuf::from("/tmp/agy"),
+            created_at: now,
+        };
+        store.insert_account(&local_acc).await.unwrap();
+
+        let l1 = crossagents_core::AccountPoolLink {
+            node: "local".into(),
+            account_id: "agy-main".into(),
+            provider: "antigravity".into(),
+            group_key: "manual:g1".into(),
+            updated_at: now,
+        };
+        let l2 = crossagents_core::AccountPoolLink {
+            node: "dev-mac".into(),
+            account_id: "antigravity".into(),
+            provider: "antigravity".into(),
+            group_key: "manual:g1".into(),
+            updated_at: now,
+        };
+        store.upsert_account_pool_link(&l1).await.unwrap();
+        store.upsert_account_pool_link(&l2).await.unwrap();
+        assert_eq!(store.list_account_pool_links().await.unwrap().len(), 2);
+
+        // Updating an existing key overwrites group_key cleanly.
+        let mut l1_updated = l1.clone();
+        l1_updated.group_key = "manual:g2".into();
+        store.upsert_account_pool_link(&l1_updated).await.unwrap();
+        let links = store.list_account_pool_links().await.unwrap();
+        assert_eq!(
+            links
+                .iter()
+                .find(|l| l.node == "local")
+                .map(|l| l.group_key.as_str()),
+            Some("manual:g2")
+        );
+
+        // Deleting a local account removes its local pool link.
+        store.delete_account("agy-main").await.unwrap();
+        let links = store.list_account_pool_links().await.unwrap();
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].node, "dev-mac");
+
+        // Deleting a remote node snapshot cleans up that node's pool links.
+        store.delete_node_snapshot("dev-mac").await.unwrap();
+        assert!(store.list_account_pool_links().await.unwrap().is_empty());
     }
 }

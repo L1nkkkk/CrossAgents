@@ -17,7 +17,7 @@ use chrono::Utc;
 use async_trait::async_trait;
 use crossagents_core::{
     Account, AccountProvider, AccountProviderMeta, AccountStatus, CoreError, LoginCommand,
-    ModelInfo, RequestUsage, SessionUsage, TokenTotals, mask_email,
+    ModelInfo, RequestUsage, SessionUsage, TokenTotals, account_identity, mask_email,
 };
 use crossagents_drivers::gemini_native::wire::parse_models;
 use crossagents_drivers::locate::Cli;
@@ -243,6 +243,13 @@ impl AccountProvider for GeminiAccounts {
             logged_in: logged_in.unwrap_or(false),
             auth_mode,
             email: email.as_deref().map(mask_email),
+            identity: (logged_in == Some(true))
+                .then(|| {
+                    email.as_deref().and_then(|e| {
+                        account_identity("gemini", Some("email"), &e.trim().to_ascii_lowercase())
+                    })
+                })
+                .flatten(),
             plan: None,
             subscription_until: None,
             rate_limits: Vec::new(),

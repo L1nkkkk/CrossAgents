@@ -807,128 +807,174 @@ export function StatusView({
           })
         )}
 
-        {/* Quota (aligned 1:1 with Desktop `Quota.tsx`) */}
-        <div className="section-label" style={{ justifyContent: "space-between" }}>
-          <span>订阅与额度 {quota?.accounts.length ? `(${quota.accounts.length})` : ""}</span>
-          {quota && quota.accounts.length > 0 && (
-            <div className="segmented" style={{ width: "auto" }}>
-              <button
-                type="button"
-                style={{ padding: "2px 9px", fontSize: 11.5 }}
-                className={meterMode === "remain" ? "active" : ""}
-                onClick={() => setMeterMode("remain")}
-              >
-                剩余
-              </button>
-              <button
-                type="button"
-                style={{ padding: "2px 9px", fontSize: 11.5 }}
-                className={meterMode === "used" ? "active" : ""}
-                onClick={() => setMeterMode("used")}
-              >
-                已用
-              </button>
-            </div>
-          )}
-        </div>
-        {!quota || quota.accounts.length === 0 ? (
-          <div className="card" style={{ fontSize: 13, color: "var(--muted)" }}>
-            暂无订阅配额数据
-          </div>
-        ) : (
-          quota.accounts.map((item) => {
-            const windows: { group?: string | null; w: RateWindow; reached: boolean }[] =
-              item.status.limits.length > 0
-                ? item.status.limits.flatMap((g) =>
-                    g.windows.map((w) => ({ group: g.name || g.model, w, reached: g.reached })),
-                  )
-                : item.status.rate_limits.map((w) => ({ group: null, w, reached: item.status.limit_reached }));
-            const plan = planLabel(item.status.plan);
-            const providerMeta = quota.provider_meta?.[item.account.provider];
-
-            return (
-              <div key={item.account.id} className="card" style={{ display: "flex", flexDirection: "column", gap: 11 }}>
-                <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-                  <div className="account-vendor-frame">
-                    <VendorMark plugin={item.account.provider} size={18} />
-                  </div>
-                  <div style={{ flex: 1, minWidth: 0 }}>
-                    <div style={{ fontSize: 14, fontWeight: 600, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                      {item.account.label || item.account.id}
-                    </div>
-                    <div style={{ fontSize: 11.5, color: "var(--muted)" }}>
-                      {vendorName(item.account.provider, providerMeta)}
-                      {plan ? ` · ${plan}` : ""}
-                      {item.status.email ? ` · ${item.status.email}` : ""}
-                    </div>
-                  </div>
-                  {item.status.limit_reached ? (
-                    <span className="chip danger">已达限额</span>
-                  ) : !item.status.logged_in ? (
-                    <span className="chip warn">未登录</span>
-                  ) : null}
-                </div>
-
-                {item.at_risk && (
-                  <div className="error-box" style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                    <ShieldAlert size={14} style={{ flex: "none" }} />
-                    <span>{item.at_risk}</span>
-                  </div>
-                )}
-
-                {windows.length === 0 ? (
-                  <div style={{ fontSize: 12.5, color: "var(--muted)" }}>
-                    {item.status.credits?.has_credits
-                      ? item.status.credits.unlimited
-                        ? "无限额度"
-                        : `余额：${item.status.credits.balance ?? "—"}`
-                      : item.status.note || "暂无额度窗口数据"}
-                  </div>
-                ) : (
-                  <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-                    {windows.map((entry, idx) => {
-                      const used = Math.max(0, Math.min(100, Math.round(entry.w.used_percent)));
-                      const val = meterMode === "used" ? used : 100 - used;
-                      const tone = quotaLevel(used, entry.reached && used >= 100);
-                      const baseLabel = windowLabel(entry.w).replace(/限额$/, "") || windowLabel(entry.w);
-                      const title = entry.group && entry.group !== baseLabel ? `${entry.group} · ${baseLabel}` : baseLabel;
-                      const reset = resetText(entry.w.resets_at);
-                      const pool =
-                        entry.w.total != null && entry.w.remaining != null
-                          ? `${Math.round(meterMode === "used" ? entry.w.total - entry.w.remaining : entry.w.remaining)} / ${Math.round(entry.w.total)}`
-                          : `${val}%`;
-                      return (
-                        <div key={idx} style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-                          <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12.5 }}>
-                            <span style={{ color: "var(--text-2)" }}>{title}</span>
-                            <span
-                              style={{
-                                fontWeight: 600,
-                                fontVariantNumeric: "tabular-nums",
-                                color:
-                                  tone === "danger"
-                                    ? "var(--danger-text)"
-                                    : tone === "warn"
-                                      ? "var(--warn-text)"
-                                      : "var(--text-2)",
-                              }}
-                            >
-                              {meterMode === "used" ? "已用" : "剩余"} {pool}
-                            </span>
-                          </div>
-                          <div className={`quota-bar ${tone}`}>
-                            <span style={{ width: `${val}%` }} />
-                          </div>
-                          {reset && <div style={{ fontSize: 11, color: "var(--muted)" }}>{reset}</div>}
-                        </div>
-                      );
-                    })}
+        {/* Quota (aligned 1:1 with Desktop `Quota.tsx`, deduplicated by `pool_group`) */}
+        {(() => {
+          const rawAccounts = quota?.accounts ?? [];
+          const grouped: { key: string; primary: typeof rawAccounts[number]; members: typeof rawAccounts }[] = [];
+          const byGroup = new Map<string, { key: string; primary: typeof rawAccounts[number]; members: typeof rawAccounts }>();
+          const score = (a: typeof rawAccounts[number]) => {
+            const online = a.node_online !== false ? 1 : 0;
+            const loggedIn = a.status.logged_in ? 1 : 0;
+            const hasWin = a.status.rate_limits.length > 0 || a.status.limits.some((g) => g.windows.length > 0) ? 1 : 0;
+            const ts = Math.max(Date.parse(a.status.as_of ?? "") || 0, Date.parse(a.observed_at ?? "") || 0);
+            return [online, loggedIn, hasWin, ts] as const;
+          };
+          const better = (a: typeof rawAccounts[number], b: typeof rawAccounts[number]) => {
+            const sa = score(a);
+            const sb = score(b);
+            for (let i = 0; i < sa.length; i++) if (sa[i] !== sb[i]) return sa[i] > sb[i];
+            return false;
+          };
+          for (const item of rawAccounts) {
+            const gid = item.pool_group ? `${item.account.provider}::${item.pool_group}` : "";
+            if (gid) {
+              const existing = byGroup.get(gid);
+              if (existing) {
+                existing.members.push(item);
+                if (better(item, existing.primary)) existing.primary = item;
+              } else {
+                const entry = { key: `group:${gid}`, primary: item, members: [item] };
+                byGroup.set(gid, entry);
+                grouped.push(entry);
+              }
+            } else {
+              grouped.push({ key: `${item.node ?? "local"}:${item.account.id}`, primary: item, members: [item] });
+            }
+          }
+          return (
+            <>
+              <div className="section-label" style={{ justifyContent: "space-between" }}>
+                <span>订阅与额度 {grouped.length ? `(${grouped.length})` : ""}</span>
+                {grouped.length > 0 && (
+                  <div className="segmented" style={{ width: "auto" }}>
+                    <button
+                      type="button"
+                      style={{ padding: "2px 9px", fontSize: 11.5 }}
+                      className={meterMode === "remain" ? "active" : ""}
+                      onClick={() => setMeterMode("remain")}
+                    >
+                      剩余
+                    </button>
+                    <button
+                      type="button"
+                      style={{ padding: "2px 9px", fontSize: 11.5 }}
+                      className={meterMode === "used" ? "active" : ""}
+                      onClick={() => setMeterMode("used")}
+                    >
+                      已用
+                    </button>
                   </div>
                 )}
               </div>
-            );
-          })
-        )}
+              {grouped.length === 0 ? (
+                <div className="card" style={{ fontSize: 13, color: "var(--muted)" }}>
+                  暂无订阅配额数据
+                </div>
+              ) : (
+                grouped.map(({ key, primary: item, members }) => {
+                  const windows: { group?: string | null; w: RateWindow; reached: boolean }[] =
+                    item.status.limits.length > 0
+                      ? item.status.limits.flatMap((g) =>
+                          g.windows.map((w) => ({ group: g.name || g.model, w, reached: g.reached })),
+                        )
+                      : item.status.rate_limits.map((w) => ({ group: null, w, reached: item.status.limit_reached }));
+                  const plan = planLabel(item.status.plan);
+                  const providerMeta = quota?.provider_meta?.[item.account.provider];
+                  const customName = members.find((m) => m.account.label && !/^本机\s+.+\s+登录$/.test(m.account.label))?.account.label;
+                  const titleName = customName || item.account.label || item.account.id;
+                  const riskReason = members.find((m) => m.at_risk)?.at_risk;
+                  const allOffline = members.every((m) => m.node_online === false);
+                  const anyLoggedIn = members.some((m) => (allOffline || m.node_online !== false) && m.status.logged_in);
+
+                  return (
+                    <div key={key} className="card" style={{ display: "flex", flexDirection: "column", gap: 11 }}>
+                      <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                        <div className="account-vendor-frame">
+                          <VendorMark plugin={item.account.provider} size={18} />
+                        </div>
+                        <div style={{ flex: 1, minWidth: 0 }}>
+                          <div style={{ fontSize: 14, fontWeight: 600, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                            {titleName}
+                          </div>
+                          <div style={{ fontSize: 11.5, color: "var(--muted)" }}>
+                            {vendorName(item.account.provider, providerMeta)}
+                            {plan ? ` · ${plan}` : ""}
+                            {members.length > 1 ? ` · ${members.length} 节点` : ""}
+                            {item.status.email ? ` · ${item.status.email}` : ""}
+                          </div>
+                        </div>
+                        {allOffline ? (
+                          <span className="chip">离线快照</span>
+                        ) : item.status.limit_reached ? (
+                          <span className="chip danger">已达限额</span>
+                        ) : !anyLoggedIn ? (
+                          <span className="chip warn">未登录</span>
+                        ) : null}
+                      </div>
+
+                      {riskReason && (
+                        <div className="error-box" style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                          <ShieldAlert size={14} style={{ flex: "none" }} />
+                          <span>{riskReason}</span>
+                        </div>
+                      )}
+
+                      {windows.length === 0 ? (
+                        <div style={{ fontSize: 12.5, color: "var(--muted)" }}>
+                          {item.status.credits?.has_credits
+                            ? item.status.credits.unlimited
+                              ? "无限额度"
+                              : `余额：${item.status.credits.balance ?? "—"}`
+                            : item.status.note || "暂无额度窗口数据"}
+                        </div>
+                      ) : (
+                        <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                          {windows.map((entry, idx) => {
+                            const used = Math.max(0, Math.min(100, Math.round(entry.w.used_percent)));
+                            const val = meterMode === "used" ? used : 100 - used;
+                            const tone = quotaLevel(used, entry.reached && used >= 100);
+                            const baseLabel = windowLabel(entry.w).replace(/限额$/, "") || windowLabel(entry.w);
+                            const title = entry.group && entry.group !== baseLabel ? `${entry.group} · ${baseLabel}` : baseLabel;
+                            const reset = resetText(entry.w.resets_at);
+                            const pool =
+                              entry.w.total != null && entry.w.remaining != null
+                                ? `${Math.round(meterMode === "used" ? entry.w.total - entry.w.remaining : entry.w.remaining)} / ${Math.round(entry.w.total)}`
+                                : `${val}%`;
+                            return (
+                              <div key={idx} style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                                <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12.5 }}>
+                                  <span style={{ color: "var(--text-2)" }}>{title}</span>
+                                  <span
+                                    style={{
+                                      fontWeight: 600,
+                                      fontVariantNumeric: "tabular-nums",
+                                      color:
+                                        tone === "danger"
+                                          ? "var(--danger-text)"
+                                          : tone === "warn"
+                                            ? "var(--warn-text)"
+                                            : "var(--text-2)",
+                                    }}
+                                  >
+                                    {meterMode === "used" ? "已用" : "剩余"} {pool}
+                                  </span>
+                                </div>
+                                <div className={`quota-bar ${tone}`}>
+                                  <span style={{ width: `${val}%` }} />
+                                </div>
+                                {reset && <div style={{ fontSize: 11, color: "var(--muted)" }}>{reset}</div>}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })
+              )}
+            </>
+          );
+        })()}
       </div>
     </>
   );

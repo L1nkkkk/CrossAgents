@@ -37,7 +37,8 @@ import { useUnboundProjects } from "./lessons/projects";
 import { FEATURE_LABELS, hiddenByHub, missingText, useFeatureSupport, useHubFeatures } from "./lib/features";
 import { useQuestions } from "./questions";
 import { startNew } from "./menubar";
-import { level, resetText, tightest } from "./lib/quota";
+import { resetText } from "./lib/quota";
+import { groupPoolAccounts, memberNodeLabel } from "./lib/accountPool";
 import { openBeside } from "./panes";
 import { useExtensions } from "./extensions/defaults";
 import { useQuota } from "./views/Quota";
@@ -1836,41 +1837,41 @@ function SidebarFooter({ route }: { route: string[] }) {
   );
 }
 
-/** Compact quota pill (`4/8`) with a hover/focus popover grouped by vendor. */
+/** Compact quota pill (`4/8`) with a hover/focus popover grouped by vendor (deduplicated across nodes). */
 function QuotaPill() {
   const quota = useQuota();
+  const nodes = useNodes();
+  const localNodeName = (nodes.data ?? []).find((n) => n.local)?.hostname || "中心";
   const accounts = quota.data?.accounts ?? [];
   if (!accounts.length) return null;
 
-  const cells = accounts.map((a) => {
-    const top = tightest([{ ...a, windows: a.status.rate_limits }])?.window;
-    const used = top ? Math.max(0, Math.min(100, Math.round(top.used_percent))) : 0;
-    const offline = a.node_online === false;
-    const unavailable = offline || !a.status.logged_in || a.at_risk || a.egress_block || a.status.limit_reached || used >= 100;
-    const tone = unavailable ? "danger" : top ? level(top.used_percent, a.status.limit_reached) : "ok";
+  const entries = groupPoolAccounts(accounts);
+  const cells = entries.map((entry) => {
+    const tone = entry.pillTone;
     const rank = tone === "ok" ? 0 : tone === "warn" ? 1 : 2;
-    return { a, top, used, tone, offline, unavailable, rank };
+    return { entry, tone, rank };
   });
 
-  const okCount = cells.filter((c) => !c.unavailable).length;
+  const okCount = cells.filter((c) => !c.entry.unavailable).length;
+  const totalCount = cells.length;
   const pillTone =
     okCount === 0
       ? "danger"
-      : okCount < accounts.length || cells.some((c) => c.tone === "warn")
+      : okCount < totalCount || cells.some((c) => c.tone === "warn")
         ? "warn"
         : "ok";
 
   // Group by provider in stable order, sorting healthy accounts before exhausted/unavailable ones.
   const byVendor = new Map<string, typeof cells>();
   for (const c of cells) {
-    const list = byVendor.get(c.a.account.provider) ?? [];
+    const list = byVendor.get(c.entry.provider) ?? [];
     list.push(c);
-    byVendor.set(c.a.account.provider, list);
+    byVendor.set(c.entry.provider, list);
   }
   const providerMeta = quota.data?.provider_meta ?? {};
   const vendorGroups = [...byVendor.entries()].map(([provider, list]) => {
-    const sorted = [...list].sort((x, y) => x.rank - y.rank || x.used - y.used);
-    const ok = sorted.filter((c) => !c.unavailable).length;
+    const sorted = [...list].sort((x, y) => x.rank - y.rank || x.entry.usedPercent - y.entry.usedPercent);
+    const ok = sorted.filter((c) => !c.entry.unavailable).length;
     return { provider, label: vendorLabel(provider, providerMeta[provider]), items: sorted, ok, total: sorted.length };
   });
 
@@ -1879,12 +1880,12 @@ function QuotaPill() {
       <a
         className={`foot-quota-pill ${pillTone}`}
         href="#/usage"
-        title={t("quota.fleet", { ok: okCount, total: accounts.length })}
-        aria-label={t("quota.fleet", { ok: okCount, total: accounts.length })}
+        title={t("quota.fleet", { ok: okCount, total: totalCount })}
+        aria-label={t("quota.fleet", { ok: okCount, total: totalCount })}
       >
         <span className={`dot ${pillTone}`} aria-hidden="true" />
         <span className="foot-quota-count">
-          {okCount}/{accounts.length}
+          {okCount}/{totalCount}
         </span>
       </a>
       <div className="quota-peek" role="region" aria-label={t("quota.peekTitle")}>
@@ -1892,7 +1893,7 @@ function QuotaPill() {
           <span>账号号池</span>
           <span className="quota-peek-head-right">
             <span className="quota-peek-summary">
-              {okCount}/{accounts.length} 可用
+              {okCount}/{totalCount} 可用
             </span>
             <a className="quota-peek-manage" href="#/usage">
               管理
@@ -1910,37 +1911,49 @@ function QuotaPill() {
                 </span>
               </div>
               <div className="quota-peek-list">
-                {g.items.map(({ a, top, used, tone, offline, unavailable }) => {
-                  const statusLabel = offline
+                {g.items.map(({ entry, tone }) => {
+                  const statusLabel = entry.allOffline
                     ? "节点离线"
-                    : a.at_risk
+                    : entry.atRisk
                       ? t("quota.atRisk")
-                      : a.egress_block
+                      : entry.allEgressBlocked
                         ? "出口异常"
-                        : !a.status.logged_in
+                        : !entry.anyLoggedIn
                           ? t("quota.unlogged")
-                          : a.status.limit_reached || used >= 100
+                          : entry.limitReached
                             ? "已耗尽"
-                            : top
-                              ? `已用 ${used}%`
+                            : entry.tightestWindow
+                              ? `已用 ${entry.usedPercent}%`
                               : "充足";
-                  const reset = top?.resets_at ? resetText(top.resets_at) : undefined;
-                  const label = a.account.label || a.account.id;
-                  const nodeSuffix = a.node && a.node !== "local" ? ` · ${a.node_name || a.node}` : "";
+                  const reset = entry.tightestWindow?.resets_at ? resetText(entry.tightestWindow.resets_at) : undefined;
+                  const label = entry.displayName;
+                  const single = entry.members[0];
+                  const nodeSuffix = entry.merged
+                    ? entry.anyOffline
+                      ? ` · ${entry.onlineCount}/${entry.members.length} 节点`
+                      : ` · ${entry.members.length} 节点`
+                    : single.node && single.node !== "local"
+                      ? ` · ${single.node_name || single.node}`
+                      : "";
+                  const nodeTitle = entry.merged
+                    ? `${label}（${entry.members
+                        .map((m) => `${memberNodeLabel(m, localNodeName)}${m.node_online === false ? "·离线" : ""}`)
+                        .join(" / ")}）`
+                    : `${label}${nodeSuffix}`;
                   return (
-                    <div key={`${a.node ?? "local"}:${a.account.id}`} className={"quota-peek-item" + (unavailable ? " is-down" : "")}>
+                    <div key={entry.key} className={"quota-peek-item" + (entry.unavailable ? " is-down" : "")}>
                       <div className="quota-peek-row">
                         <span className={`dot ${tone}`} aria-hidden="true" />
-                        <span className="quota-peek-name" title={`${label}${nodeSuffix}`}>
+                        <span className="quota-peek-name" title={nodeTitle}>
                           {label}
                           {nodeSuffix}
                         </span>
                         <span className={`quota-peek-val ${tone}`}>{statusLabel}</span>
                       </div>
-                      {(a.agents.length > 0 || reset) && (
+                      {(entry.agents.length > 0 || reset) && (
                         <div className="quota-peek-sub">
-                          {a.agents.length > 0 && (
-                            <span className="quota-peek-agents">{a.agents.map((ag) => `@${ag}`).join(" ")}</span>
+                          {entry.agents.length > 0 && (
+                            <span className="quota-peek-agents">{entry.agents.map((ag) => `@${ag}`).join(" ")}</span>
                           )}
                           {reset && <span className="quota-peek-reset">{reset}</span>}
                         </div>

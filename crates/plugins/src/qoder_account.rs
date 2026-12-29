@@ -24,7 +24,7 @@ use chrono::{DateTime, Utc};
 use crossagents_core::{
     Account, AccountCreateInput, AccountProvider, AccountProviderMeta, AccountStatus, Agent,
     CoreError, DataSource, LoginCommand, ModelInfo, RequestUsage, SessionUsage, TokenTotals,
-    VendorRegion, mask_email,
+    VendorRegion, account_identity, mask_email,
 };
 use crossagents_drivers::locate::Cli;
 use crossagents_drivers::process::system_proxy_env;
@@ -377,6 +377,7 @@ impl QoderAccounts {
             logged_in: false,
             auth_mode: None,
             email: None,
+            identity: None,
             plan: None,
             subscription_until: None,
             rate_limits: Vec::new(),
@@ -410,6 +411,9 @@ impl QoderAccounts {
             .flatten();
         if self.region == QoderRegion::China {
             status.logged_in = auth.get("logged_in").and_then(Value::as_bool) == Some(true);
+            if status.logged_in {
+                status.identity = qoder_identity(self.name(), &auth);
+            }
             if auth.get("logged_in").is_some_and(Value::is_boolean) {
                 status.source = Some(DataSource::Live);
                 status.as_of = Some(Utc::now());
@@ -424,7 +428,7 @@ impl QoderAccounts {
                 Some("cannot read Qoder CN login state".to_owned())
             };
         } else {
-            apply_auth_status(&mut status, &auth);
+            apply_auth_status(self.name(), &mut status, &auth);
         }
         if !status.logged_in {
             return (status, Vec::new());
@@ -613,7 +617,25 @@ impl QoderAccounts {
     }
 }
 
-fn apply_auth_status(status: &mut AccountStatus, auth: &Value) {
+fn qoder_identity(provider: &str, auth: &Value) -> Option<String> {
+    let text = |key: &str| {
+        auth.get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    };
+    if let Some(uid) = text("user_id").or_else(|| text("uid")) {
+        account_identity(provider, Some("uid"), uid)
+    } else if let Some(email) = text("email") {
+        account_identity(provider, Some("email"), &email.to_ascii_lowercase())
+    } else if let Some(username) = text("username") {
+        account_identity(provider, Some("username"), &username.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+fn apply_auth_status(provider: &str, status: &mut AccountStatus, auth: &Value) {
     let text = |key: &str| {
         auth.get(key)
             .and_then(Value::as_str)
@@ -626,6 +648,10 @@ fn apply_auth_status(status: &mut AccountStatus, auth: &Value) {
         .or_else(|| text("account_type"))
         .map(str::to_owned);
     status.email = text("email").map(mask_email);
+    status.identity = status
+        .logged_in
+        .then(|| qoder_identity(provider, auth))
+        .flatten();
     status.plan = text("plan")
         .or_else(|| text("user_type"))
         .map(str::to_owned);
@@ -1080,6 +1106,7 @@ mod tests {
             logged_in: false,
             auth_mode: None,
             email: None,
+            identity: None,
             plan: None,
             subscription_until: None,
             rate_limits: Vec::new(),
@@ -1092,6 +1119,7 @@ mod tests {
             note: None,
         };
         apply_auth_status(
+            "qoder",
             &mut status,
             &json!({
                 "logged_in": true,
@@ -1108,6 +1136,10 @@ mod tests {
         assert!(status.logged_in);
         assert_eq!(status.auth_mode.as_deref(), Some("browser"));
         assert_eq!(status.email.as_deref(), Some("a***@example.com"));
+        assert_eq!(
+            status.identity,
+            account_identity("qoder", Some("email"), "alice@example.com")
+        );
         assert_eq!(status.plan.as_deref(), Some("Pro"));
         assert!(status.note.is_none());
 
@@ -1116,6 +1148,7 @@ mod tests {
             logged_in: false,
             auth_mode: None,
             email: None,
+            identity: None,
             plan: None,
             subscription_until: None,
             rate_limits: Vec::new(),
@@ -1128,6 +1161,7 @@ mod tests {
             note: None,
         };
         apply_auth_status(
+            "qoder",
             &mut signed_out,
             &json!({
                 "logged_in": false,
@@ -1137,6 +1171,7 @@ mod tests {
             }),
         );
         assert!(!signed_out.logged_in);
+        assert!(signed_out.identity.is_none());
         assert_eq!(signed_out.note.as_deref(), Some("Please run /login"));
     }
 

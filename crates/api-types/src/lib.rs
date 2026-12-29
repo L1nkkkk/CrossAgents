@@ -3335,6 +3335,45 @@ pub struct ImportSessionRequest {
     pub permission: Option<String>,
 }
 
+/// How a cross-node account pool group was established.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "snake_case")]
+pub enum AccountPoolGroupSource {
+    /// Automatically matched across nodes by vendor login fingerprint.
+    Auto,
+    /// Explicitly merged by the user.
+    Manual,
+}
+
+/// Identifies one concrete account instance on a specific execution node.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct AccountInstanceRef {
+    /// Owning node id (`None` or `"local"` = centre hub machine).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub node: Option<String>,
+    /// Account id on that node.
+    pub account_id: String,
+}
+
+/// `POST /v1/accounts/groups/merge`: link two or more same-provider node account instances
+/// into a single logical pool account.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct MergeAccountGroupRequest {
+    pub members: Vec<AccountInstanceRef>,
+}
+
+/// `POST /v1/accounts/groups/split`: detach one node account instance from its current
+/// logical pool group so it appears as an independent account.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct SplitAccountGroupRequest {
+    pub member: AccountInstanceRef,
+}
+
 /// One account with its live status and models. `GET /v1/quota` lists every account.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[ts(export)]
@@ -3381,6 +3420,15 @@ pub struct AccountQuota {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub observed_at: Option<DateTime<Utc>>,
+    /// Logical account-pool group id shared by node instances that represent the same
+    /// underlying vendor account. Absent when this instance stands alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub pool_group: Option<String>,
+    /// How `pool_group` was established (`"auto"` or `"manual"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub pool_group_source: Option<AccountPoolGroupSource>,
 }
 
 /// Latest observed network exit for an account.

@@ -132,6 +132,12 @@ test("shared desktop Hub route allowlist validates cleanly and blocks sensitive 
   // Qoder CN sign-in: started and cancelled from the desktop on the hub machine.
   assert.ok(allowed("POST", "/v1/accounts/cn-work/login"));
   assert.ok(allowed("DELETE", "/v1/accounts/cn-work/login"));
+  for (const action of ["merge", "split"]) {
+    const path = `/v1/accounts/groups/${action}`;
+    assert.ok(allowed("POST", path));
+    assert.ok(!allowed("GET", path));
+    assert.ok(!allowed("POST", `${path}/other`));
+  }
   // Remote Hub self-update.
   assert.ok(allowed("GET", "/v1/hub/update"));
   assert.ok(allowed("POST", "/v1/hub/update/check"));

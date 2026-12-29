@@ -16,7 +16,7 @@ use chrono::{DateTime, Utc};
 use crossagents_core::{
     Account, AccountImportSource, AccountProvider, AccountProviderMeta, AccountStatus, CoreError,
     DataSource, EgressPolicy, LoginCommand, ModelInfo, QuotaPolicy, RequestUsage, SessionUsage,
-    TokenTotals, mask_email,
+    TokenTotals, account_identity, mask_email,
 };
 use crossagents_drivers::claude_native::{self, wire};
 use crossagents_drivers::process::system_proxy_env;
@@ -105,6 +105,7 @@ impl ClaudeAccounts {
             logged_in: false,
             auth_mode: None,
             email: None,
+            identity: None,
             plan: None,
             subscription_until: None,
             rate_limits: Vec::new(),
@@ -122,13 +123,30 @@ impl ClaudeAccounts {
             status.note = Some("cannot run claude (install Claude Code or the Claude app)".into());
             return (status, Vec::new());
         };
-        let text = |key: &str| auth.get(key).and_then(Value::as_str);
+        let text = |key: &str| {
+            auth.get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        };
         status.login_unknown = !auth.get("loggedIn").is_some_and(Value::is_boolean);
         status.logged_in = auth.get("loggedIn").and_then(Value::as_bool) == Some(true);
         status.auth_mode = text("authMethod")
             .filter(|m| *m != "none")
             .map(str::to_owned);
-        status.email = text("email").map(mask_email);
+        let raw_email = text("email");
+        let raw_org = text("orgId");
+        status.email = raw_email.map(mask_email);
+        if status.logged_in {
+            status.identity = match (raw_org, raw_email.map(str::to_ascii_lowercase)) {
+                (Some(org), Some(email)) => {
+                    account_identity("claude", Some("org"), &format!("{org}:{email}"))
+                }
+                (None, Some(email)) => account_identity("claude", Some("email"), &email),
+                (Some(org), None) => account_identity("claude", Some("org"), org),
+                (None, None) => None,
+            };
+        }
         status.plan = text("subscriptionType").map(str::to_owned);
         if !status.logged_in {
             status.note = Some("not logged in".into());

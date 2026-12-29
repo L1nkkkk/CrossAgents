@@ -21,6 +21,21 @@ pub struct EgressRecord {
     pub at: DateTime<Utc>,
 }
 
+/// Hub-side override controlling how one `(node, account_id)` instance is grouped in the
+/// cross-node account pool (manual merge across nodes, or explicit split from auto-grouping).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountPoolLink {
+    /// Owning node key: `"local"` for the centre hub machine, or remote `device_id`.
+    pub node: String,
+    /// Account id on that node.
+    pub account_id: String,
+    /// Provider name (guards against accidental cross-provider merges).
+    pub provider: String,
+    /// Group key (`"manual:<uuid>"`, `"auto:<provider>:<identity>"`, or `"solo:<node>:<account_id>"`).
+    pub group_key: String,
+    pub updated_at: DateTime<Utc>,
+}
+
 use crate::error::CoreError;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -216,6 +231,12 @@ pub struct AccountStatus {
     pub auth_mode: Option<String>,
     /// Masked, e.g. `z***@gmail.com`.
     pub email: Option<String>,
+    /// Opaque, non-reversible fingerprint of the underlying vendor login, computed locally
+    /// on the owning node so the hub can deduplicate identical logins across nodes without
+    /// transmitting raw emails or user IDs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub identity: Option<String>,
     /// e.g. `free`, `plus`, `pro`.
     pub plan: Option<String>,
     pub subscription_until: Option<DateTime<Utc>>,
@@ -661,6 +682,37 @@ pub fn mask_email(email: &str) -> String {
     }
 }
 
+/// Derives a stable, non-reversible fingerprint for a vendor login so the hub can recognize
+/// identical accounts across nodes without transmitting raw emails or user IDs.
+///
+/// Inputs are trimmed; callers should canonicalize case-insensitive values (e.g. lowercase
+/// emails) before passing them in. Returns `None` if `raw_id` is blank.
+pub fn account_identity(provider: &str, scope: Option<&str>, raw_id: &str) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write as _;
+
+    let raw = raw_id.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(b"crossagents:account-identity:v1\0");
+    hasher.update(provider.trim().to_ascii_lowercase().as_bytes());
+    hasher.update(b"\0");
+    if let Some(scope) = scope.map(str::trim).filter(|s| !s.is_empty()) {
+        hasher.update(scope.to_ascii_lowercase().as_bytes());
+    }
+    hasher.update(b"\0");
+    hasher.update(raw.as_bytes());
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(3 + 32);
+    out.push_str("v1:");
+    for byte in &digest[..16] {
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -669,6 +721,25 @@ mod tests {
     fn masks_email() {
         assert_eq!(mask_email("zhang@gmail.com"), "z***@gmail.com");
         assert_eq!(mask_email("nope"), "***");
+    }
+
+    #[test]
+    fn account_identity_is_deterministic_non_reversible_and_scoped() {
+        let a = account_identity("codex", Some("chatgpt"), "acct-1:user@example.com").unwrap();
+        let b = account_identity("CODEX", Some("CHATGPT"), "  acct-1:user@example.com  ").unwrap();
+        assert_eq!(a, b);
+        assert!(a.starts_with("v1:"));
+        assert_eq!(a.len(), 35);
+        assert!(!a.contains("user@example.com"));
+        assert_ne!(
+            a,
+            account_identity("claude", Some("chatgpt"), "acct-1:user@example.com").unwrap()
+        );
+        assert_ne!(
+            a,
+            account_identity("codex", Some("api_key"), "acct-1:user@example.com").unwrap()
+        );
+        assert!(account_identity("codex", None, "   ").is_none());
     }
 
     #[test]

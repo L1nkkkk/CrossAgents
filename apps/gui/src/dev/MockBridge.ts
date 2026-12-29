@@ -1632,6 +1632,41 @@ export class MockBridge implements CrossAgentsBridge {
           ...(cn ? { local_browser: true } : {}),
         });
       }
+      if (p === "/v1/accounts/groups/merge") {
+        const req = body as { members: { node?: string | null; account_id: string }[] };
+        const norm = (n?: string | null) => (!n || n === "local" ? "local" : n);
+        const wanted = new Set(req.members.map((m) => `${norm(m.node)}:${m.account_id}`));
+        const existingGroups = new Set<string>();
+        for (const a of s.quota.accounts) {
+          if (wanted.has(`${norm(a.node)}:${a.account.id}`) && a.pool_group) existingGroups.add(a.pool_group);
+        }
+        const groupId = [...existingGroups][0] ?? `manual:${Date.now()}`;
+        s.quota.accounts = s.quota.accounts.map((a) => {
+          const hit = wanted.has(`${norm(a.node)}:${a.account.id}`) || (a.pool_group && existingGroups.has(a.pool_group));
+          return hit ? { ...a, pool_group: groupId, pool_group_source: "manual" } : a;
+        });
+        this.emit({ type: "account.quota_updated", data: { id: "pool:groups" } });
+        return json(200, { pool_group: groupId });
+      }
+      if (p === "/v1/accounts/groups/split") {
+        const req = body as { member: { node?: string | null; account_id: string } };
+        const norm = (n?: string | null) => (!n || n === "local" ? "local" : n);
+        const targetKey = `${norm(req.member.node)}:${req.member.account_id}`;
+        const next = s.quota.accounts.map((a) =>
+          `${norm(a.node)}:${a.account.id}` === targetKey
+            ? { ...a, pool_group: undefined, pool_group_source: undefined }
+            : a,
+        );
+        const counts = new Map<string, number>();
+        for (const a of next) if (a.pool_group) counts.set(a.pool_group, (counts.get(a.pool_group) ?? 0) + 1);
+        s.quota.accounts = next.map((a) =>
+          a.pool_group && (counts.get(a.pool_group) ?? 0) < 2
+            ? { ...a, pool_group: undefined, pool_group_source: undefined }
+            : a,
+        );
+        this.emit({ type: "account.quota_updated", data: { id: "pool:groups" } });
+        return json(204, null);
+      }
       if (p === "/v1/accounts/import") {
         const req = body as ImportAccountRequest;
         if (!req.confirm)

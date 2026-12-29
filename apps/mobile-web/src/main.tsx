@@ -1,4 +1,5 @@
 import { initOffline } from "./offline";
+import { computeAppHeight } from "./lifecycle";
 import { cacheScope, loadPairing } from "./store";
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
@@ -9,11 +10,21 @@ import { App } from "./App";
 
 startTheme();
 
-// iOS Home-Screen standalone PWAs that were added while `black-translucent` was set hit a
-// WebKit bug where `100%`, `100dvh`, `position: fixed; inset: 0`, and `window.innerHeight`
-// all stop ~59pt (the top status bar height) short of the physical bottom edge of the screen.
-// Measure `window.screen` vs layout viewport height so BOTH existing and newly installed
-// standalone icons span 100% edge-to-edge while still shrinking cleanly for the iOS keyboard.
+let safeTopProbe: HTMLDivElement | null = null;
+function readSafeAreaTop(): number {
+  if (!document.body) return 0;
+  if (!safeTopProbe) {
+    safeTopProbe = document.createElement("div");
+    safeTopProbe.style.cssText =
+      "position:fixed;top:0;left:0;width:0;height:0;visibility:hidden;pointer-events:none;padding-top:env(safe-area-inset-top, 0px);";
+    document.body.appendChild(safeTopProbe);
+  }
+  return parseFloat(getComputedStyle(safeTopProbe).paddingTop) || 0;
+}
+
+// Keep `#root` / `.app-shell` fitted to the true visible WebView height across both newly
+// installed non-translucent iOS Home-Screen WebClips (`safeTop === 0`) and legacy
+// `black-translucent` WebClips (`safeTop > 0`), while still shrinking for the iOS keyboard.
 function syncViewportHeight() {
   const root = document.documentElement;
   const vv = window.visualViewport;
@@ -25,19 +36,27 @@ function syncViewportHeight() {
     ? Math.max(window.screen.height, window.screen.width)
     : Math.min(window.screen.height, window.screen.width);
   const layoutH = Math.min(window.innerHeight, root.clientHeight || window.innerHeight);
-  const keyboardOpen = Boolean(vv && window.innerHeight - vv.height > 100);
+  const nextHeight = computeAppHeight({
+    isStandalone,
+    physicalH,
+    layoutH,
+    safeTop: readSafeAreaTop(),
+    visualViewportH: vv?.height,
+    innerHeight: window.innerHeight,
+  });
 
-  if (keyboardOpen && vv) {
-    root.style.setProperty("--app-height", `${Math.round(vv.height)}px`);
-    if (window.scrollY !== 0) window.scrollTo(0, 0);
-  } else if (isStandalone && physicalH > layoutH && physicalH - layoutH <= 130) {
-    root.style.setProperty("--app-height", `${physicalH}px`);
+  if (nextHeight) {
+    root.style.setProperty("--app-height", nextHeight);
+    if (vv && window.innerHeight - vv.height > 100 && window.scrollY !== 0) {
+      window.scrollTo(0, 0);
+    }
   } else {
     root.style.removeProperty("--app-height");
   }
 }
 
 syncViewportHeight();
+requestAnimationFrame(syncViewportHeight);
 window.addEventListener("resize", syncViewportHeight);
 window.addEventListener("pageshow", syncViewportHeight);
 window.addEventListener("orientationchange", () => setTimeout(syncViewportHeight, 80));
