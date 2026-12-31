@@ -29,12 +29,13 @@
 .wb-heading button,.wb-add { padding:7px 12px; border-radius:8px; border:1px solid var(--border) }
 .wb-heading button.primary,.wb-editor button.primary { background:var(--accent); color:white; border-color:transparent }
 .wb-dashboard,.wb-bottom,.wb-grid { display:grid; grid-template-columns:repeat(12,minmax(0,1fr)); gap:14px; align-items:start }
-.wb-left,.wb-right,.wb-bottom { overflow:auto; padding:9px; gap:9px; min-height:0; scrollbar-width:thin }
+/* Use the shared rounded scrollbar in styles.css. scrollbar-width:thin restores native arrows in WebView2. */
+.wb-left,.wb-right,.wb-bottom { overflow:auto; padding:9px; gap:9px; min-height:0 }
 .wb-left { max-height:32%; flex:0 1 auto; padding:2px 10px 7px }
 .wb-right { flex:1 }
 .wb-left .wb-card+.wb-card,.wb-right .wb-card+.wb-card { margin-top:8px }
 .wb-bottom { border-top:1px solid var(--border); height:min(38%,var(--wb-bottom-height,210px)); background:var(--sidebar); grid-auto-rows:100% }
-.wb-statusbar { flex:none; background:var(--sidebar); border-top:1px solid var(--border); overflow:auto; padding:0 10px; height:28px; white-space:nowrap; scrollbar-width:thin; gap:16px; font-variant-numeric:tabular-nums; font-size:12px }
+.wb-statusbar { flex:none; background:var(--sidebar); border-top:1px solid var(--border); overflow:auto; padding:0 10px; height:28px; white-space:nowrap; gap:16px; font-variant-numeric:tabular-nums; font-size:12px }
 .wb-status-item { flex:none; max-width:45vw; overflow:hidden; text-overflow:ellipsis }
 .wb-status-item a,.wb-card a { color:inherit; text-decoration:none }
 .wb-status-item a:hover,.wb-card-head a:hover,.wb-missing a,.wb-empty a,.wb-line:hover strong { color:var(--accent-text) }
@@ -50,7 +51,9 @@
 .wb-card-head a svg:first-child,.wb-identity svg,.wb-library svg { color:var(--accent-text) }
 .wb-card-head a svg:last-child { margin-left:auto; color:var(--muted) }
 .wb-card-head a span,.wb-handle span,.wb-line strong,.wb-line small,.wb-library span { white-space:nowrap; text-overflow:ellipsis; overflow:hidden; min-width:0 }
-.wb-body { min-height:0; overflow:auto; padding:12px 17px; scrollbar-width:thin; flex:1 1 auto; font-variant-numeric:tabular-nums }
+.wb-body { min-height:0; overflow:auto; padding:12px 17px; flex:1 1 auto; font-variant-numeric:tabular-nums; --wb-thumb-opacity:8% }
+.wb-body:is(:hover,:focus-within) { --wb-thumb-opacity:24% }
+.wb-body::-webkit-scrollbar-thumb { background-color:color-mix(in srgb,var(--text) var(--wb-thumb-opacity),transparent) }
 .wb-region:not(.wb-dashboard) .wb-card-head { padding:6px 8px }
 .wb-region:not(.wb-dashboard) .wb-card-head a { font-size:13px }
 .wb-region:not(.wb-dashboard) .wb-body { padding:6px 10px 9px }
@@ -85,7 +88,7 @@
 .wb-editor button[aria-pressed=true] { color:var(--accent-text); background:var(--accent-bg) }
 .wb-editor button:disabled { opacity:.4; cursor:default }
 .wb-edit-main { flex:1; display:grid; grid-template-columns:204px minmax(0,1fr) 222px; min-height:0 }
-.wb-editor aside { overflow:auto; padding:18px 15px; scrollbar-width:thin }
+.wb-editor aside { overflow:auto; padding:18px 15px }
 .wb-editor h3 { margin:0 0 8px; font-size:13px; font-weight:600 }
 .wb-editor small { display:block; font-weight:400 }
 .wb-editor hr { height:1px; border:0; background:var(--border); margin:18px 0 }
