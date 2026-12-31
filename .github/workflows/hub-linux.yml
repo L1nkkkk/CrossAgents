@@ -1,0 +1,54 @@
+name: Linux Hub artifacts
+on:
+  push:
+    branches: ["build/hub-v*"]
+permissions:
+  contents: read
+jobs:
+  hub:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: ubuntu-22.04, arch: x86_64 }
+          - { runner: ubuntu-22.04-arm, arch: aarch64 }
+    runs-on: ${{ matrix.runner }}
+    env:
+      ARCH: ${{ matrix.arch }}
+      CARGO_BUILD_JOBS: 4
+      CARGO_PROFILE_RELEASE_LTO: "false"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
+      CARGO_PROFILE_RELEASE_STRIP: symbols
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Prepare the independent Hub version
+        run: |
+          set -eu
+          test "$(uname -m)" = "$ARCH"
+          v=${GITHUB_REF_NAME#build/hub-v}
+          [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          echo "HUB_VERSION=$v" >> "$GITHUB_ENV"
+          sed -i -E "s/^version = \"[0-9.]+\"$/version = \"$v\"/" crates/hub/Cargo.toml
+          sed -i "/^name = \"crossagents-hub\"$/{n;s/^version = .*/version = \"$v\"/;}" Cargo.lock
+          rustup default stable
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev libdbus-1-dev libssl-dev
+      - uses: Swatinem/rust-cache@v2
+      - name: Build and check Hub
+        run: |
+          set -eu
+          cargo build --locked --release -p crossagents-cli --bin crossagents-hub
+          bin=target/release/crossagents-hub
+          test "$("$bin" --version | awk '{print $NF}')" = "$HUB_VERSION"
+          "$bin" hub run --help
+          mkdir out
+          cp "$bin" "out/crossagents-hub-$HUB_VERSION-linux-$ARCH"
+          sha256sum Cargo.lock crates/hub/Cargo.toml > "out/sources-$ARCH.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hub-linux-${{ matrix.arch }}
+          path: out/
+          if-no-files-found: error
+          retention-days: 7

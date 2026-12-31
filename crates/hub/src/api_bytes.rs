@@ -7,7 +7,8 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
-use crossagents_core::{AgentKey, CoreError, RunId, TaskId};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use crossagents_core::{Agent, AgentKey, CoreError, RunId, TaskId};
 use crossagents_orchestrator::files::{FileError, FilesScope, resolve_in_root};
 use serde::Deserialize;
 use std::{io::Read, path::Path as FsPath, sync::Arc};
@@ -144,7 +145,69 @@ async fn agent_raw(
     Query(q): Query<RawQuery>,
 ) -> Result<Response, AppError> {
     let agent = state.bus.store().get_agent(&AgentKey::parse(&key)).await?;
+    if crate::runtime::is_remote_agent(&agent) {
+        return remote_raw(&state, &agent, q.path.as_deref().unwrap_or_default()).await;
+    }
     raw(&state, FilesScope::Agent(&agent), q).await
+}
+
+// HTML previews first resolve a workspace-relative path, then fetch its bytes.
+// Use the same node for both. ReadMedia can also serve temporary files, so
+// require its canonical result to match the requested workspace file exactly.
+async fn remote_raw(state: &AppState, agent: &Agent, path: &str) -> Result<Response, AppError> {
+    if path.split('/').any(|part| {
+        matches!(part, "" | "." | "..")
+            || part.eq_ignore_ascii_case(".git")
+            || part.contains(['\\', ':', '\0'])
+    }) {
+        return Err(AppError::bad_request(
+            "expected a workspace-relative file path",
+        ));
+    }
+    let root = agent.cwd.to_string_lossy().replace('\\', "/");
+    let expected = format!("{}/{}", root.trim_end_matches('/'), path);
+    // Leave room for base64 encoding and JSON in node result requests.
+    const CHUNK: u64 = 1024 * 1024;
+    let mut bytes = Vec::new();
+    let mut total = None;
+    loop {
+        let offset = bytes.len() as u64;
+        let part = crate::api_nodes::remote_agent_files_media(
+            state,
+            agent,
+            &expected,
+            Some(offset),
+            Some(CHUNK),
+        )
+        .await?
+        .0;
+        if part.path.replace('\\', "/") != expected {
+            return Err(AppError::forbidden("unexpected remote workspace file"));
+        }
+        if part.size > MAX_RAW_FILE_BYTES {
+            return Ok(StatusCode::PAYLOAD_TOO_LARGE.into_response());
+        }
+        let invalid = || CoreError::Agent("inconsistent remote file chunk".into());
+        if part.offset != offset
+            || *total.get_or_insert(part.size) != part.size
+            || part.data.len() > (CHUNK as usize).div_ceil(3) * 4
+        {
+            return Err(invalid().into());
+        }
+        let chunk = STANDARD.decode(part.data).map_err(|_| invalid())?;
+        let end = offset + chunk.len() as u64;
+        if chunk.len() as u64 > CHUNK
+            || end > part.size
+            || part.eof != (end == part.size)
+            || (!part.eof && chunk.is_empty())
+        {
+            return Err(invalid().into());
+        }
+        bytes.extend_from_slice(&chunk);
+        if part.eof {
+            return Ok(download(path, bytes));
+        }
+    }
 }
 async fn run_raw(
     State(state): State<Arc<AppState>>,
@@ -212,6 +275,10 @@ fn read_raw(root: &FsPath, path: &str) -> Result<Response, AppError> {
     if bytes.len() as u64 > MAX_RAW_FILE_BYTES {
         return Ok(StatusCode::PAYLOAD_TOO_LARGE.into_response());
     }
+    Ok(download(&rel, bytes))
+}
+
+fn download(rel: &str, bytes: Vec<u8>) -> Response {
     let name = rel.rsplit('/').next().unwrap_or("");
     let encoded: String = name
         .bytes()
@@ -223,7 +290,7 @@ fn read_raw(root: &FsPath, path: &str) -> Result<Response, AppError> {
             }
         })
         .collect();
-    Ok((
+    (
         [
             (header::CONTENT_TYPE, "application/octet-stream".to_owned()),
             (
@@ -233,5 +300,5 @@ fn read_raw(root: &FsPath, path: &str) -> Result<Response, AppError> {
         ],
         bytes,
     )
-        .into_response())
+        .into_response()
 }

@@ -961,11 +961,13 @@ async fn user_profile_accepts_raw_base64_and_data_url_avatars() {
 
 #[tokio::test]
 async fn remote_agent_files_and_node_dirs_end_to_end() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use crossagents_api_types::{
         FileContentResponse, FileKind, FileSearchResponse, FileTreeResponse, NodeDirsResponse,
         ResolvePathsRequest, ResolvePathsResponse,
     };
 
+    let preview_reads = std::sync::Arc::new(AtomicUsize::new(0));
     let home = tempfile::tempdir().unwrap();
     let work = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(work.path().join("src")).unwrap();
@@ -1015,7 +1017,10 @@ async fn remote_agent_files_and_node_dirs_end_to_end() {
         .unwrap();
     let node_token = created.token;
     let node_id = created.device.id;
-    let work_str = work.path().to_string_lossy().replace('\\', "/");
+    let work_str = dunce::canonicalize(work.path())
+        .unwrap()
+        .to_string_lossy()
+        .replace('\\', "/");
     let resp = http
         .get(format!(
             "{base}/v1/node/stream?os=macos&arch=aarch64&hostname=mac-files.local&shell=zsh&cwd={work_str}&version=0.3.9"
@@ -1028,6 +1033,7 @@ async fn remote_agent_files_and_node_dirs_end_to_end() {
         .unwrap();
 
     let node_task = {
+        let preview_reads = preview_reads.clone();
         let http = http.clone();
         let base = base.clone();
         let token = node_token.clone();
@@ -1051,6 +1057,9 @@ async fn remote_agent_files_and_node_dirs_end_to_end() {
                         && event == "call"
                         && let Ok(call) = serde_json::from_str::<NodeRpcCall>(data.trim())
                     {
+                        if matches!(&call.op, NodeRpcOp::ReadMedia(_)) {
+                            preview_reads.fetch_add(1, Ordering::SeqCst);
+                        }
                         let reply = handle_mock_node_op(&root, call.op);
                         let _ = http
                             .post(format!("{base}/v1/node/results/{}", call.call_id))
@@ -1182,6 +1191,46 @@ async fn remote_agent_files_and_node_dirs_end_to_end() {
     assert_eq!(resolved.entries[0].path.as_deref(), Some("src/main.rs"));
     assert_eq!(resolved.entries[0].kind, Some(FileKind::File));
     assert_eq!(resolved.entries[1].path, None);
+
+    // The mock and Hub share a filesystem. Count node calls to catch a regression
+    // where resolve succeeds on the node but the Hub opens its own local path.
+    let preview = "target/showcase/示例 LOD.html";
+    std::fs::create_dir_all(work.path().join("target/showcase")).unwrap();
+    let html = format!("<html>{}</html>", "x".repeat(1024 * 1024));
+    std::fs::write(work.path().join(preview), &html).unwrap();
+    let found: ResolvePathsResponse = http
+        .post(format!("{base}/v1/agents/{}/files/resolve", agent.id))
+        .bearer_auth(&hub.token)
+        .json(&ResolvePathsRequest {
+            paths: vec![preview.into()],
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(found.entries[0].path.as_deref(), Some(preview));
+    let raw = |path: &str| {
+        let mut url = reqwest::Url::parse(&format!("{base}/v1/agents/{}/files/raw", agent.id)).unwrap();
+        url.query_pairs_mut().append_pair("path", path);
+        http.get(url).bearer_auth(&hub.token)
+    };
+    let response = raw(preview)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    assert_eq!(response.headers()["content-type"], "application/octet-stream");
+    assert!(response.bytes().await.unwrap().as_ref() == html.as_bytes());
+    assert_eq!(preview_reads.load(Ordering::SeqCst), 2);
+    for path in ["../escape.html", ".git/hidden.html", "/file.html", "C:/file.html"] {
+        assert_eq!(raw(path).send().await.unwrap().status().as_u16(), 400);
+    }
+    assert_eq!(preview_reads.load(Ordering::SeqCst), 2);
 
     // Path traversal must be refused.
     let bad_tree = http
