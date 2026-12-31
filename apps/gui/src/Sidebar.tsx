@@ -17,7 +17,7 @@ import type { DevHub } from "./bridge";
 import { buildTag, compareBuilds } from "./lib/build";
 import { useUpdateState } from "./lib/updates";
 import { Avatar, BrandMark, Icon, ModelMark, VendorMark, ago, displayName, isAgent, relationText, sessionHref, sessionLabel } from "./components";
-import { useConnectionStatus, onHubEvent, useHubData } from "./hub";
+import { useConnectionStatus, onHubEvent, sessions, useHubData } from "./hub";
 import { ChatAvatar } from "./ChatAvatar";
 import { useChatProfile } from "./lib/chatProfile";
 import { vendorLabel } from "./lib/models";
@@ -114,6 +114,27 @@ const DONE_FLASH = 1800;
 const REFUSED: CSSProperties = { opacity: 0.5, cursor: "default" };
 /** A pointer passing through the list shows no card. */
 const PEEK_DELAY = 350;
+const PRELOAD_DELAY = 150;
+// Warm only the link itself. Passing over rows or hovering pin/archive shouldn't read a chat.
+function sessionIntent(id: string) {
+  return {
+    onPointerEnter(e: React.PointerEvent<HTMLAnchorElement>) {
+      if (e.pointerType !== "mouse" || e.buttons) return;
+      const link = e.currentTarget;
+      const timer = setTimeout(() => {
+        link.removeEventListener("pointerleave", cancel);
+        if (link.isConnected && link.matches(":hover") && !document.hidden && link.hash === sessionHref(id)) {
+          sessions.prefetch(id);
+        }
+      }, PRELOAD_DELAY);
+      const cancel = () => clearTimeout(timer);
+      link.addEventListener("pointerleave", cancel, { once: true });
+    },
+    onPointerDown(e: React.PointerEvent<HTMLAnchorElement>) {
+      if (e.button === 0 || e.button === 1) sessions.prefetch(id);
+    },
+  };
+}
 const CRAWL_DELAY = 200;
 const CRAWL_PX_PER_MS = 0.04;
 /** Clipped by less than this, moving reads as jitter, not as showing more. */
@@ -178,7 +199,7 @@ export function SidebarRail({ route, onExpand }: { route: string[]; onExpand: ()
           const dotClass = err ? "danger" : waiting ? "warn" : running ? "live" : "";
           const hint = `${sessionLabel(agent)} · ${err ? "出错" : waiting ? "等你处理" : running ? "运行中" : "有新回复"}`;
           return (
-            <a key={agent.id} className={`rail-btn ${active ? "active" : ""}`} href={sessionHref(agent)} title={hint} aria-label={hint}>
+            <a key={agent.id} className={`rail-btn ${active ? "active" : ""}`} href={sessionHref(agent)} {...sessionIntent(agent.id)} title={hint} aria-label={hint}>
               <Avatar agent={agent} size={22} />
               <span className={`rail-dot ${dotClass}`} aria-hidden="true" />
             </a>
@@ -1510,7 +1531,7 @@ function Archived({ agents, isSession }: { agents: Agent[]; isSession: (a: Agent
               e.dataTransfer.setData("text/plain", a.name);
             }}
           >
-            <a className="row-link" href={sessionHref(a)} title={`${labelOf(a)} · ${displayName(a)}（可拖入输入框引用）`}>
+            <a className="row-link" href={sessionHref(a)} {...sessionIntent(a.id)} title={`${labelOf(a)} · ${displayName(a)}（可拖入输入框引用）`}>
               <span className="row-lead">
                 <Avatar agent={a} size={16} />
               </span>
@@ -1683,6 +1704,7 @@ function Row({
       <a
         className="row-link"
         href={href}
+        {...(beside && sessionIntent(beside))}
         title={peek ? undefined : title}
         aria-label={peek ? title : undefined}
         onClick={(e) => beside && (e.ctrlKey || e.metaKey) && openAside(e)}

@@ -159,10 +159,11 @@ type Numbered = { turn: TranscriptTurn; n: number };
 
 /** One turn's diff at a time; the picker lists the turns that changed files. */
 function ChangesPane({ agent, target }: { agent: string; target: Target | null }) {
-  const { transcript, error, earlier, preview } = useSession(agent);
+  const { transcript, error, earlier, preview } = useSession(agent, HISTORY_PAGE);
   // Preserve the picker's usual 50 turns without delaying the first remote chat page.
   const filling = !error && transcript?.has_more && transcript.turns.length < HISTORY_PAGE;
-  useEffect(() => { if (filling && !preview) earlier(); }, [filling, preview, earlier]);
+  // A smaller scrollback request may already be in flight when the pane opens.
+  useEffect(() => { if (filling && !preview) earlier(); }, [filling, preview, earlier, transcript?.turns.length]);
   const [picked, setPicked] = useState<string>();
   const numbered: Numbered[] = (transcript?.turns ?? []).filter((t) => !!t.started_at).map((turn, i) => ({ turn, n: i + 1 }));
   const changed = numbered.filter((x) => x.turn.diff);

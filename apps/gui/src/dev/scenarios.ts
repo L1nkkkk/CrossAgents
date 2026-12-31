@@ -724,7 +724,7 @@ export const SCENARIOS: Scenario[] = [
     ] };
   } },
   { key: "tool-image-paths", label: "工具参数图片路径", hint: "加载、拒绝与去重", build: () => toolImagePathsSession() },
-  { key: "diagram", label: "回复里的图与嵌套代码块", hint: "```mermaid 画成图，悬停出现「源码」；```` 里套 ```text 仍是一个代码块", build: () => diagramSession() },
+  { key: "diagram", label: "回复里的图与嵌套代码块", hint: "命令记录、Mermaid 图表、HTML 静态预览和嵌套代码块", build: () => diagramSession() },
   { key: "tool-images", label: "工具结果图片", hint: "图片结果与混合文字", build: () => toolImagesSession() },
   { key: "continuation-options", label: "持续推进设置", hint: "新建 Work 的持续推进开关及次数、间隔", build: () => {
     localStorage.setItem("crossagents.mode", JSON.stringify("run"));

@@ -12,7 +12,7 @@
 
 import type { TranscriptItem } from "@bindings/TranscriptItem";
 import { tailLines } from "./diff.ts";
-import { toolFailed } from "./toolcall.ts";
+import { reportedCommand, toolFailed } from "./toolcall.ts";
 
 export type Step =
   | Extract<TranscriptItem, { type: "tool_call" }>
@@ -285,7 +285,7 @@ export function stepLine(step: Extract<TranscriptItem, { type: "tool_call" }>, c
   const title = relativeTo(step.title, cwd);
   switch (category(step)) {
     case "command":
-      return `$ ${title}`;
+      return `$ ${reportedCommand(step) ?? title}`;
     case "edit":
       return `✎ ${title.replace(/^(Edit|Write) /, "")}`;
     default:

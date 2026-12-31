@@ -1,0 +1,52 @@
+.mermaid-diagram:has(> svg.flowchart) {
+  --graph-paper: #f8faff;
+  --graph-point: #dbe1ef;
+  --graph-fill: #e4f7f3;
+  --graph-border: #73b9ae;
+  --graph-text: #105c55;
+  background-color: var(--graph-paper);
+  background-image: radial-gradient(var(--graph-point) .8px, transparent .9px);
+  background-size: 18px 18px;
+  background-position: center;
+}
+.mermaid-diagram .node[data-tone=first] {
+  --graph-fill: #e2edff;
+  --graph-border: #83a7e4;
+  --graph-text: #1a4e95;
+}
+.mermaid-diagram .node[data-tone=last] {
+  --graph-fill: #f0ebff;
+  --graph-border: #b39ae3;
+  --graph-text: #613e98;
+}
+:root[data-theme=dark] .mermaid-diagram:has(> svg.flowchart) {
+  --graph-paper: #191c23;
+  --graph-point: #30353f;
+  --graph-fill: #153433;
+  --graph-border: #397f78;
+  --graph-text: #adede0;
+}
+:root[data-theme=dark] .mermaid-diagram .node[data-tone=first] {
+  --graph-fill: #1e3250;
+  --graph-border: #466ea9;
+  --graph-text: #c1dcff;
+}
+:root[data-theme=dark] .mermaid-diagram .node[data-tone=last] {
+  --graph-fill: #302849;
+  --graph-border: #72599e;
+  --graph-text: #dfcaff;
+}
+.mermaid-diagram .node[data-tone=second] {
+  --graph-fill: #ffefd5;
+  --graph-border: #e2ab5d;
+  --graph-text: #83490b;
+}
+:root[data-theme=dark] .mermaid-diagram .node[data-tone=second] {
+  --graph-fill: #422f1b;
+  --graph-border: #b38241;
+  --graph-text: #ffda9d;
+}
+.mermaid-diagram .node[data-tone] .nodeLabel p {
+  color: var(--graph-text);
+  line-height: 1.5;
+}

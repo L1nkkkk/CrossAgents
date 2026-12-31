@@ -181,6 +181,7 @@ export function liveRun(kind: "stream" | "quiet"): { state: MockState; script: S
 export function crashedSession(): { state: MockState; script: Step[]; route: string } {
   const solo = soloSession();
   const id = solo.state.agents[0].id;
+  solo.state.agents.push(agent({ name: "iris", plugin: "codex", role: "worker", status: "idle", cwd: NOTES_REPO }));
   const message = "claude crashed (exit code 3)\nstderr: Error: connect ECONNRESET 127.0.0.1:7890";
   return {
     ...solo,
@@ -406,7 +407,7 @@ export function toolImagePathsSession(): { state: MockState; script: Step[]; rou
     tool("ViewImage /tmp/allowed.png", "read", "completed", { arguments: JSON.stringify({ image_path: "/tmp/allowed.png" }) }),
     tool("ViewImage /outside/denied.png", "read", "completed", { arguments: JSON.stringify({ path: "/outside/denied.png" }) }),
     tool("ViewImage /tmp/same.png", "read", "completed", { arguments: JSON.stringify({ image_path: "/tmp/same.png" }), result: `data:image/png;base64,${png}` }),
-    say("已查看图片。"),
+    say("已查看 [页面截图](/tmp/allowed.png)。"),
   ] });
   scene.state.transcripts.set(nova.id, transcript(nova, [t], 1000));
   return { ...scene, script: [
@@ -493,9 +494,20 @@ export function diagramSession(): { state: MockState; script: Step[]; route: str
     "    A2 --> B1",
     '    B2 --> C["Shading"]',
     "```",
-  
+    "",
+    "下面是压缩结果卡片的 HTML 预览。",
+    "",
+    "```html",
+    "<style>body{background:#101925;color:#d9eaff;font:16px system-ui;padding:24px}b{color:#6ee7b7}progress{width:100%;accent-color:#6ee7b7}</style>",
+    "<h2>离线压缩</h2><b>12 / 16 通道</b><p><progress max='16' value='12'></progress></p>",
+    "```",
   ].join("\n");
-  const t1 = turn({ input: "画一下 NTC 的整条链路，再给我提示词模板。", minutesAgo: 3, took: 1, items: [say(diagram)] });
+  const t1 = turn({ input: "画一下 NTC 的整条链路，再给我提示词模板。", minutesAgo: 3, took: 1, items: [
+    tool("Read README.md", "read"),
+    tool("Shell", "execute", "completed", { command: "git status --short", cwd: NOTES_REPO, exit_code: 0, duration_ms: 56 }),
+    tool("Shell", "execute", "completed", { arguments: JSON.stringify({ cmd: "npm test" }), exit_code: 0, duration_ms: 1640 }),
+    say(diagram),
+  ] });
   state.transcripts.set(nova.id, transcript(nova, [t1], 9_000));
   return { state, script: [], route: `#/s/${nova.name}` };
 }

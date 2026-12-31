@@ -30,7 +30,81 @@ function harness() {
   return { cache, reads, current: (key = "a") => cache.snapshot(key)?.transcript };
 }
 
-test("remote preview paints first, then one full page reconciles concurrent output across both subscribers", async (t) => {
+test("only one remote candidate is warmed; subscribing reuses the read and preserves live output", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const first = deferredPage();
+  const reads: string[] = [];
+  const cache = new SessionCache(
+    async (key, limit) => { reads.push("full:" + key + limit); return page(key); },
+    async (key, limit) => { reads.push("slim:" + key + limit); return first.promise; },
+  );
+  cache.prefetch("a");
+  cache.connect("local");
+  cache.prefetch("a");
+  assert.deepEqual(reads, []);
+  cache.connect("remote");
+  cache.prefetch("a");
+  cache.prefetch("a");
+  cache.prefetch("b");
+  cache.push(output("a", 11));
+  first.resolve(page("a"));
+  await tick();
+  t.mock.timers.tick(1000);
+  assert.deepEqual(reads, ["slim:a4"]);
+  cache.subscribe("a", noop);
+  assert.deepEqual(cache.snapshot("a")?.transcript?.turns[0].items, [{ type: "output", stream: "text", text: "11" }]);
+  cache.prefetch("a");
+  t.mock.timers.tick(500);
+  await tick();
+  assert.deepEqual(reads, ["slim:a4", "full:a4"]);
+  t.mock.timers.tick(11000);
+  assert.ok(cache.snapshot("a")?.transcript);
+});
+
+test("unused previews expire without evicting recent chats or triggering full reads on failures", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let full = 0;
+  const cache = new SessionCache(
+    async (key) => { full++; return page(key); },
+    async (key) => {
+      if (key === "failed") throw Error("unavailable");
+      return page(key);
+    },
+  );
+  cache.connect("remote");
+  for (const key of ["a", "b", "c", "d"]) {
+    const close = cache.subscribe(key, noop);
+    await tick();
+    close();
+  }
+  for (const key of ["failed", "e", "f"]) {
+    cache.prefetch(key);
+    await tick();
+  }
+  assert.equal(cache.snapshot("failed"), undefined);
+  assert.equal(cache.snapshot("e"), undefined);
+  assert.ok(cache.snapshot("f")?.preview);
+  t.mock.timers.tick(11000);
+  assert.equal(cache.snapshot("f"), undefined);
+  assert.equal(full, 0);
+  assert.ok(cache.snapshot("a")?.transcript);
+});
+
+test("an in-flight prefetch is reused on click and discarded when the hub changes", async () => {
+  const pending = deferredPage();
+  let calls = 0;
+  const cache = new SessionCache(async key => page(key), async () => { calls++; return pending.promise; });
+  cache.connect("remote");
+  cache.prefetch("a");
+  cache.subscribe("a", noop);
+  assert.equal(calls, 1);
+  cache.connect();
+  pending.resolve(page("a"));
+  await tick();
+  assert.equal(cache.snapshot("a"), undefined);
+});
+
+test("remote preview paints first, then four full turns reconcile concurrent output across both subscribers", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const full = deferredPage();
   const limits: number[] = [];
@@ -48,14 +122,14 @@ test("remote preview paints first, then one full page reconciles concurrent outp
   assert.equal(cache.snapshot("a")?.transcript?.conversation_cost_usd, undefined);
   assert.equal(cache.snapshot("a")?.transcript?.turns.length, 4);
   t.mock.timers.tick(500);
-  assert.deepEqual(limits, [4, 12]);
+  assert.deepEqual(limits, [4, 4]);
   cache.push(output("a", 12));
-  full.resolve({ ...page("a", 9, 20), conversation_cost_usd: 4 });
+  full.resolve({ ...page("a", 17, 20), conversation_cost_usd: 4 });
   await tick();
   const current = cache.snapshot("a")!;
   assert.equal(current.preview, false);
   assert.equal(current.transcript?.conversation_cost_usd, 4);
-  assert.equal(current.transcript?.turns.length, 12);
+  assert.equal(current.transcript?.turns.length, 4);
   assert.deepEqual(current.transcript?.turns.at(-1)?.items, [{ type: "output", stream: "text", text: "1112" }]);
 });
 
@@ -64,7 +138,7 @@ test("switching away cancels deferred details, coming back reuses the preview an
   const pending = deferredPage();
   const reads: number[] = [];
   const cache = new SessionCache(
-    async (key, limit) => { reads.push(limit); return limit === 12 ? pending.promise : page(key); },
+    async (key, limit) => { reads.push(limit); return limit === 4 ? pending.promise : page(key); },
     async (key, limit) => { reads.push(limit); return page(key, 2, 5); },
   );
   cache.connect("remote");
@@ -79,8 +153,40 @@ test("switching away cancels deferred details, coming back reuses the preview an
   cache.connect("local");
   pending.resolve(page("a", 1, 12));
   await tick();
-  assert.deepEqual(reads, [4, 12, 50]);
+  assert.deepEqual(reads, [4, 4, 50]);
   assert.equal(cache.snapshot("a")?.transcript?.turns.length, 1);
+});
+
+test("upward scroll expands to 12 then 50, while the changes picker can request 50 immediately", async () => {
+  const reads: [string, number, string | undefined][] = [];
+  const cache = new SessionCache(async (key, limit, before) => {
+    reads.push([key, limit, before]);
+    const end = before ? Number(before) - 1 : 60;
+    const result = page(key, end - limit + 1, end);
+    // Only the newest page ends with a running turn.
+    if (before) result.turns.at(-1)!.completed_at = "done";
+    return result;
+  }, async key => page(key, 57, 60));
+  cache.connect("remote");
+  const close = cache.subscribe("a", noop);
+  await tick();
+  cache.earlier("a");
+  await tick();
+  assert.equal(cache.snapshot("a")?.transcript?.turns.length, 12);
+  cache.earlier("a");
+  await tick();
+  assert.equal(cache.snapshot("a")?.transcript?.turns.length, 50);
+  close();
+  assert.equal(cache.snapshot("a")?.transcript?.turns.length, 12);
+  cache.subscribe("b", noop);
+  await tick();
+  cache.earlier("b", 50);
+  await tick();
+  assert.equal(cache.snapshot("b")?.transcript?.turns.length, 50);
+  assert.deepEqual(reads, [
+    ["a", 4, undefined], ["a", 8, "57"], ["a", 38, "49"],
+    ["b", 4, undefined], ["b", 46, "57"],
+  ]);
 });
 
 test("preview errors fall back to the normal page; failed details keep the preview readable and retryable", async () => {

@@ -75,7 +75,6 @@ export function outcomeOf(steps: Step[]): StepOutcome {
   let commands = 0;
   let reads = 0;
   let searches = 0;
-  let images = 0;
   let failed = 0;
   let calls = 0;
 
@@ -84,6 +83,20 @@ export function outcomeOf(steps: Step[]): StepOutcome {
     calls += 1;
     if (toolFailed(step)) failed += 1;
     const kind = kindOf(step);
+    // Screenshots can also come from read/execute calls. Skip ordinary text and
+    // large command logs without image markers on this frequently rendered path.
+    const result = step.detail?.result;
+    const args = step.detail?.arguments;
+    if (result && /image\//i.test(result)) {
+      for (const src of extractToolImages(result).images) {
+        if (!artifacts.images.includes(src)) artifacts.images.push(src);
+      }
+    }
+    if (args && step.status === "completed" && !toolFailed(step) && /\.(?:png|jpe?g|gif|webp|bmp|ico|avif)/i.test(args)) {
+      for (const path of extractToolImagePaths(args)) {
+        if (!artifacts.imagePaths.includes(path)) artifacts.imagePaths.push(path);
+      }
+    }
     if (kind === "command") {
       const text = step.detail?.command ?? step.title;
       if (isTestCommand(text)) {
@@ -110,19 +123,14 @@ export function outcomeOf(steps: Step[]): StepOutcome {
       searches += 1;
       continue;
     }
-    // Anything else may have made a picture (an MCP tool, a screenshot).
-    const fromResult = step.detail?.result ? extractToolImages(step.detail.result).images : [];
-    const fromArgs = step.detail?.arguments ? extractToolImagePaths(step.detail.arguments) : [];
-    artifacts.images.push(...fromResult);
-    for (const path of fromArgs) if (!artifacts.imagePaths.includes(path)) artifacts.imagePaths.push(path);
-    images += fromResult.length + fromArgs.length;
   }
 
+  const images = artifacts.images.length + artifacts.imagePaths.length;
   const parts: string[] = [];
   if (artifacts.files.length) parts.push(`改了 ${artifacts.files.length} 个文件`);
   if (tests === 1) parts.push(testsFailed ? "跑了测试：✕ 失败" : "跑了测试：通过");
   else if (tests > 1) parts.push(`跑了 ${tests} 个测试命令：${testsFailed ? "有失败" : "都通过"}`);
-  if (images) parts.push(`出了 ${images} 张图`);
+  if (images) parts.push(`含 ${images} 张图`);
   if (commands) parts.push(`跑了 ${commands} 个命令`);
   if (reads) parts.push(`读了 ${reads} 个文件`);
   if (searches) parts.push(`搜了 ${searches} 次`);

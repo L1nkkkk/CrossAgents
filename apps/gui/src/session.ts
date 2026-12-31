@@ -15,12 +15,12 @@ export type { Transcript, TranscriptItem, TranscriptTurn };
 
 export type SessionState = { transcript?: Transcript; error?: string; reload: () => void; earlier: () => void; loadingEarlier?: boolean; preview?: boolean };
 
-export function useSession(key: string): SessionState {
+export function useSession(key: string, historyGoal?: number): SessionState {
   const subscribe = useCallback((notify: () => void) => sessions.subscribe(key, notify), [key]);
   const { transcript, error, loadingEarlier, preview } = useSyncExternalStore(subscribe, () => sessions.snapshot(key)) ?? {};
   const status = useConnectionStatus();
   const reload = useCallback(() => sessions.reload(key), [key]);
-  const earlier = useCallback(() => sessions.earlier(key), [key]);
+  const earlier = useCallback(() => sessions.earlier(key, historyGoal), [key, historyGoal]);
 
   // The one delivery state every "busy" in the app reads (docs/tasks/DELIVERY-AUDIT.md §1, §8
   // P1-4): the hub answers it from the inbox that admits messages.

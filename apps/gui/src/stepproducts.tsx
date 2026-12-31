@@ -2,18 +2,16 @@
 // made and the files it changed, as thumbnails and paths under the one line that names it, so a
 // product is seen without opening every step. The naming itself is lib/stepOutcome.ts.
 
-import { useContext, useEffect, useMemo, useState } from "react";
+import { useContext, useEffect, useState } from "react";
 import { AgentImageContext, ImageThumb, loadAgentImage, type ImageLoad } from "./components";
-import { outcomeOf } from "./lib/stepOutcome";
-import type { Step } from "./lib/workGroups";
+import type { StepArtifacts } from "./lib/stepOutcome";
 import "./stepproducts.css";
 
 /** Files named under the line; the rest are a count. */
 const SHOWN_FILES = 4;
 
-export function StepProducts({ steps }: { steps: Step[] }) {
+export function StepProducts({ artifacts, imagesOnly = false }: { artifacts: StepArtifacts; imagesOnly?: boolean }) {
   const agent = useContext(AgentImageContext);
-  const { artifacts } = useMemo(() => outcomeOf(steps), [steps]);
   const paths = artifacts.imagePaths;
   // One effect run per set of paths: the arrays are rebuilt on every render.
   const key = paths.join("\u0000");
@@ -37,8 +35,8 @@ export function StepProducts({ steps }: { steps: Step[] }) {
   const thumbs = [
     ...artifacts.images.map((src, i) => ({ src, alt: `这一轮的图 ${i + 1}` })),
     ...paths.flatMap((path) => (loaded[path]?.src ? [{ src: loaded[path].src!, alt: path }] : [])),
-  ];
-  if (!thumbs.length && !artifacts.files.length) return null;
+  ].filter((thumb, i, all) => all.findIndex(other => other.src === thumb.src) === i);
+  if (!thumbs.length && !paths.length && (imagesOnly || !artifacts.files.length)) return null;
   return (
     <div className="step-products">
       {thumbs.length > 0 && (
@@ -48,7 +46,9 @@ export function StepProducts({ steps }: { steps: Step[] }) {
           ))}
         </div>
       )}
-      {artifacts.files.length > 0 && (
+      {paths.map((path) => !loaded[path] ? <span key={path} className="tool-image-loading">正在加载图片 · {path}</span> :
+        loaded[path].error ? <span key={path} className="tool-image-error">{path} · {loaded[path].error}</span> : null)}
+      {!imagesOnly && artifacts.files.length > 0 && (
         <div className="sp-files">
           {artifacts.files.slice(0, SHOWN_FILES).map((path) => (
             <span key={path} className="sp-file" title={path}>

@@ -24,10 +24,11 @@
 
 .sp-shots .thumb img {
   display: block;
-  height: 54px;
+  max-height: 128px;
   width: auto;
-  max-width: 160px;
-  object-fit: cover;
+  max-width: min(240px, 100%);
+  object-fit: contain;
+  cursor: zoom-in;
 }
 
 .sp-shots .thumb:hover {

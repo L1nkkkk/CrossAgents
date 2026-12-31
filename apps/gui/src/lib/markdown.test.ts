@@ -64,6 +64,12 @@ test("a longer fence holds a shorter one, and an info string does not close it",
   assert.deepEqual(parseBlocks("  ```\n  x\n    y\n  ```"), [{ t: "code", lang: "", text: "x\n  y" }]);
 });
 
+test("only complete fences may start rich previews during streaming", () => {
+  const html = "```html\n<h1>OK</h1>";
+  assert.deepEqual(parseBlocks(html), [{ t: "code", lang: "html", text: "<h1>OK</h1>", incomplete: true }]);
+  assert.deepEqual(parseBlocks(html + "\n```"), [{ t: "code", lang: "html", text: "<h1>OK</h1>" }]);
+});
+
 test("headings, fences, quotes, rules and tables", () => {
   const blocks = parseBlocks("## 结论\n\n```rust\nfn main() {}\n```\n\n> 引用\n\n---\n\n| 模型 | 价格 |\n|:--|--:|\n| Haiku | 低 |");
   assert.deepEqual(blocks.map((b) => b.t), ["h", "code", "quote", "hr", "table"]);

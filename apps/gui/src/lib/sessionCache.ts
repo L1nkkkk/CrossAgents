@@ -4,8 +4,9 @@ import { TranscriptSync } from "../../../shared/transcriptSync.ts";
 import { applyEvent } from "./sessionEvents.ts";
 
 export const HISTORY_PAGE = 50;
-const REMOTE_FIRST_PAGE = 12;
+export const REMOTE_FIRST_PAGE = 12;
 const PREVIEW_TURNS = 4;
+const PREFETCH_TTL_MS = 10_000;
 const DETAIL_DELAY_MS = 350;
 const RECENT_SESSIONS = 4;
 const REVALIDATE_MS = 30_000;
@@ -17,7 +18,7 @@ type Entry = {
   snapshot: Snapshot;
   readAt: number;
   loading?: "latest" | "earlier";
-  wantEarlier?: boolean;
+  wantEarlier?: number;
   refresh?: boolean;
   preview?: boolean;
   timer?: ReturnType<typeof setTimeout>;
@@ -35,6 +36,8 @@ export class SessionCache {
   private entries = new Map<string, Entry>();
   private listeners = new Map<string, Set<() => void>>();
   private recent = new Set<string>();
+  // One speculative slot, separate from the chats the person actually opened.
+  private candidate?: string;
 
   constructor(read: ReadPage, readPreview?: ReadPage) {
     this.read = read;
@@ -47,6 +50,7 @@ export class SessionCache {
     this.firstPage = mode === "remote" ? REMOTE_FIRST_PAGE : mode === "local" ? HISTORY_PAGE : 0;
     this.entries.clear();
     this.recent.clear();
+    this.candidate = undefined;
     for (const [key, listeners] of this.listeners) {
       if (mode) this.reload(key);
       listeners.forEach((notify) => notify());
@@ -57,12 +61,29 @@ export class SessionCache {
     return this.entries.get(key)?.snapshot;
   }
 
+  /** Sidebar intent only. No subscription, read receipt, full page or persistent storage. */
+  prefetch(id: string) {
+    if (this.firstPage !== REMOTE_FIRST_PAGE || !this.readPreview || this.entries.has(id)) return;
+    if (this.candidate) {
+      if (this.entries.get(this.candidate)?.loading) return;
+      this.drop(this.candidate);
+    }
+    const entry = emptyEntry();
+    this.entries.set(id, entry);
+    this.candidate = id;
+    void this.load(id, entry);
+  }
+
   subscribe(key: string, notify: () => void) {
     const listeners = this.listeners.get(key) ?? new Set();
     this.listeners.set(key, listeners);
     listeners.add(notify);
     this.recent.delete(key);
     const entry = this.entries.get(key);
+    if (this.candidate === key) {
+      this.candidate = undefined;
+      clearTimeout(entry?.timer);
+    }
     const stale = !entry || entry.snapshot.error || Date.now() - entry.readAt >= REVALIDATE_MS;
     if (listeners.size === 1 && !entry?.loading) {
       if (entry?.preview && !entry.snapshot.error) this.scheduleDetails(key, entry);
@@ -75,6 +96,7 @@ export class SessionCache {
       const current = this.entries.get(key);
       if (!current) return;
       clearTimeout(current.timer);
+      current.wantEarlier = undefined;
       this.recent.add(key);
       this.trim(key, current);
       if (this.recent.size > RECENT_SESSIONS) this.drop(this.recent.values().next().value!);
@@ -82,6 +104,7 @@ export class SessionCache {
   }
 
   private drop(key: string) {
+    if (this.candidate === key) this.candidate = undefined;
     clearTimeout(this.entries.get(key)?.timer);
     this.entries.delete(key);
     this.recent.delete(key);
@@ -89,10 +112,10 @@ export class SessionCache {
 
   // Names can be reassigned. Keep only stable ids and discard failed reads.
   private trim(key: string, entry: Entry) {
-    if (!this.recent.has(key)) return;
+    if (!this.recent.has(key) && this.candidate !== key) return;
     const t = entry.sync.current;
     if (entry.snapshot.error || (t && t.agent.id !== key)) return this.drop(key);
-    if (!t || t.turns.length <= HISTORY_PAGE) return;
+    if (!t || t.turns.length <= this.firstPage) return;
     // A long scrollback can be many megabytes. Retain just the first page on return,
     // unless it would detach a running turn from its queued inputs.
     const start = t.turns.length - this.firstPage;
@@ -130,7 +153,7 @@ export class SessionCache {
       }
       const next = sync.push(event);
       if (sync.takeRefresh()) {
-        if (this.recent.has(key)) this.drop(key);
+        if (!this.listeners.has(key)) this.drop(key);
         else this.reload(key);
       } else if (next) this.publish(key, entry, entry.snapshot.error);
     }
@@ -147,15 +170,16 @@ export class SessionCache {
     else void this.load(key, entry);
   }
 
-  earlier(key: string) {
+  earlier(key: string, goal = REMOTE_FIRST_PAGE) {
     const entry = this.entries.get(key);
     const t = entry?.sync.current;
     if (!entry || !t?.has_more || !t.turns.length || !this.listeners.has(key)) return;
-    // The full page already extends the preview. Never paginate against its temporary cursor.
+    // Finish the preview before paginating so the cursor includes any newly arrived turns.
     if (entry.preview) {
+      entry.wantEarlier = goal;
       if (!entry.loading) this.reload(key);
-    } else if (entry.loading === "latest") entry.wantEarlier = true;
-    else if (!entry.loading) void this.load(key, entry, t.turns[0].message_id);
+    } else if (entry.loading === "latest") entry.wantEarlier = goal;
+    else if (!entry.loading) void this.load(key, entry, { before: t.turns[0].message_id, goal });
   }
 
   // Don't start a multi-megabyte transfer for every chat passed through while switching.
@@ -167,7 +191,8 @@ export class SessionCache {
     }, DETAIL_DELAY_MS);
   }
 
-  private async load(key: string, entry: Entry, before?: string, skipPreview = false): Promise<void> {
+  private async load(key: string, entry: Entry, options: { before?: string; skipPreview?: boolean; goal?: number } = {}): Promise<void> {
+    const { before, skipPreview, goal = REMOTE_FIRST_PAGE } = options;
     clearTimeout(entry.timer);
     const { sync } = entry;
     const preview = !skipPreview && !sync.current && !before && this.firstPage === REMOTE_FIRST_PAGE
@@ -175,8 +200,13 @@ export class SessionCache {
     entry.loading = before ? "earlier" : "latest";
     const token = sync.begin();
     const count = sync.current?.turns.length ?? 0;
-    const olderLimit = count < HISTORY_PAGE ? HISTORY_PAGE - count : HISTORY_PAGE;
-    const limit = before ? olderLimit : Math.max(this.firstPage, count);
+    // Only hydrate the visible preview. Scrollback expands to 12, then 50, then by 50.
+    // Changes can request the entire first 50 directly for its turn picker.
+    const remote = this.firstPage === REMOTE_FIRST_PAGE;
+    const target = remote && count < REMOTE_FIRST_PAGE ? goal : HISTORY_PAGE;
+    const olderLimit = count < target ? target - count : HISTORY_PAGE;
+    const latestLimit = remote && this.readPreview && !skipPreview ? PREVIEW_TURNS : this.firstPage;
+    const limit = before ? olderLimit : Math.max(latestLimit, count);
     if (before || entry.preview) this.publish(key, entry);
     let error: string | undefined;
     try {
@@ -208,22 +238,30 @@ export class SessionCache {
       if (preview && this.listeners.has(key)) {
         // A hub that rejects the preview can still serve the normal transcript.
         entry.refresh = false;
-        return this.load(key, entry, undefined, true);
+        return this.load(key, entry, { skipPreview: true });
       }
       error = err instanceof Error ? err.message : String(err);
     }
     entry.loading = undefined;
     this.publish(key, entry, error);
     if (this.entries.get(key) !== entry) return;
+    if (this.candidate === key) {
+      if (sync.takeRefresh() || !sync.current) return this.drop(key);
+      entry.timer = setTimeout(() => {
+        if (this.candidate === key && this.entries.get(key) === entry) this.drop(key);
+      }, PREFETCH_TTL_MS);
+      return;
+    }
     if (sync.takeRefresh() || entry.refresh) {
       entry.refresh = false;
       if (this.recent.has(key)) this.drop(key);
       else this.reload(key);
     } else if (preview && !error) {
       this.scheduleDetails(key, entry);
-    } else if (entry.wantEarlier) {
-      entry.wantEarlier = false;
-      this.earlier(key);
+    } else if (entry.wantEarlier && !error) {
+      const next = entry.wantEarlier;
+      entry.wantEarlier = undefined;
+      this.earlier(key, next);
     }
   }
 }

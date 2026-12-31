@@ -27,7 +27,7 @@ export type ListItem = { text: string; children: Block[] };
 export type Block =
   | { t: "p"; text: string }
   | { t: "h"; level: number; text: string }
-  | { t: "code"; lang: string; text: string }
+  | { t: "code"; lang: string; text: string; incomplete?: true }
   | { t: "list"; ordered: boolean; start: number; items: ListItem[] }
   | { t: "quote"; blocks: Block[] }
   | { t: "hr" }
@@ -79,8 +79,8 @@ export function parseBlocks(text: string): Block[] {
       const body: string[] = [];
       i++;
       while (i < lines.length && !closesFence(lines[i], marker)) body.push(lines[i++].replace(strip, ""));
+      blocks.push({ t: "code", lang: info.split(/\s+/)[0], text: body.join("\n"), ...(i === lines.length ? { incomplete: true } : {}) });
       i++;
-      blocks.push({ t: "code", lang: info.split(/\s+/)[0], text: body.join("\n") });
       continue;
     }
     if (!line.trim()) {

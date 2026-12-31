@@ -17,7 +17,7 @@ import { TurnFiles } from "../attach";
 import { HandoffLine } from "../handoff";
 import { dismiss as dismissMessage, retry as retryMessage, useOutbox, type Outgoing } from "../outbox";
 import { ACTIVE_RUN, useRunsLedBy } from "../App";
-import { AgentImageContext, Avatar, ErrorBox, FileScopeProvider, Icon, loadAgentImage, type ImageLoad, OneLine, StatusChip, Vendor, agentTitle, agentTone, beyondFirstLine, displayName, firstLine, firstSentence, RelationChip, relationKind, sessionLabel, time, useFileScope, vendorName } from "../components";
+import { AgentImageContext, Avatar, CopyButton, ErrorBox, FileScopeProvider, Icon, loadAgentImage, type ImageLoad, OneLine, StatusChip, Vendor, agentTitle, agentTone, beyondFirstLine, displayName, firstLine, firstSentence, RelationChip, relationKind, sessionLabel, time, useFileScope, vendorName } from "../components";
 import { Image as ImageIcon } from "lucide-react";
 import { extractToolImagePaths, extractToolImages } from "../lib/toolimages";
 import { ToolImages } from "../toolimages";
@@ -26,8 +26,10 @@ import { outcomeOf } from "../lib/stepOutcome";
 import { ChangeStat, DiffView } from "../diffview";
 import { parseDiff, tailLines, type DiffFile } from "../lib/diff";
 import { errorHint } from "../lib/errors";
+import { Incident } from "./Incident";
+import { IncidentWatch } from "./IncidentWatch";
 import { isModerationError } from "../lib/moderation";
-import { fields, plainText, toolChanges, toolError, toolFailed, toolShowsStat } from "../lib/toolcall";
+import { fields, plainText, reportedCommand, toolChanges, toolError, toolFailed, toolShowsStat } from "../lib/toolcall";
 import { effortLabel, prettyModel } from "../lib/models";
 import { useChatProfile } from "../lib/chatProfile";
 import { clock, range } from "../lib/time";
@@ -35,7 +37,7 @@ import { InfoRail, RAIL_ROOM, SIDE_ROOM, useRail } from "../rail";
 import { ScrollThumb } from "../scrollthumb";
 import { TurnMap, type MapEntry } from "../turnmap";
 import { focusSession, isTermTab, openTool, toggleTools, useLayout } from "../panes";
-import { useToolCards } from "../extensions/defaults";
+import { useExtensions, useToolCards } from "../extensions/defaults";
 import { cardFor } from "../extensions/toolcards";
 import { ToolCardView } from "../extensions/ui";
 import { shownTab } from "../lib/docks";
@@ -49,7 +51,7 @@ import { LiveExtras, type LiveTurn } from "../liveTurn";
 import { Ellipsis } from "lucide-react";
 import { PeerMessage, StateWord, useArmed } from "../parts";
 import { useSession, type TranscriptItem, type TranscriptTurn } from "../session";
-import { HISTORY_PAGE } from "../lib/sessionCache";
+import { HISTORY_PAGE, REMOTE_FIRST_PAGE } from "../lib/sessionCache";
 import { reasonText } from "../lib/delivery";
 import { dismissNotice, useNotices } from "../notices";
 import { QuestionList, pending } from "../questions";
@@ -157,6 +159,7 @@ export function SessionView({
 }) {
   const { transcript, error, reload, earlier, loadingEarlier, preview } = useSession(name);
   const { tree, agents, questions } = useSessionSources();
+  const diagnostics = useExtensions().pages.has("diagnostics/overview");
   const [draft, setDraft] = useState("");
   const [councilOpen, setCouncilOpen] = useState(false);
   const agentId = transcript?.agent.id;
@@ -283,6 +286,10 @@ export function SessionView({
   const tasks = associated.flatMap((d) => d.tasks.filter((t) => t.assignee === agent.id || t.reviewer === agent.id).map((t) => ({ run: d.run, task: t })));
   const queued = turns.filter(inNextUp);
   const poisoned = moderationTurn(turns, agent.status, transcript.error);
+  const lastTurn = turns.at(-1);
+  const turnFailure = lastTurn?.stop_reason === "error" && lastTurn.completed_at
+    ? lastTurn.items.findLast(item => item.type === "error")?.message : undefined;
+  const incident = !poisoned && (agent.status === "error" ? transcript.error || turnFailure : agent.status === "idle" && turnFailure);
   const led = ledRuns.data ?? [];
   const recruits = everyone.filter((a) => (a.config as Record<string, unknown> | null)?.spawned_by_agent === agent.id && !a.archived_at);
   // The turn running now, and (when it works a task for a run) that task's counts: both are on
@@ -320,7 +327,7 @@ export function SessionView({
     <CiteContext.Provider value={agent.archived_at ? undefined : citeText}>
     <SideSlot.Provider value={{ narrow: !rail, open: drawer, toggle: () => setDrawer((d) => !d) }}>
       <section className={`pane ${rail ? "with-rail" : ""} ${side ? "run-side" : ""}`} ref={measure} onPointerDownCapture={() => focusSession(name)} onFocusCapture={() => focusSession(name)}>
-        {header ?? <Header agent={agent} capabilities={capabilities} usage={usage} driver={transcript.driver} tasks={tasks} rail={rail} onOpenCouncil={() => setCouncilOpen(true)} onClose={onClose ?? onClosePane} />}
+        {header ?? <Header key={agent.id} agent={agent} agents={everyone} diagnostics={diagnostics} cursor={transcript.last_seq} capabilities={capabilities} usage={usage} driver={transcript.driver} tasks={tasks} rail={rail} onOpenCouncil={() => setCouncilOpen(true)} onClose={onClose ?? onClosePane} />}
         <WorkContext name={name} agent={agent} tasks={tasks} led={led} agents={everyone} execution={execution.data?.execution} />
         <ExecutionBar agent={agent} execution={execution.data?.execution} reload={execution.reload} />
         <NoticeBar agent={agent} />
@@ -329,7 +336,12 @@ export function SessionView({
           <button className="ghost small" onClick={reload} title={error}>重试</button>
         </div>}
         <LiveInfo.Provider value={live}>
-        <Conversation preview={preview && !error} earlier={transcript.has_more ? { load: earlier, loading: loadingEarlier, error } : undefined} key={agent.id} agent={agent} turns={turns.filter(inConversation)} switches={transcript.switches ?? []} handoffs={handoffsOf(ledRuns.data ?? [])} works={workDecisions(questions.data?.items ?? [], agent.id)} agents={everyone} tree={runs} top={top} rounds={rounds} focusMessageId={focusMessageId}>
+        <Conversation
+          preview={preview && !error}
+          earlier={transcript.has_more ? { load: earlier, loading: loadingEarlier, error, short: turns.length < REMOTE_FIRST_PAGE } : undefined}
+          key={agent.id} agent={agent} turns={turns.filter(inConversation)} switches={transcript.switches ?? []}
+          handoffs={handoffsOf(ledRuns.data ?? [])} works={workDecisions(questions.data?.items ?? [], agent.id)}
+          agents={everyone} tree={runs} top={top} rounds={rounds} focusMessageId={focusMessageId}>
           {outgoing.map((m) => (
             <Sending key={m.key} message={m} agent={agent} />
           ))}
@@ -367,10 +379,13 @@ export function SessionView({
           {!side && <RunStrip runs={liveRuns} agents={everyone} />}
           <BackgroundJobsBar agent={agent} />
           <QueuePanel agent={agent} queued={queued} delivery={transcript.delivery} />
-          {agent.status === "error" && transcript.error && !isModerationError(transcript.error) && (
-            <div className="error-bar" role="alert" title={transcript.error}>
-              <strong>{errorHint(transcript.error, transcript.exit)}</strong>
-              <span className="mono small">{transcript.error}</span>
+          {incident && !isModerationError(incident) && (
+            <div className="error-bar">
+              <strong role="alert">{errorHint(incident, transcript.exit)}</strong>
+              <span className="mono small" title={incident}>{incident}</span>
+              <Incident key={agent.id + ":" + lastTurn?.message_id} message={incident} exit={transcript.exit}
+                insert={agent.archived_at || draft.trim() ? undefined : setDraft} />
+              {diagnostics && <a className="small" href="#/ext/diagnostics/overview">查看故障历史与节点对照 ↗</a>}
             </div>
           )}
           {poisoned && !agent.archived_at && <SessionModeration agent={agent} turn={poisoned} />}
@@ -636,6 +651,9 @@ function ResumePanel({ agent, onClose }: { agent: Agent; onClose: () => void }) 
 
 function Header({
   agent,
+  agents,
+  diagnostics,
+  cursor,
   capabilities,
   usage,
   driver,
@@ -645,6 +663,9 @@ function Header({
   onClose,
 }: {
   agent: Agent;
+  agents: Agent[];
+  diagnostics: boolean;
+  cursor: number;
   capabilities: Capabilities | null;
   usage: TranscriptUsage | null;
   driver: string | null;
@@ -657,6 +678,7 @@ function Header({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
   const [profile, setProfile] = useState(false);
+  const [review, setReview] = useState(false);
   const [resume, setResume] = useState(false);
   const compact = useCompact(agent);
   const stop = useArmed();
@@ -759,6 +781,10 @@ function Header({
         <ToolsToggle />
         <MoreMenu
           busy={busy}
+          review={agent.archived_at ? undefined : () => {
+            if (diagnostics) window.location.hash = "#/ext/diagnostics/overview";
+            else setReview(true);
+          }}
           stopArmed={stop.armed}
           resume={resume}
           interrupt={agent.status === "running" && capabilities?.interrupt !== false ? () => run(() => api.cancelAgent(agent.id)) : undefined}
@@ -778,6 +804,7 @@ function Header({
         </div>
       )}
       {resume && <ResumePanel agent={agent} onClose={() => setResume(false)} />}
+      {!diagnostics && <IncidentWatch agent={agent} agents={agents} cursor={cursor} open={review} close={() => setReview(false)} />}
       {(error || compact.error) && (
         <div className="header-errors">
           {error && <ErrorBox error={error} />}
@@ -797,6 +824,7 @@ function Header({
  */
 function MoreMenu({
   busy,
+  review,
   stopArmed,
   resume,
   interrupt,
@@ -805,6 +833,7 @@ function MoreMenu({
   graph,
 }: {
   busy: boolean;
+  review?: () => void;
   stopArmed: boolean;
   resume: boolean;
   interrupt?: () => void;
@@ -890,6 +919,15 @@ function MoreMenu({
               <small>复制原生恢复命令，在终端里用同一个 session id 接着聊</small>
             </span>
           </button>
+          {review && (
+            <button role="menuitem" onClick={pick(review)}>
+              <Icon name="info" size={13} />
+              <span className="more-text">
+                <span>故障自动复核</span>
+                <small>指定空闲 AI，在下次会话报错时复核一次</small>
+              </span>
+            </button>
+          )}
           {graph && (
             <button role="menuitem" onClick={pick(graph)}>
               <Icon name="branch" size={13} />
@@ -1137,7 +1175,7 @@ function Conversation({
   children,
 }: {
   agent: Agent;
-  earlier?: { load: () => void; loading?: boolean; error?: string };
+  earlier?: { load: () => void; loading?: boolean; error?: string; short: boolean };
   preview?: boolean;
   turns: TranscriptTurn[];
   switches: ModelSwitch[];
@@ -1178,6 +1216,15 @@ function Conversation({
   const key = asked.map((t) => t.message_id).join(",");
   const entries = useMemo<MapEntry[]>(() => asked.map((t) => ({ id: t.message_id, text: t.input })), [key]);
   const notes = [...switches, ...handoffs, ...works, ...(rounds ?? []).map((round) => ({ ...round, round_id: round.id }))];
+
+  // Restore the rest of the initial history on upward navigation, including a
+  // wheel gesture in a short conversation that has no scrollbar yet.
+  function expandRecent() {
+    if (!earlier?.short || earlier.error || (earlier.loading && !preview) || first || requestedBefore.current) return;
+    requestedBefore.current = turns[0]?.message_id;
+    stick.current = false;
+    earlier.load();
+  }
 
   function loadEarlier() {
     const el = ref.current;
@@ -1244,9 +1291,13 @@ function Conversation({
       <div
         className="convo"
         ref={ref}
+        onWheel={(e) => {
+          if (e.deltaY < 0 && e.currentTarget.scrollTop < 180) expandRecent();
+        }}
         onScroll={(e) => {
           const el = e.currentTarget;
           stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 60;
+          if (!stick.current && el.scrollTop < 180) expandRecent();
           if (!stick.current && el.scrollTop < 24) loadEarlier();
         }}
       >
@@ -1256,7 +1307,7 @@ function Conversation({
           {!first && earlier && (
             <button type="button" className="ghost small conversation-earlier" disabled={earlier.loading} title={earlier.error}
               onClick={() => { requestedBefore.current = turns[0]?.message_id; stick.current = false; earlier.load(); }}>
-              {preview ? "正在补齐历史与工具详情…" : earlier.loading ? "正在加载更早的消息…" : earlier.error ? "加载失败，点击重试" : "加载更早的消息"}
+              {preview ? "正在补齐会话详情…" : earlier.loading ? "正在加载更早的消息…" : earlier.error ? "加载失败，点击重试" : "加载更早的消息"}
             </button>
           )}
           {first > 0 && (
@@ -1556,6 +1607,7 @@ function Steps({ steps, closed, live }: { steps: Step[]; closed: boolean; live?:
   const [all, setAll] = useState(false);
   const cwd = useContext(CwdContext);
   const compressed = useMemo(() => compressSteps(steps, cwd), [steps, cwd]);
+  const outcome = useMemo(() => outcomeOf(steps), [steps]);
   const hiddenEntries = expanded ? (all || compressed.length <= OPEN_STEPS ? 0 : compressed.length - OPEN_STEPS) : compressed.length;
   const hiddenSteps = useMemo(
     () =>
@@ -1582,9 +1634,10 @@ function Steps({ steps, closed, live }: { steps: Step[]; closed: boolean; live?:
             ▸
           </span>
           <span className={bad.length ? "fail" : "pass"}>{bad.length ? "✕" : "✓"}</span>
-          {outcomeOf(steps).title}
+          {outcome.title}
         </button>
-        <StepProducts steps={steps} />
+        <CommandHistory steps={steps} />
+        <StepProducts artifacts={outcome.artifacts} />
         {bad.map((s, i) => (
           <StepRow key={i} step={s} />
         ))}
@@ -1598,7 +1651,7 @@ function Steps({ steps, closed, live }: { steps: Step[]; closed: boolean; live?:
           <span className="disclosure" aria-hidden="true">
             ▾
           </span>
-          {outcomeOf(steps).title}
+          {outcome.title}
         </button>
       )}
       {hiddenSteps > 0 && (
@@ -1613,6 +1666,7 @@ function Steps({ steps, closed, live }: { steps: Step[]; closed: boolean; live?:
           <StepRow key={`s-${hiddenEntries + i}`} step={entry.step} />
         ),
       )}
+      <StepProducts artifacts={outcome.artifacts} imagesOnly />
     </div>
   );
 }
@@ -1683,6 +1737,47 @@ function StepRow({ step }: { step: Step }) {
 
 type ToolCall = Extract<TranscriptItem, { type: "tool_call" }>;
 
+/** Keep the latest actual command visible even after the surrounding steps fold. */
+function CommandHistory({ steps }: { steps: Step[] }) {
+  const [open, setOpen] = useState(false);
+  const commands = steps.flatMap(step => {
+    if (step.type !== "tool_call") return [];
+    const command = reportedCommand(step);
+    return command ? [{ step, command }] : [];
+  });
+  const last = commands.at(-1);
+  if (!last) return null;
+  return (
+    <div className="command-history">
+      <button type="button" className="command-summary" aria-expanded={open} onClick={() => setOpen(!open)} title={last.command}>
+        <span>终端 · {commands.length} 条</span>
+        {!open && <span className="mono">$ {last.command}</span>}
+        <span>{open ? "收起 ▾" : "查看 ▸"}</span>
+      </button>
+      {open && commands.map(({ step, command }) => (
+        <div key={step.tool_call_id} className="command-entry">
+          <CommandSource step={step} command={command} />
+          {step.detail?.cwd && <div className="muted tiny mono">{step.detail.cwd}</div>}
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function CommandSource({ step, command }: { step: ToolCall; command: string }) {
+  const d = step.detail;
+  const bad = toolFailed(step) || (d?.exit_code != null && d.exit_code !== 0);
+  const state = step.status === "pending" ? "等待执行" : step.status === "in_progress" ? "执行中" : bad ? "失败" : "已完成";
+  return <>
+    <div className="command-meta">
+      <span className={bad ? "fail" : ""}>{state}{d?.exit_code != null && ` · 退出码 ${d.exit_code}`}</span>
+      {d?.duration_ms != null && <span>{took(d.duration_ms)}</span>}
+      <CopyButton text={command} label="复制" title="复制命令" />
+    </div>
+    <pre className="cmd">{command}</pre>
+  </>;
+}
+
 /** Output lines shown under a running command. */
 const LIVE_LINES = 4;
 /** Output lines shown when a step is opened. */
@@ -1695,6 +1790,7 @@ const CwdContext = createContext<string | undefined>(undefined);
 function ToolStep({ step }: { step: ToolCall }) {
   const [open, setOpen] = useState(false);
   const d = step.detail;
+  const command = reportedCommand(step);
   const running = step.status === "in_progress" || step.status === "pending";
   // Failed, or refused with its reason in the detail: either way nothing was changed.
   const bad = toolFailed(step);
@@ -1726,9 +1822,10 @@ function ToolStep({ step }: { step: ToolCall }) {
   const more = !!(d || step.output);
   return (
     <div className="tool-step">
-      <button className="tool" onClick={() => more && setOpen(!open)} aria-expanded={more ? open : undefined} disabled={!more} title={step.title}>
+      <button className="tool" onClick={() => more && setOpen(!open)} aria-expanded={more ? open : undefined} disabled={!more} title={command ?? step.title}>
         <span className={`dot ${tone}`} />
-        <span className="title">{stepLine(step, cwd)}</span>
+        {command && running && <span className="command-live">{step.status === "pending" ? "等待执行" : "执行中"}</span>}
+        <span className="title">{command ? "$ " + command : stepLine(step, cwd)}</span>
         {hasImages && <span className="tool-image-indicator" aria-label="含图片"><ImageIcon size={14} /></span>}
         {code != null && code !== 0 ? <span className="chip danger tiny">退出 {code}</span> : null}
         {d?.duration_ms != null && <span className="muted tiny">{took(d.duration_ms)}</span>}
@@ -1746,6 +1843,7 @@ function ToolStep({ step }: { step: ToolCall }) {
 }
 
 function ToolDetailView({ step, changes }: { step: ToolCall; changes: DiffFile[] }) {
+  const command = reportedCommand(step);
   const d = step.detail;
   const agent = useContext(AgentImageContext);
   const paths = useMemo(() => extractToolImagePaths(d?.arguments ?? ""), [d?.arguments]);
@@ -1771,7 +1869,7 @@ function ToolDetailView({ step, changes }: { step: ToolCall; changes: DiffFile[]
   const result = extracted?.text ? tailLines(extracted.text, OPEN_LINES).text : undefined;
   return (
     <div className="tool-detail">
-      {d?.command && <pre className="cmd">$ {d.command}</pre>}
+      {command && <CommandSource step={step} command={command} />}
       {d?.cwd && <div className="muted tiny mono">{d.cwd}</div>}
       {error && <div className="item-error">{error}</div>}
       {shown && (
@@ -1780,7 +1878,7 @@ function ToolDetailView({ step, changes }: { step: ToolCall; changes: DiffFile[]
           <pre className="out">{shown.text || "（没有输出）"}</pre>
         </>
       )}
-      {d?.exit_code != null && (
+      {!command && d?.exit_code != null && (
         <div className={`tiny ${d.exit_code === 0 ? "muted" : "fail"}`}>
           退出码 {d.exit_code}
           {d.duration_ms != null ? ` · ${took(d.duration_ms)}` : ""}

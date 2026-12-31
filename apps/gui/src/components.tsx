@@ -2,6 +2,9 @@ import { writeClipboard } from "./lib/clipboard";
 import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import { useAvatarImage } from "./avatarImages";
 import { MermaidBlock } from "./mermaid";
+import { ReplyCode, PreviewDialog } from "./ReplyCode";
+import { mediaKindOfPath } from "./lib/attachments";
+import { currentConnectionScope } from "./lib/connectionScope";
 import { modelFamily } from "./lib/modelFamily";
 import { MODEL_ICONS, vendorIcon, type BrandIcon } from "./modelIcons";
 import {
@@ -202,12 +205,24 @@ export const sessionHref = (agent: Agent | string) => `#/s/${encodeURIComponent(
 
 /**
  * Agent prose: fenced code blocks become `<pre>`, inline backticks `<code>`, blank lines
- * split paragraphs. Deliberately small; no HTML is ever interpreted. `doc`: a Markdown file
+ * split paragraphs. Raw HTML stays text. Only fenced HTML in assistant replies gets
+ * a sandboxed preview. `doc`: a Markdown file
  * rather than a reply, so it keeps its heading levels and its lines wrap freely.
  */
-export function Prose({ text, doc = false, headingIds }: { text: string; doc?: boolean; headingIds?: string[] }) {
+export function Prose({ text, doc = false, headingIds, reply = false }: { text: string; doc?: boolean; headingIds?: string[]; reply?: boolean }) {
   const headings = { n: 0 };
-  return <div className={doc ? "prose prose-doc" : "prose"}>{renderBlocks(parseBlocks(text), doc, headingIds, headings)}</div>;
+  return <ReplyContext.Provider value={reply}>
+    <div className={doc ? "prose prose-doc" : "prose"}>{renderBlocks(parseBlocks(text), doc, headingIds, headings)}</div>
+  </ReplyContext.Provider>;
+}
+
+const ReplyContext = createContext(false);
+
+function FencedCode({ block }: { block: Extract<Block, { t: "code" }> }) {
+  const { lang, text, incomplete } = block;
+  if (useContext(ReplyContext)) return <ReplyCode lang={lang} text={text} incomplete={incomplete}
+    copy={<CopyButton text={text} label="复制" title="复制代码" />} />;
+  return lang.toLowerCase() === "mermaid" ? <MermaidBlock text={text} /> : <pre>{text}</pre>;
 }
 
 /**
@@ -365,7 +380,7 @@ function renderBlocks(blocks: Block[], doc = false, headingIds?: string[], headi
         );
       }
       case "code":
-        return b.lang.toLowerCase() === "mermaid" ? <MermaidBlock key={i} text={b.text} /> : <pre key={i}>{b.text}</pre>;
+        return <FencedCode key={i} block={b} />;
       case "list": {
         const items = b.items.map((item, j) => (
           <li key={j}>
@@ -417,13 +432,15 @@ function renderBlocks(blocks: Block[], doc = false, headingIds?: string[], headi
 }
 
 function renderInline(spans: Inline[], insideLink = false): ReactNode[] {
-  return spans.map((s, i) => {
+  const pictures = new Set<string>();
+  const nodes: ReactNode[] = spans.map((s, i) => {
     switch (s.t) {
       case "text":
         return s.text;
       case "code":
         return insideLink ? <code key={i}>{s.text}</code> : <InlineCode key={i} text={s.text} />;
       case "file":
+        if (!insideLink && !s.line && mediaKindOfPath(s.path) === "image") pictures.add(s.path);
         return (
           <FileLink key={i} path={s.path} line={s.line}>
             {renderInline(s.children, true)}
@@ -442,50 +459,81 @@ function renderInline(spans: Inline[], insideLink = false): ReactNode[] {
           </a>
         );
       case "image":
-        return <ProseImage key={i} alt={s.alt} src={s.src} path={s.path} />;
+        return <ProseImage key={s.path ? i + s.path : i} alt={s.alt} src={s.src} path={s.path} />;
       case "media":
         return <ProseMedia key={i} kind={s.kind} alt={s.alt} path={s.path} />;
       case "br":
         return <br key={i} />;
     }
   });
+  // Leave the link in its sentence, including trailing punctuation. The image
+  // goes underneath, once per path, even if that link was mentioned twice.
+  if (pictures.size) nodes.push(<LinkedPictures key="images" paths={[...pictures]} />);
+  return nodes;
+}
+
+function LinkedPictures({ paths }: { paths: string[] }) {
+  const reply = useContext(ReplyContext);
+  const agent = useContext(AgentImageContext);
+  if (!reply || !agent) return null;
+  return <span className="reply-picture">{paths.map(path => <ProseImage key={path} path={path} alt={path} />)}</span>;
 }
 
 /** The agent whose conversation is on screen: local images are asked of the hub on its behalf. */
 export const AgentImageContext = createContext<string | undefined>(undefined);
 
 export type ImageLoad = { src?: string; error?: string };
-const agentImages = new Map<string, Promise<ImageLoad>>();
+// Keep concurrent viewers on one request, without retaining every screenshot
+// for the lifetime of the window. Large responses stay only in mounted views.
+const agentImages = new Map<string, { promise: Promise<ImageLoad>; expires: number; size: number }>();
+const IMAGE_CACHE_LIMIT = 12 * 1024 * 1024;
 
 /** An image an agent named by path, as a `data:` URL. A failure is not kept: the file may come later. */
 export function loadAgentImage(agent: string, path: string): Promise<ImageLoad> {
-  const key = JSON.stringify([agent, path]);
-  let pending = agentImages.get(key);
-  if (!pending) {
-    pending = api.agentImage(agent, path).then(
-      (image) => ({ src: `data:${image.mime};base64,${image.data}` }),
-      (err: unknown) => {
-        agentImages.delete(key);
-        return { error: errorText(err) };
-      },
-    );
-    agentImages.set(key, pending);
-  }
-  return pending;
+  const key = JSON.stringify([currentConnectionScope(), agent, path]);
+  const cached = agentImages.get(key);
+  if (cached && cached.expires > Date.now()) return cached.promise;
+  const promise = api.agentImage(agent, path).then(
+    (image) => {
+      const src = `data:${image.mime};base64,${image.data}`;
+      const entry = agentImages.get(key)!;
+      entry.size = src.length;
+      entry.expires = Date.now() + 30_000;
+      let total = 0;
+      for (const value of agentImages.values()) total += value.size;
+      for (const [id, value] of agentImages) {
+        if (total <= IMAGE_CACHE_LIMIT && agentImages.size <= 32) break;
+        if (!value.size) continue;
+        total -= value.size;
+        agentImages.delete(id);
+      }
+      return { src };
+    },
+    (err: unknown) => {
+      agentImages.delete(key);
+      return { error: errorText(err) };
+    },
+  );
+  agentImages.set(key, { promise, expires: Infinity, size: 0 });
+  return promise;
 }
 
 /** A thumbnail that opens full size. */
 export function ImageThumb({ src, alt, title }: { src: string; alt: string; title?: string }) {
   const [open, setOpen] = useState(false);
+  const [failed, setFailed] = useState<string>();
+  if (failed === src) return <span className="tool-image-error">图片无法显示 · {alt || "格式不受支持"}</span>;
   return (
     <>
-      <button className="thumb" onClick={() => setOpen(true)} title={title ?? alt}>
-        <img src={src} alt={alt} />
+      <button type="button" className="thumb" onClick={() => setOpen(true)} title={title ?? alt} aria-label={`放大图片 ${alt}`}>
+        <img src={src} alt={alt} loading="lazy" decoding="async" onError={() => setFailed(src)} />
       </button>
       {open && (
-        <div className="lightbox" onClick={() => setOpen(false)} role="dialog" aria-label={alt}>
-          <img src={src} alt={alt} />
-        </div>
+        <PreviewDialog title={alt || "查看图片"} close={() => setOpen(false)}>
+          <button type="button" className="reply-full-image" onClick={() => setOpen(false)} title="关闭图片 (Esc)">
+            <img src={src} alt={alt} />
+          </button>
+        </PreviewDialog>
       )}
     </>
   );

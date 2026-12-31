@@ -15,6 +15,16 @@ import type { ToolStatus } from "@bindings/ToolStatus";
 /** What drawing a call needs of it: a transcript item's tool call. */
 export type Call = { status: ToolStatus; detail?: ToolDetail };
 
+/** Only use actual reported commands. A tool's human-readable title isn't shell input. */
+export function reportedCommand(call: { kind: string | null; detail?: ToolDetail }): string | undefined {
+  if (call.detail?.command?.trim()) return call.detail.command;
+  if (call.kind !== "execute" || !call.detail?.arguments) return;
+  const args = fields(call.detail.arguments);
+  for (const value of [args.command, args.cmd, args.script]) {
+    if (typeof value === "string" && value.trim()) return value;
+  }
+}
+
 /** A tool result as words: the text inside an MCP `content` wrapper (Codex reports it as is), or the result itself. */
 export function plainText(text?: string): string | undefined {
   try {

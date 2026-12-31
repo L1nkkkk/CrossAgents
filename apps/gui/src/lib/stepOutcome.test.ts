@@ -52,10 +52,21 @@ test("a failed edit claims no file, and the failure is on the line", () => {
 test("an image a step produced comes with its data URL", () => {
   const result = JSON.stringify({ image: "data:image/png;base64,iVBORw0KGgo=" });
   const outcome = outcomeOf([call("other", "screenshot", { result })]);
-  assert.equal(outcome.title, "出了 1 张图 · 1 步");
+  assert.equal(outcome.title, "含 1 张图 · 1 步");
   assert.deepEqual(outcome.artifacts.images, ["data:image/png;base64,iVBORw0KGgo="]);
 });
 
 test("reasoning alone keeps the old wording", () => {
   assert.equal(outcomeOf([thought("先看看登录流程")]).title, "推理 1 段");
+});
+
+test("read and execute results share one thumbnail for repeated screenshots", () => {
+  const src = "data:image/png;base64,YWJj";
+  const result = JSON.stringify([{ type: "image", mimeType: "image/png", data: "YWJj" }]);
+  const { artifacts } = outcomeOf([
+    call("read", "view", { result }),
+    call("execute", "screenshot", { result: src }),
+    call("read", "view", { arguments: JSON.stringify({ image_path: "a.png" }) }),
+  ]);
+  assert.deepEqual(artifacts, { images: [src], imagePaths: ["a.png"], files: [] });
 });

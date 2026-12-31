@@ -88,6 +88,26 @@ async function runUiRegression(page, url) {
   await page.navigate(`${url}/?scenario=diagram`);
   await sleep(2000);
   await until("!!document.querySelector('.convo-inner')");
+  if (!baseline) {
+    await until("!!document.querySelector('.reply-code .mermaid-diagram svg') && !!document.querySelector('.reply-html')");
+    const checked = await js(`(async () => {
+      const frame = document.querySelector('.reply-html');
+      const { previewDocument } = await import('/src/HtmlPreview.tsx');
+      const safe = previewDocument('<style>p{color:red}</style><p>OK</p><meta http-equiv="refresh"><iframe></iframe><script>test</script><a href="x">go</a><img src="x" onload="test()">');
+      return frame.getAttribute('sandbox') === '' && frame.srcdoc.includes('<progress')
+        && safe.includes("default-src 'none'") && safe.includes('<p>OK</p>') && safe.includes('color:red')
+        && !/(<iframe|<script|onload=|href=|src=|refresh)/i.test(safe);
+    })()`);
+    if (!checked) throw new Error("HTML preview isolation failed");
+    await js("document.querySelector('.reply-code[aria-label=HTML] .reply-switch button:last-child').click()");
+    await until("document.querySelector('.reply-code[aria-label=HTML] pre')?.textContent.includes('<progress')");
+    await js("document.querySelector('.reply-code[aria-label=Mermaid] [aria-label=放大查看]').click()");
+    await until("!!document.querySelector('.reply-dialog .mermaid-diagram svg')");
+    await js("document.querySelector('.reply-dialog [aria-label=退出放大]').click()");
+    await js("document.querySelector('.command-summary').click()");
+    await until("Array.from(document.querySelectorAll('.command-history pre.cmd'), n => n.textContent).join('|') === 'git status --short|npm test'");
+    console.log("Reply previews, source, enlarged diagram and command history passed");
+  }
   await js(`(() => {
     document.getElementById('mock-panel')?.remove();
     const host=document.querySelector('.convo-inner');
@@ -196,6 +216,13 @@ async function runUiRegression(page, url) {
     await until("!!document.querySelector('.convo-inner') && !!document.querySelector('.main textarea') && !!document.querySelector('.sidebar .member-top')");
     const checkRight = async () => {
       await until("!!document.querySelector('.wb-aux')");
+      // The CSS toggle can appear one frame before Stage's ResizeObserver switches
+      // to overlay mode. Opening it during that transition immediately closes it.
+      await until(`(() => {
+        const toggle = document.querySelector('.wb-aux-toggle');
+        return toggle && (!toggle.offsetWidth || toggle.getAttribute('aria-expanded') === 'true' || !document.querySelector('.wb-aux .wb-right'));
+      })()`);
+      await js("new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))))");
       await js(`(() => {
         const toggle = document.querySelector('.wb-aux-toggle');
         if (toggle.offsetWidth && toggle.getAttribute('aria-expanded') === 'false') toggle.click();
@@ -245,11 +272,12 @@ async function runUiRegression(page, url) {
       const { agents } = JSON.parse((await original("GET", "/v1/agents")).body);
       const [first, second] = agents.filter(a => !a.archived_at);
       const gate = new Promise(resolve => { window.releaseDetails = resolve; });
-      const log = window.splitReads = { preview: 0, full: 0, lists: 0 };
+      const log = window.splitReads = { preview: 0, full: 0, lists: 0, limits: [] };
       bridge.request = async (...args) => {
         const path = args[1];
         if (path === '/v1/agents' || path === '/v1/runs') log.lists++;
         if (path.includes('/transcript?')) {
+          log.limits.push(new URL(path, location.href).searchParams.get("limit"));
           if (path.includes('slim=true')) log.preview++;
           else { log.full++; await gate; }
         }
@@ -262,9 +290,65 @@ async function runUiRegression(page, url) {
     await until("window.splitReads.full >= 2 && document.querySelectorAll('.split-session .convo-inner').length === 2");
     const split = await js("window.splitReads");
     assert(split.preview === 2 && split.full === 2 && split.lists === 0, "one preview per pane, no duplicate window lists");
+    assert(split.limits.every(limit => limit === "4"), "neither pane loads older turns before scrolling");
     await js("window.releaseDetails()");
     await until("!document.querySelector('.split-session .convo-inner [role=status]')");
     console.log("Remote split rendered both previews before details, without repeating agent or run lists");
+    await page.navigate(`${url}/?scenario=tool-images`);
+    await until("!!document.querySelector('.steps-summary[aria-expanded=false]') && document.querySelectorAll('.sp-shots .thumb').length === 1");
+    await js("document.querySelector('.steps-summary').click()");
+    await until("!!document.querySelector('.steps-summary[aria-expanded=true]') && document.querySelectorAll('.sp-shots .thumb').length === 1");
+    await js("document.querySelector('.sp-shots .thumb').click()");
+    await until("document.querySelector('.reply-dialog img')?.naturalWidth > 0");
+    await js("document.querySelector('.reply-full-image').click()");
+    await until("!document.querySelector('.reply-dialog')");
+    await page.navigate(`${url}/?scenario=tool-image-paths`);
+    await until("document.querySelector('.reply-picture img')?.naturalWidth > 0 && !!document.querySelector('.agent-text .file-link') && !!document.querySelector('.step-products .tool-image-error')");
+    console.log("Deduplicated tool image and full-size preview passed");
+    await page.navigate(`${url}/?scenario=crash`);
+    await until("!!document.querySelector('.topbar .more-toggle')");
+    await js(`(async () => {
+      const bridge = window.crossagents;
+      const original = bridge.request.bind(bridge);
+      const { agents } = JSON.parse((await original("GET", "/v1/agents")).body);
+      window.sourceId = agents.find(a => a.name === "Nova").id;
+      window.reviewerId = agents.find(a => a.name === "iris").id;
+      window.requestsToReview = [];
+      bridge.request = async (...args) => {
+        if (args[0] === 'POST' && args[1].endsWith('/messages')) {
+          window.requestsToReview.push(args);
+          return {status:200,body:"{}"};
+        }
+        return original(...args);
+      };
+      document.querySelector('.topbar .more-toggle').click();
+    })()`);
+    await until("!!document.querySelector('.more-menu')");
+    await js("Array.from(document.querySelectorAll('.more-menu button')).find(b=>b.innerText.includes('故障自动复核')).click()");
+    await until("document.querySelector('.incident-watch select')?.options.length === 2");
+    await js(`(() => {
+      const select = document.querySelector('.incident-watch select');
+      select.value = window.reviewerId;
+      select.dispatchEvent(new Event('change',{bubbles:true}));
+    })()`);
+    await until("!!document.querySelector('.incident-watch .primary:enabled')");
+    await js("document.querySelector('.incident-watch .primary').click()");
+    await until("!!document.querySelector('.review-notice')");
+    await js(`(() => {
+      const emit = (id) => window.crossagents.emit({type:"agent.error",data:{id,message:"ECONNRESET 127.0.0.1:7890 PRIVATE_LOG"}});
+      emit(window.reviewerId);
+      if (window.requestsToReview.length) throw Error("unrelated incident sent");
+      emit(window.sourceId);
+      emit(window.sourceId);
+      window.crossagents.emit({type:"agent.status_changed",data:{id:window.sourceId,from:"running",to:"error"}});
+    })()`);
+    await until("!!document.querySelector('.review-notice a') && !!document.querySelector('.incident-summary')");
+    assert(await js(`window.requestsToReview.length === 1 && window.requestsToReview[0][1].includes(window.reviewerId)
+      && !/127\\.0|7890|PRIVATE_LOG/.test(window.requestsToReview[0][2])`), "one redacted review for the selected agent");
+    await js("document.querySelector('.incident-summary').click()");
+    await until("!!document.querySelector('.incident textarea')");
+    assert(await js(`!/(PRIVATE_LOG|7890)/.test(document.querySelector('.incident textarea').value)`), "draft excludes logs");
+    console.log("Single opt-in incident review and private log exclusion passed");
   }
   if (!baseline) {
     // A previously paired desktop can switch routes without redeeming another code.

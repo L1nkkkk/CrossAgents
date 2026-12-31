@@ -118,7 +118,7 @@ export function AgentText({ text }: { text: string }) {
 
   return (
     <div className="agent-text" ref={boxRef} onMouseUp={onMouseUp}>
-      <Prose text={text} />
+      <Prose text={text} reply />
       <div className="copy-row">
         {cite && (
           <button

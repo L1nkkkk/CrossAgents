@@ -1,6 +1,14 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { fields, plainText, toolChanges, toolError, toolFailed, toolShowsStat, type Call } from "./toolcall.ts";
+import { fields, plainText, reportedCommand, toolChanges, toolError, toolFailed, toolShowsStat, type Call } from "./toolcall.ts";
+
+test("reported commands prefer actual command text and never infer shell input from unrelated arguments", () => {
+  const detail = { changes: [], arguments: JSON.stringify({ cmd: "git status\ngit diff" }) };
+  assert.equal(reportedCommand({ kind: "execute", detail }), "git status\ngit diff");
+  assert.equal(reportedCommand({ kind: null, detail: { ...detail, command: "pwd" } }), "pwd");
+  assert.equal(reportedCommand({ kind: "other", detail }), undefined);
+  assert.equal(reportedCommand({ kind: "execute" }), undefined);
+});
 
 const diff = "diff --git a/README.md b/README.md\n--- a/README.md\n+++ b/README.md\n@@ -12,1 +12,2 @@\n-## Quick start\n+## 快速开始\n+\n";
 const change = { path: "README.md", kind: "update", diff };
