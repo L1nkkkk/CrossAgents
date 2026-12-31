@@ -47,7 +47,10 @@ let transport: ConnectionStatus = "connecting";
 let checks = 0;
 let connectionEpoch = 0;
 let mode: "local" | "remote" = "local";
-export const sessions = new SessionCache((key, limit, before) => api.transcript(key, limit, false, before));
+export const sessions = new SessionCache(
+  (key, limit, before) => api.transcript(key, limit, false, before),
+  (key, limit) => api.transcript(key, limit, true),
+);
 onHubEvent((event) => sessions.push(event));
 
 function setStatus(next: ConnectionStatus) {

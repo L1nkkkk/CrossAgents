@@ -5,11 +5,13 @@ import { applyEvent } from "./sessionEvents.ts";
 
 export const HISTORY_PAGE = 50;
 const REMOTE_FIRST_PAGE = 12;
+const PREVIEW_TURNS = 4;
+const DETAIL_DELAY_MS = 350;
 const RECENT_SESSIONS = 4;
 const REVALIDATE_MS = 30_000;
 
 type ReadPage = (key: string, limit: number, before?: string) => Promise<Transcript>;
-type Snapshot = { transcript?: Transcript; error?: string; loadingEarlier?: boolean };
+type Snapshot = { transcript?: Transcript; error?: string; loadingEarlier?: boolean; preview?: boolean };
 type Entry = {
   sync: TranscriptSync<Transcript, HubEvent>;
   snapshot: Snapshot;
@@ -17,26 +19,31 @@ type Entry = {
   loading?: "latest" | "earlier";
   wantEarlier?: boolean;
   refresh?: boolean;
+  preview?: boolean;
+  timer?: ReturnType<typeof setTimeout>;
 };
 
 function emptyEntry(): Entry {
   return { sync: new TranscriptSync(applyEvent), snapshot: {}, readAt: 0 };
 }
 
-/** A single live journal and REST request per conversation, shared by the chat and Changes. */
+/** One live journal and at most one in-flight read per conversation, shared by chat and Changes. */
 export class SessionCache {
   private read: ReadPage;
+  private readPreview?: ReadPage;
   private firstPage = 0;
   private entries = new Map<string, Entry>();
   private listeners = new Map<string, Set<() => void>>();
   private recent = new Set<string>();
 
-  constructor(read: ReadPage) {
+  constructor(read: ReadPage, readPreview?: ReadPage) {
     this.read = read;
+    this.readPreview = readPreview;
   }
 
   /** Only a version-checked connection may read. Replacing entries fences off late responses. */
   connect(mode?: "local" | "remote") {
+    for (const entry of this.entries.values()) clearTimeout(entry.timer);
     this.firstPage = mode === "remote" ? REMOTE_FIRST_PAGE : mode === "local" ? HISTORY_PAGE : 0;
     this.entries.clear();
     this.recent.clear();
@@ -57,8 +64,9 @@ export class SessionCache {
     this.recent.delete(key);
     const entry = this.entries.get(key);
     const stale = !entry || entry.snapshot.error || Date.now() - entry.readAt >= REVALIDATE_MS;
-    if (listeners.size === 1 && !entry?.loading && stale) {
-      this.reload(key);
+    if (listeners.size === 1 && !entry?.loading) {
+      if (entry?.preview && !entry.snapshot.error) this.scheduleDetails(key, entry);
+      else if (stale) this.reload(key);
     }
     return () => {
       listeners.delete(notify);
@@ -66,6 +74,7 @@ export class SessionCache {
       this.listeners.delete(key);
       const current = this.entries.get(key);
       if (!current) return;
+      clearTimeout(current.timer);
       this.recent.add(key);
       this.trim(key, current);
       if (this.recent.size > RECENT_SESSIONS) this.drop(this.recent.values().next().value!);
@@ -73,6 +82,7 @@ export class SessionCache {
   }
 
   private drop(key: string) {
+    clearTimeout(this.entries.get(key)?.timer);
     this.entries.delete(key);
     this.recent.delete(key);
   }
@@ -90,11 +100,16 @@ export class SessionCache {
     const transcript = entry.sync.patch((value) => value.turns.length <= this.firstPage ? value : {
       ...value, turns: value.turns.slice(-this.firstPage), has_more: true,
     });
-    entry.snapshot = { transcript };
+    entry.snapshot = { ...entry.snapshot, transcript };
   }
 
   private publish(key: string, entry: Entry, error?: string) {
-    entry.snapshot = { transcript: entry.sync.current, error, loadingEarlier: entry.loading === "earlier" };
+    entry.snapshot = {
+      transcript: entry.sync.current,
+      error,
+      loadingEarlier: entry.loading === "earlier" || (!!entry.preview && entry.loading === "latest"),
+      preview: entry.preview,
+    };
     this.trim(key, entry);
     this.listeners.get(key)?.forEach((notify) => notify());
   }
@@ -107,6 +122,7 @@ export class SessionCache {
       const { sync } = entry;
       if (sync.current && id !== sync.current.agent.id) continue;
       if (event.type === "agent.removed" && (sync.current || key === id)) {
+        clearTimeout(entry.timer);
         const removed = emptyEntry();
         this.entries.set(key, removed);
         this.publish(key, removed, "agent not found");
@@ -135,21 +151,36 @@ export class SessionCache {
     const entry = this.entries.get(key);
     const t = entry?.sync.current;
     if (!entry || !t?.has_more || !t.turns.length || !this.listeners.has(key)) return;
-    if (entry.loading === "latest") entry.wantEarlier = true;
+    // The full page already extends the preview. Never paginate against its temporary cursor.
+    if (entry.preview) {
+      if (!entry.loading) this.reload(key);
+    } else if (entry.loading === "latest") entry.wantEarlier = true;
     else if (!entry.loading) void this.load(key, entry, t.turns[0].message_id);
   }
 
-  private async load(key: string, entry: Entry, before?: string) {
+  // Don't start a multi-megabyte transfer for every chat passed through while switching.
+  private scheduleDetails(key: string, entry: Entry) {
+    clearTimeout(entry.timer);
+    if (!this.listeners.has(key)) return;
+    entry.timer = setTimeout(() => {
+      if (this.entries.get(key) === entry && entry.preview && !entry.loading) this.reload(key);
+    }, DETAIL_DELAY_MS);
+  }
+
+  private async load(key: string, entry: Entry, before?: string, skipPreview = false): Promise<void> {
+    clearTimeout(entry.timer);
     const { sync } = entry;
+    const preview = !skipPreview && !sync.current && !before && this.firstPage === REMOTE_FIRST_PAGE
+      ? this.readPreview : undefined;
     entry.loading = before ? "earlier" : "latest";
     const token = sync.begin();
     const count = sync.current?.turns.length ?? 0;
     const olderLimit = count < HISTORY_PAGE ? HISTORY_PAGE - count : HISTORY_PAGE;
     const limit = before ? olderLimit : Math.max(this.firstPage, count);
-    if (before) this.publish(key, entry);
+    if (before || entry.preview) this.publish(key, entry);
     let error: string | undefined;
     try {
-      const page = await this.read(key, limit, before);
+      const page = preview ? await preview(key, PREVIEW_TURNS) : await this.read(key, limit, before);
       if (this.entries.get(key) !== entry) return;
       if (before) {
         // A historical page must never advance the live cursor or replace newer output.
@@ -166,12 +197,19 @@ export class SessionCache {
           };
         });
       } else {
-        sync.finish(token, page);
-        entry.readAt = Date.now();
+        // Slim responses omit tool bodies and only count the lead's own spend.
+        sync.finish(token, preview ? { ...page, conversation_cost_usd: undefined } : page);
+        entry.preview = !!preview;
+        if (!preview) entry.readAt = Date.now();
       }
     } catch (err) {
       if (this.entries.get(key) !== entry) return;
       sync.finish(token);
+      if (preview && this.listeners.has(key)) {
+        // A hub that rejects the preview can still serve the normal transcript.
+        entry.refresh = false;
+        return this.load(key, entry, undefined, true);
+      }
       error = err instanceof Error ? err.message : String(err);
     }
     entry.loading = undefined;
@@ -181,6 +219,8 @@ export class SessionCache {
       entry.refresh = false;
       if (this.recent.has(key)) this.drop(key);
       else this.reload(key);
+    } else if (preview && !error) {
+      this.scheduleDetails(key, entry);
     } else if (entry.wantEarlier) {
       entry.wantEarlier = false;
       this.earlier(key);

@@ -48,7 +48,9 @@ export function useQuota() {
   const quota = useSyncExternalStore(quotaCatalog.subscribe, quotaCatalog.snapshot);
   const connection = useConnectionStatus();
   const connected = connection === "connected";
-  const reload = useCallback(() => quotaCatalog.refresh(), []);
+  // Account edits may finish after the window was hidden. The visibility listener
+  // will refresh it on return, just like background account events.
+  const reload = useCallback(() => document.visibilityState === "visible" ? quotaCatalog.refresh() : Promise.resolve(), []);
   useEffect(() => {
     if (!connected) return;
     if (quotaWindowActive()) quotaCatalog.ensure();

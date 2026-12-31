@@ -6,6 +6,11 @@ import { SessionCache } from "./sessionCache.ts";
 
 const tick = () => new Promise((done) => setImmediate(done));
 const noop = () => {};
+function deferredPage() {
+  let resolve!: (transcript: Transcript) => void;
+  const promise = new Promise<Transcript>((done) => { resolve = done; });
+  return { promise, resolve };
+}
 const page = (id: string, first = 1, last = first): Transcript => ({
   agent: { id } as Transcript["agent"], last_seq: 10, has_more: first > 1, total_turns: last,
   driver: null, capabilities: null, delivery: { state: "idle", queued: 0 }, switches: [], usage: null,
@@ -24,6 +29,86 @@ function harness() {
   }));
   return { cache, reads, current: (key = "a") => cache.snapshot(key)?.transcript };
 }
+
+test("remote preview paints first, then one full page reconciles concurrent output across both subscribers", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const full = deferredPage();
+  const limits: number[] = [];
+  const cache = new SessionCache(
+    async (_key, limit) => { limits.push(limit); return full.promise; },
+    async (key, limit) => { limits.push(limit); return { ...page(key, 17, 20), conversation_cost_usd: 1 }; },
+  );
+  cache.connect("remote");
+  cache.subscribe("a", noop);
+  cache.subscribe("a", () => {});
+  cache.push(output("a", 11));
+  await tick();
+  assert.deepEqual(limits, [4]);
+  assert.equal(cache.snapshot("a")?.preview, true);
+  assert.equal(cache.snapshot("a")?.transcript?.conversation_cost_usd, undefined);
+  assert.equal(cache.snapshot("a")?.transcript?.turns.length, 4);
+  t.mock.timers.tick(500);
+  assert.deepEqual(limits, [4, 12]);
+  cache.push(output("a", 12));
+  full.resolve({ ...page("a", 9, 20), conversation_cost_usd: 4 });
+  await tick();
+  const current = cache.snapshot("a")!;
+  assert.equal(current.preview, false);
+  assert.equal(current.transcript?.conversation_cost_usd, 4);
+  assert.equal(current.transcript?.turns.length, 12);
+  assert.deepEqual(current.transcript?.turns.at(-1)?.items, [{ type: "output", stream: "text", text: "1112" }]);
+});
+
+test("switching away cancels deferred details, coming back reuses the preview and reconnect fences late reads", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const pending = deferredPage();
+  const reads: number[] = [];
+  const cache = new SessionCache(
+    async (key, limit) => { reads.push(limit); return limit === 12 ? pending.promise : page(key); },
+    async (key, limit) => { reads.push(limit); return page(key, 2, 5); },
+  );
+  cache.connect("remote");
+  const close = cache.subscribe("a", noop);
+  await tick();
+  close();
+  t.mock.timers.tick(1000);
+  assert.deepEqual(reads, [4]);
+  cache.subscribe("a", noop);
+  assert.equal(cache.snapshot("a")?.transcript?.turns.length, 4);
+  t.mock.timers.tick(500);
+  cache.connect("local");
+  pending.resolve(page("a", 1, 12));
+  await tick();
+  assert.deepEqual(reads, [4, 12, 50]);
+  assert.equal(cache.snapshot("a")?.transcript?.turns.length, 1);
+});
+
+test("preview errors fall back to the normal page; failed details keep the preview readable and retryable", async () => {
+  let calls = 0;
+  const cache = new SessionCache(
+    async (key) => {
+      if (++calls === 2) throw new Error("timeout");
+      return page(key, 1, 12);
+    },
+    async (key) => {
+      if (key === "a") throw new Error("preview unavailable");
+      return page(key, 9, 12);
+    },
+  );
+  cache.connect("remote");
+  cache.subscribe("a", noop);
+  cache.subscribe("b", noop);
+  await tick();
+  assert.equal(cache.snapshot("a")?.transcript?.turns.length, 12);
+  cache.earlier("b");
+  await tick();
+  assert.equal(cache.snapshot("b")?.error, "timeout");
+  assert.equal(cache.snapshot("b")?.transcript?.turns.length, 4);
+  cache.reload("b");
+  await tick();
+  assert.equal(cache.snapshot("b")?.error, undefined);
+  assert.equal(cache.snapshot("b")?.transcript?.turns.length, 12);
+});
 
 test("remote chat and Changes share one read across a rapid switch, then reuse live output", async () => {
   const { cache, reads, current } = harness();

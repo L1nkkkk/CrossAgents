@@ -7,7 +7,8 @@ import type { Run } from "@bindings/Run";
 import type { RunDetail } from "@bindings/RunDetail";
 import { api, ApiError, errorText } from "../api";
 import { HeldFiles, MiniFiles, useHeld } from "../attach";
-import { ErrorBox, Icon, Vendor, displayName, useAgents } from "../components";
+import { ErrorBox, Icon, Vendor, displayName } from "../components";
+import { useSessionSources } from "../sessionSources";
 import { useCompact } from "../contextusage";
 import { useHubData, retryVendorCatalog } from "../hub";
 import { useNodePlugins } from "../nodes";
@@ -142,7 +143,7 @@ export function Composer({
   const plugins = useNodePlugins(agent.node);
   const quota = useQuota();
   const catalogRefresh = useCatalogRefresh();
-  const allAgents = useAgents();
+  const { agents: allAgents } = useSessionSources();
   const pluginInfo = plugins.data?.find((p) => p.name === agent.plugin);
   const accountsLoaded = quota.data !== undefined;
   const nodeAccounts = accountsForNode(quota.data?.accounts ?? [], agent.node);

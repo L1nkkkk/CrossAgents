@@ -234,6 +234,37 @@ async function runUiRegression(page, url) {
     await until("!!document.querySelector('.convo-inner') && !!document.querySelector('.sidebar .member-top')");
     await checkRight();
     console.log("Workbench save/cancel kept the live composer and draft");
+
+    // Simulate a remote split. Hold both large responses until both panes can render.
+    await page.navigate(`${url}/?scenario=agent-workspace-sidebar&check=split`);
+    await until("!!document.querySelector('.sidebar .member-top')");
+    await js(`(async () => {
+      const panes = await import('/src/panes.ts');
+      const bridge = window.crossagents;
+      const original = bridge.request.bind(bridge);
+      const { agents } = JSON.parse((await original("GET", "/v1/agents")).body);
+      const [first, second] = agents.filter(a => !a.archived_at);
+      const gate = new Promise(resolve => { window.releaseDetails = resolve; });
+      const log = window.splitReads = { preview: 0, full: 0, lists: 0 };
+      bridge.request = async (...args) => {
+        const path = args[1];
+        if (path === '/v1/agents' || path === '/v1/runs') log.lists++;
+        if (path.includes('/transcript?')) {
+          if (path.includes('slim=true')) log.preview++;
+          else { log.full++; await gate; }
+        }
+        return original(...args);
+      };
+      location.hash = '#/s/' + first.id;
+      panes.openBeside(second.id);
+      panes.openTool("task");
+    })()`);
+    await until("window.splitReads.full >= 2 && document.querySelectorAll('.split-session .convo-inner').length === 2");
+    const split = await js("window.splitReads");
+    assert(split.preview === 2 && split.full === 2 && split.lists === 0, "one preview per pane, no duplicate window lists");
+    await js("window.releaseDetails()");
+    await until("!document.querySelector('.split-session .convo-inner [role=status]')");
+    console.log("Remote split rendered both previews before details, without repeating agent or run lists");
   }
   if (!baseline) {
     // A previously paired desktop can switch routes without redeeming another code.
@@ -299,6 +330,11 @@ const server = await createServer({
             "if (start) {",
             `if (start) {
       localStorage.setItem('crossagents.mode', JSON.stringify('run'));
+      if (new URLSearchParams(location.search).get('check') === 'split') {
+        window.crossagents.connection.get = async () => ({
+          mode: "remote", remote: { deviceId: "test", pairedAt: "test", target: { host: "mock" } }
+        });
+      }
       const original = window.crossagents.request.bind(window.crossagents);
       window.__catalogReads = 0;
       window.crossagents.request = async (...args) => {

@@ -64,31 +64,40 @@ export const ACTIVE_RUN = ["planning", "awaiting_approval", "running", "paused"]
 
 /** Recent runs with their tasks, for grouping sessions by run. */
 export function useRunTree() {
-  return useHubData(
+  const tree = useHubData(
     async () => {
       const { runs } = await api.listRuns();
-      const recent = runs.slice().sort((a, b) => b.created_at.localeCompare(a.created_at)).slice(0, SIDEBAR_RUNS);
-      return Promise.all(recent.map((r) => api.getRun(r.id)));
+      const sorted = runs.slice().sort((a, b) => b.created_at.localeCompare(a.created_at));
+      const recent = await Promise.all(sorted.slice(0, SIDEBAR_RUNS).map((r) => api.getRun(r.id)));
+      // Keep just the lookup fields. Run summaries can contain large briefs.
+      const older = sorted.slice(SIDEBAR_RUNS).map(({ id, planner }) => ({ id, planner }));
+      return { recent, older };
     },
     [],
     (e) => e.type.startsWith("run.") || e.type === "task.status_changed" || e.type === "task.handed_off",
   );
+  return { ...tree, data: tree.data?.recent, older: tree.data?.older };
 }
 
 /**
  * Every run `agent` leads, with its tasks, however old: a lead's conversation shows their
  * handoffs, which must not depend on how many runs the sidebar lists.
  */
-export function useRunsLedBy(agent: string | undefined) {
-  return useHubData(
+export function useRunsLedBy(agent: string | undefined, tree: ReturnType<typeof useRunTree>) {
+  const older = tree.older?.filter((r) => r.planner === agent).map((r) => r.id) ?? [];
+  const fallback = !tree.data && !!tree.error;
+  const history = useHubData(
     async () => {
       if (!agent) return [];
-      const { runs } = await api.listRuns();
-      return Promise.all(runs.filter((r) => r.planner === agent).map((r) => api.getRun(r.id)));
+      const ids = fallback ? (await api.listRuns()).runs.filter((r) => r.planner === agent).map((r) => r.id) : older;
+      return Promise.all(ids.map((id) => api.getRun(id)));
     },
-    [agent],
-    (e) => e.type.startsWith("run.") || e.type === "task.handed_off",
+    [agent, fallback, older.join(",")],
+    (e) => (fallback || !!older.length) && (e.type.startsWith("run.") || e.type === "task.handed_off"),
   );
+  const recent = tree.data?.filter((d) => d.run.planner === agent) ?? [];
+  const extra = history.data?.filter((d) => d.run.planner === agent && (fallback || older.includes(d.run.id))) ?? [];
+  return { ...history, data: [...recent, ...extra] };
 }
 
 /** The agents working in a run: its planner, then each task's worker and reviewer. */

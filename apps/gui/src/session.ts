@@ -13,11 +13,11 @@ export { applyEvent };
 
 export type { Transcript, TranscriptItem, TranscriptTurn };
 
-export type SessionState = { transcript?: Transcript; error?: string; reload: () => void; earlier: () => void; loadingEarlier?: boolean };
+export type SessionState = { transcript?: Transcript; error?: string; reload: () => void; earlier: () => void; loadingEarlier?: boolean; preview?: boolean };
 
 export function useSession(key: string): SessionState {
   const subscribe = useCallback((notify: () => void) => sessions.subscribe(key, notify), [key]);
-  const { transcript, error, loadingEarlier } = useSyncExternalStore(subscribe, () => sessions.snapshot(key)) ?? {};
+  const { transcript, error, loadingEarlier, preview } = useSyncExternalStore(subscribe, () => sessions.snapshot(key)) ?? {};
   const status = useConnectionStatus();
   const reload = useCallback(() => sessions.reload(key), [key]);
   const earlier = useCallback(() => sessions.earlier(key), [key]);
@@ -28,5 +28,5 @@ export function useSession(key: string): SessionState {
     if (transcript) noteDelivery(transcript.agent.id, transcript.delivery);
   }, [transcript]);
 
-  return { transcript, error: error ?? (status.startsWith("offline") ? status : undefined), reload, earlier, loadingEarlier };
+  return { transcript, error: error ?? (status.startsWith("offline") ? status : undefined), reload, earlier, loadingEarlier, preview };
 }

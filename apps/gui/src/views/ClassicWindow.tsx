@@ -61,6 +61,7 @@ import {
 import { homeOf, isChat, selectWorkspace, wsKey, wsName } from "../workspace";
 import { HomeView } from "./Home";
 import { SessionView } from "./Session";
+import { SessionSources } from "../sessionSources";
 
 type ClassicTab = "all" | "needs" | "running" | "projects";
 
@@ -622,7 +623,9 @@ export function ClassicWindow({ route }: { route: string[] }) {
             </button>
           </div>
           <div className="classic-chat-body">
-            <SessionView key={openSessionId} name={openSessionId} />
+            <SessionSources.Provider value={{ agents: agentsData, tree, questions }}>
+              <SessionView key={openSessionId} name={openSessionId} />
+            </SessionSources.Provider>
           </div>
         </div>
       ) : (

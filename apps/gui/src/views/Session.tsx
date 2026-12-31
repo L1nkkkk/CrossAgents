@@ -16,8 +16,8 @@ import { api, errorText } from "../api";
 import { TurnFiles } from "../attach";
 import { HandoffLine } from "../handoff";
 import { dismiss as dismissMessage, retry as retryMessage, useOutbox, type Outgoing } from "../outbox";
-import { ACTIVE_RUN, useRunTree, useRunsLedBy } from "../App";
-import { AgentImageContext, Avatar, ErrorBox, FileScopeProvider, Icon, loadAgentImage, type ImageLoad, OneLine, StatusChip, Vendor, agentTitle, agentTone, beyondFirstLine, displayName, firstLine, firstSentence, RelationChip, relationKind, sessionLabel, time, useAgents, useFileScope, vendorName } from "../components";
+import { ACTIVE_RUN, useRunsLedBy } from "../App";
+import { AgentImageContext, Avatar, ErrorBox, FileScopeProvider, Icon, loadAgentImage, type ImageLoad, OneLine, StatusChip, Vendor, agentTitle, agentTone, beyondFirstLine, displayName, firstLine, firstSentence, RelationChip, relationKind, sessionLabel, time, useFileScope, vendorName } from "../components";
 import { Image as ImageIcon } from "lucide-react";
 import { extractToolImagePaths, extractToolImages } from "../lib/toolimages";
 import { ToolImages } from "../toolimages";
@@ -52,7 +52,8 @@ import { useSession, type TranscriptItem, type TranscriptTurn } from "../session
 import { HISTORY_PAGE } from "../lib/sessionCache";
 import { reasonText } from "../lib/delivery";
 import { dismissNotice, useNotices } from "../notices";
-import { QuestionCards, pending, useQuestions } from "../questions";
+import { QuestionList, pending } from "../questions";
+import { useSessionSources } from "../sessionSources";
 import { executorOf } from "../lib/projectView";
 import "./sessiontools.css";
 import "./session-polish.css";
@@ -154,19 +155,17 @@ export function SessionView({
   sideLabel?: string;
   rounds?: RoundMark[];
 }) {
-  const { transcript, error, reload, earlier, loadingEarlier } = useSession(name);
-  const tree = useRunTree();
-  const agents = useAgents();
+  const { transcript, error, reload, earlier, loadingEarlier, preview } = useSession(name);
+  const { tree, agents, questions } = useSessionSources();
   const [draft, setDraft] = useState("");
   const [councilOpen, setCouncilOpen] = useState(false);
   const agentId = transcript?.agent.id;
-  const ledRuns = useRunsLedBy(agentId);
+  const ledRuns = useRunsLedBy(agentId, tree);
   const execution = useHubData(
     () => agentId ? api.agentExecution(agentId) : Promise.resolve(null),
     [agentId],
     (e) => ["agent.updated", "agent.status_changed", "task.status_changed", "task.handed_off", "run.status_changed"].includes(e.type),
   );
-  const questions = useQuestions();
   const questionArea = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (!questionId || !questions.data || !agentId) return;
@@ -261,7 +260,7 @@ export function SessionView({
           ) : error ? (
             <ErrorBox error={error} />
           ) : (
-            <p className="muted">加载中…</p>
+            <p className="muted" role="status">{agents.data?.find((a) => a.id === name || a.name === name)?.name ?? "会话"} · 正在读取最近消息…</p>
           )}
         </div>
       </section>
@@ -325,8 +324,12 @@ export function SessionView({
         <WorkContext name={name} agent={agent} tasks={tasks} led={led} agents={everyone} execution={execution.data?.execution} />
         <ExecutionBar agent={agent} execution={execution.data?.execution} reload={execution.reload} />
         <NoticeBar agent={agent} />
+        {preview && error && <div className="error-bar" role="alert">
+          <span>暂时无法补齐历史和工具详情</span>
+          <button className="ghost small" onClick={reload} title={error}>重试</button>
+        </div>}
         <LiveInfo.Provider value={live}>
-        <Conversation earlier={transcript.has_more ? { load: earlier, loading: loadingEarlier, error } : undefined} key={agent.id} agent={agent} turns={turns.filter(inConversation)} switches={transcript.switches ?? []} handoffs={handoffsOf(ledRuns.data ?? [])} works={workDecisions(questions.data?.items ?? [], agent.id)} agents={everyone} tree={runs} top={top} rounds={rounds} focusMessageId={focusMessageId}>
+        <Conversation preview={preview && !error} earlier={transcript.has_more ? { load: earlier, loading: loadingEarlier, error } : undefined} key={agent.id} agent={agent} turns={turns.filter(inConversation)} switches={transcript.switches ?? []} handoffs={handoffsOf(ledRuns.data ?? [])} works={workDecisions(questions.data?.items ?? [], agent.id)} agents={everyone} tree={runs} top={top} rounds={rounds} focusMessageId={focusMessageId}>
           {outgoing.map((m) => (
             <Sending key={m.key} message={m} agent={agent} />
           ))}
@@ -359,7 +362,7 @@ export function SessionView({
           {/* One strip is enough: the pane beside leaves it to the main one. A run page passes its
               own strip (`top`), scoped to that run, so the dock's list would add every other run's
               「告诉你」 (docs/tasks/SELF.md B3). */}
-          {!onClose && !side && <div className="dock-asks" ref={questionArea}><QuestionCards agents={everyone} />{questionId && !questions.loading && (!questions.data || !pending(questions.data.items).some((item) => item.id === questionId && item.from === agent.id)) && <p role="alert" className="question-missing">找不到这条待办：它可能已处理、已过期或不属于此会话。{questions.error && ` ${questions.error}`}</p>}</div>}
+          {!onClose && !side && <div className="dock-asks" ref={questionArea}><QuestionList agents={everyone} questions={questions} />{questionId && !questions.loading && (!questions.data || !pending(questions.data.items).some((item) => item.id === questionId && item.from === agent.id)) && <p role="alert" className="question-missing">找不到这条待办：它可能已处理、已过期或不属于此会话。{questions.error && ` ${questions.error}`}</p>}</div>}
           {!onClose && !sidebar.docked && <NeedsYouStrip agents={everyone} tree={runs} />}
           {!side && <RunStrip runs={liveRuns} agents={everyone} />}
           <BackgroundJobsBar agent={agent} />
@@ -1120,6 +1123,7 @@ const findTurn = (element: HTMLElement, id: string) =>
 
 function Conversation({
   earlier,
+  preview,
   agent,
   turns,
   switches,
@@ -1134,6 +1138,7 @@ function Conversation({
 }: {
   agent: Agent;
   earlier?: { load: () => void; loading?: boolean; error?: string };
+  preview?: boolean;
   turns: TranscriptTurn[];
   switches: ModelSwitch[];
   /** The handoffs of the tasks in every run this agent leads. */
@@ -1247,10 +1252,11 @@ function Conversation({
       >
         <div className="convo-inner">
           {top}
+          {preview && !earlier && <span className="muted small" role="status">正在补齐会话详情…</span>}
           {!first && earlier && (
             <button type="button" className="ghost small conversation-earlier" disabled={earlier.loading} title={earlier.error}
               onClick={() => { requestedBefore.current = turns[0]?.message_id; stick.current = false; earlier.load(); }}>
-              {earlier.loading ? "正在加载更早的消息…" : earlier.error ? "加载失败，点击重试" : "加载更早的消息"}
+              {preview ? "正在补齐历史与工具详情…" : earlier.loading ? "正在加载更早的消息…" : earlier.error ? "加载失败，点击重试" : "加载更早的消息"}
             </button>
           )}
           {first > 0 && (

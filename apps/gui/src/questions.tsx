@@ -28,6 +28,10 @@ export function pending(items: HumanItem[], now = Date.now()): HumanItem[] {
 
 export function QuestionCards({ agents }: { agents: Agent[] }) {
   const questions = useQuestions();
+  return <QuestionList agents={agents} questions={questions} />;
+}
+
+export function QuestionList({ agents, questions }: { agents: Agent[]; questions: ReturnType<typeof useQuestions> }) {
   const [all, setAll] = useState(false);
   const items = pending(questions.data?.items ?? []);
   if (!items.length) return null;

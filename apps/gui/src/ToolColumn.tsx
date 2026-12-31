@@ -16,7 +16,8 @@ import type { VerifyingTask } from "@bindings/VerifyingTask";
 import { api, errorText } from "./api";
 import { ActivityFeed } from "./ActivityFeed";
 import { BrowserBody } from "./browser";
-import { Avatar, ErrorBox, Icon, displayName, isAgent, sessionHref, useAgents } from "./components";
+import { Avatar, ErrorBox, Icon, displayName, isAgent, sessionHref } from "./components";
+import { useSessionSources } from "./sessionSources";
 import { board, countdown, elapsed, watchOn, withoutReminder, type Split } from "./lib/background";
 import { CommitGraphView } from "./commitgraph";
 import { ChangeStat, DiffView } from "./diffview";
@@ -94,7 +95,7 @@ export function ToolColumn({ dock, follow, task, run, onClose, onCloseTask }: { 
 
 /** The target if it may show here: an agent opened on purpose wins over the focused conversation. */
 function useSafeTarget(follow: string | undefined, target: Target | null) {
-  const agents = useAgents();
+  const { agents } = useSessionSources();
   const sameAgent = follow && target?.agent && agents.data?.some((a) => isAgent(a, follow) && isAgent(a, target.agent!));
   return follow && target?.agent !== follow && !sameAgent ? null : target;
 }
@@ -158,10 +159,10 @@ type Numbered = { turn: TranscriptTurn; n: number };
 
 /** One turn's diff at a time; the picker lists the turns that changed files. */
 function ChangesPane({ agent, target }: { agent: string; target: Target | null }) {
-  const { transcript, error, earlier } = useSession(agent);
+  const { transcript, error, earlier, preview } = useSession(agent);
   // Preserve the picker's usual 50 turns without delaying the first remote chat page.
   const filling = !error && transcript?.has_more && transcript.turns.length < HISTORY_PAGE;
-  useEffect(() => { if (filling) earlier(); }, [filling, earlier]);
+  useEffect(() => { if (filling && !preview) earlier(); }, [filling, preview, earlier]);
   const [picked, setPicked] = useState<string>();
   const numbered: Numbered[] = (transcript?.turns ?? []).filter((t) => !!t.started_at).map((turn, i) => ({ turn, n: i + 1 }));
   const changed = numbered.filter((x) => x.turn.diff);
@@ -224,7 +225,7 @@ function TurnDiff({ agent, turn, file }: { agent: string; turn: TranscriptTurn; 
 
 /** The routed or explicitly selected work, otherwise the execution reported by the hub. */
 function TaskPane({ follow, target, routeTask }: { follow?: string; target: Target | null; routeTask?: { run: string; task: string } }) {
-  const agents = useAgents();
+  const { agents } = useSessionSources();
   const agent = agents.data?.find((a) => follow && isAgent(a, follow));
   const execution = useHubData(() => agent ? api.agentExecution(agent.id) : Promise.resolve(null), [agent?.id], (e) => ["agent.updated", "agent.status_changed", "task.status_changed", "task.handed_off", "run.status_changed"].includes(e.type));
   const x = execution.data?.execution;
@@ -268,7 +269,7 @@ const runHref = (run: string) => `#/runs/${encodeURIComponent(run)}`;
  * the rest is folded. Agents set these with their own tools; here a reminder can only be cancelled.
  */
 function BackgroundPane({ follow, routeRun }: { follow?: string; routeRun?: string }) {
-  const agents = useAgents();
+  const { agents } = useSessionSources();
   const agentId = agents.data?.find((a) => follow && isAgent(a, follow))?.id;
   const loaded = useHubData(() => api.background(), [], backgroundRelevant);
   // Reminders gone here before the board is read again: fired (the event) or cancelled from here.
@@ -419,7 +420,7 @@ function BgSections({ board, pick, now, onCancel }: { board: Picked; pick: "near
 
 /** The agent's raw events since the page loaded, newest first, with a filter. */
 function EventsPane({ agent }: { agent: string }) {
-  const agents = useAgents();
+  const { agents } = useSessionSources();
   const who = agents.data?.find((a) => isAgent(a, agent));
   const events = useEventLog(who?.id);
   const [filter, setFilter] = useState("");

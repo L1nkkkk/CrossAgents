@@ -20,6 +20,7 @@ import {
 } from "../lib/workbench";
 import { wsKey, homeOf, isChat } from "../lib/projectView";
 import { Editor } from "./Editor";
+import { SessionSources } from "../sessionSources";
 import "./workbench.css";
 
 const KEY = "crossagents.workbench.v1";
@@ -175,7 +176,9 @@ export function Workbench({ route, children }: { route: string[]; children: Reac
   };
   return (
     <Context.Provider value={board}>
-      {children}
+      <SessionSources.Provider value={{ agents: projects.agents, tree: projects.tree, questions }}>
+        {children}
+      </SessionSources.Provider>
       {editing && <Editor close={() => setEditing(false)} />}
     </Context.Provider>
   );

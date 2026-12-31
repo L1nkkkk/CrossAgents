@@ -79,6 +79,7 @@ import { reviewCatalog, reviewRequest, type ReviewerOverrides, type Reviewer } f
 import { InlineNeeds } from "../inlineask";
 import { RelayBanner } from "../relay";
 import { useQuestions } from "../questions";
+import { useSessionSources } from "../sessionSources";
 import { openInRun } from "../notices";
 import { RunTraceView } from "../trace";
 import { RunSwimlane } from "../swimlane";
@@ -920,7 +921,7 @@ function PolicyChip({ run }: { run: Run }) {
 
 /** The planned tasks, each with the teammate it is assigned to; specs folded away. */
 export function PlanTasks({ run, pick }: { run: Run; pick?: (task: PlannedTask) => ReactNode }) {
-  const agents = useAgents();
+  const { agents } = useSessionSources();
   const byName = (name: string | null) => (name ? agents.data?.find((a) => isAgent(a, name)) : undefined);
   const fallback = agents.data?.find((a) => a.id === run.config.worker);
   return (
@@ -1021,7 +1022,7 @@ const capOf = (text: string) => (text.trim() ? Number(text) : null);
  * dock in the lead's conversation. Nothing chosen here is remembered for the next run.
  */
 export function usePlanApproval(run: Run, busy: boolean) {
-  const agents = useAgents();
+  const { agents } = useSessionSources();
   const runNode = accountNodeId(run);
   const plugins = useNodePlugins(runNode);
   const quota = useQuota();

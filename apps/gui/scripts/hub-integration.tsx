@@ -100,7 +100,7 @@ async function run() {
   await act(async () => { window.dispatchEvent(new Event("focus")); window.dispatchEvent(new Event("focus")); });
   await tick(300); assert(reads === before + 1, "focus refresh coalesces");
   // A version recheck can clear a mounted view while an earlier read is still in flight.
-  oldData = deferred(); await act(async () => resource.reload()); const duringCheck = oldData;
+  oldData = deferred(); await act(async () => { void resource.reload(); }); const duringCheck = oldData;
   oldData = undefined; infoPending = deferred();
   await act(async () => status("connected"));
   await act(async () => duringCheck.resolve("STALE"));
@@ -171,7 +171,7 @@ async function run() {
     root.render(<React.StrictMode key={id}><SessionProbe id={id} /><SessionProbe id={id} /></React.StrictMode>);
   });
   await open("a");
-  assert(requests.length === 1 && requests[0] === "/v1/agents/a/transcript?limit=12&slim=false&include_active=true", "two remote views share a 12-turn first page");
+  assert(requests.length === 1 && requests[0] === "/v1/agents/a/transcript?limit=4&slim=true&include_active=true", "two remote views share a slim first page including the active turn");
   await act(async () => respond(0, "a", "one"));
   assert(el.textContent === "oneone", "both views received chat A");
   await open("b");

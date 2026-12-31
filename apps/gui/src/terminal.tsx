@@ -11,7 +11,8 @@ import "@xterm/xterm/css/xterm.css";
 import type { TerminalFrame } from "@bindings/TerminalFrame";
 import type { TerminalInfo } from "@bindings/TerminalInfo";
 import { api, errorText, getBridge } from "./api";
-import { Icon, isAgent, useAgents } from "./components";
+import { Icon, isAgent } from "./components";
+import { useSessionSources } from "./sessionSources";
 import { useHubData } from "./hub";
 import { fromBase64, takeBatch, termLabels } from "./lib/terminals";
 import { closeBottom, isTermTab, peekTab, placeTab, shutTab, termTab, useLayout, type DockTarget, type TabId, type TermTab } from "./panes";
@@ -301,7 +302,7 @@ export function useTabLabel(): (tab: TabId) => string {
  * has when the page loads. One a saved layout names that the hub no longer has goes with its tab.
  */
 export function TerminalScope({ follow, run }: { follow?: string; run?: string }) {
-  const agents = useAgents();
+  const { agents } = useSessionSources();
   const agent = follow ? agents.data?.find((a) => isAgent(a, follow)) : undefined;
   const detail = useHubData(() => (run ? api.getRun(run) : Promise.resolve(null)), [run], () => false);
   const runRec = run && detail.data?.run.id === run ? detail.data.run : undefined;
