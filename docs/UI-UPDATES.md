@@ -55,3 +55,26 @@ crossagents exec --resource build -- node scripts/release.mjs --ui-only 2
 - `node --test scripts/release-ui.test.mjs` 使用模拟发布端验证编号、临时签名、上传顺序和稳定通道隔离。
 - `cargo test --manifest-path apps/gui/src-tauri/Cargo.toml -j 4` 覆盖发布与验签互操作、包损坏、崩溃、版本拒绝和离线回退。测试需要 Node.js。
 - Windows 实机测试先用不同编号演练两次，将两个产物的 `dist` 目录分别设为 `CROSSAGENTS_TEST_UI_A` 和 `CROSSAGENTS_TEST_UI_B`。运行 `cargo test --manifest-path apps/gui/src-tauri/Cargo.toml -j 4 real_webview_switch_and_recover -- --ignored --nocapture`。测试在独立 WebView2 配置目录中用同一临时密钥重新打包两版资源，通过实际 React 启动确认验证切换和手动回退，再加载不报告就绪的第三版验证自动恢复。测试计时为 8 秒，不使用真实 Hub 或正式发布源。
+
+## 同时需要更新中心 Hub 时
+
+界面包不会更换 Hub。涉及远程文件读取等 Hub 行为时，单独发布 Hub，保留原桌面更新清单。在 Windows 上以发布 Hub 0.4.15 为例，先将已审阅的代码提交到 main，在干净的工作区执行以下命令。
+
+```powershell
+git push origin HEAD:refs/heads/build/hub-v0.4.15
+gh run list --workflow hub-linux.yml --branch build/hub-v0.4.15
+node scripts/release.mjs --hub-only 0.4.15 --dry-run
+```
+
+确认该提交对应的 Linux x86_64 和 ARM64 构建都成功后，在同一个 PowerShell 窗口中指定该次构建的数字 ID。演练只检查本地发布计划，正式发布时才会下载和验证 Linux 产物。
+
+```powershell
+$env:CROSSAGENTS_HUB_LINUX_RUN = Read-Host 'Actions run ID'
+try {
+  node scripts/release.mjs --hub-only 0.4.15
+} finally {
+  Remove-Item Env:CROSSAGENTS_HUB_LINUX_RUN
+}
+```
+
+脚本会检查构建来源、Rust 源码、锁文件、Hub 版本文件和二进制架构，将三个平台写入同一份签名清单，核对草稿资产摘要后再公开。省略环境变量时，单发 Hub 只会提供 Windows 版。需要覆盖 Linux 节点时务必指定构建 ID。

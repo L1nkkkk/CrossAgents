@@ -21,6 +21,7 @@
 import { execFileSync, execSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { signMinisign, TAURI_UPDATE_PUBKEY, verifyManifest } from "./release-signing.mjs";
+import { getLinuxHub } from "./release-hub-linux.mjs";
 import { copyFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
@@ -180,6 +181,13 @@ if (dryRun) {
   process.exit(0);
 }
 
+// A Hub-only build does not trigger the desktop's v* Linux workflow. Fetch the
+// dedicated artifacts before changing any tracked files.
+const linuxRun = process.env.CROSSAGENTS_HUB_LINUX_RUN;
+const verifyLinux = line === "hub" && linuxRun
+  ? getLinuxHub(linuxRun, hubNext, git, ghEnv)
+  : () => [];
+
 // ---------------------------------------------------------------------------- 改版本号
 
 step(`写入版本号（${released}）`);
@@ -208,8 +216,10 @@ if (hubNext) {
 
 // 桌面壳要把 CLI、Hub 和 link 三个二进制当 sidecar 带上；只发 Hub 时用不上 link。
 const packages = line === "hub" ? "-p crossagents-cli" : "-p crossagents-cli -p crossagents-link";
-step(`cargo build --release ${packages}（顺带刷新 Cargo.lock）`);
-runLoud(`cargo build --release ${packages}`, { env: buildEnv });
+const jobs = process.platform === "win32" ? " -j 4" : "";
+step(`cargo build --release${jobs} ${packages}（顺带刷新 Cargo.lock）`);
+runLoud(`cargo build --release${jobs} ${packages}`, { env: buildEnv });
+const linuxHub = verifyLinux();
 
 const changed = run("git status --porcelain");
 if (!changed.includes("Cargo.lock")) {
@@ -363,6 +373,14 @@ if (hubNext) {
       },
     },
   };
+  for (const { platform, name, path, sha256, size } of linuxHub) {
+    hubManifest.platforms[platform] = {
+      url: `https://github.com/${RELEASES_REPO}/releases/download/${tag}/${name}`,
+      sha256, size,
+    };
+    uploads.push(path);
+    want.push(name);
+  }
   const hubManifestJson = JSON.stringify(hubManifest, null, 2) + "\n";
   const hubManifestPath = join(hubDir, "hub-latest.json");
   const hubManifestSigPath = join(hubDir, "hub-latest.json.sig");
@@ -373,6 +391,7 @@ if (hubNext) {
     signingKey,
     tauriEnv.CROSSAGENTS_TAURI_UPDATE_PUBKEY,
   );
+  verifyManifest(Buffer.from(hubManifestJson, "utf8"), hubManifestSig);
   writeFileSync(hubManifestSigPath, hubManifestSig, "utf8");
   console.log(`  · ${hubAssetName} (${(hubSize / 1048576).toFixed(1)} MB, sha256=${hubSha256.slice(0, 12)}…)`);
   console.log("  · hub-latest.json + hub-latest.json.sig");
@@ -450,6 +469,15 @@ for (const a of release.assets) console.log(`  · ${a.name} (${(a.size / 1048576
 const missing = want.filter((w) => !release.assets.some((a) => a.name === w));
 if (missing.length) {
   die(`release 缺少：${missing.join("、")}（草稿还留在 ${RELEASES_REPO}，不要公开它）`);
+}
+if (line === "hub") {
+  for (const file of uploads) {
+    const name = file.split(/[\\/]/).pop();
+    const asset = release.assets.find(a => a.name === name);
+    if (!asset || asset.digest !== "sha256:" + sha256File(file)) {
+      die("草稿文件校验失败，未公开 " + name);
+    }
+  }
 }
 
 // 资产齐了才公开：公开之后老客户端就能解析到 releases/latest/download/...。
