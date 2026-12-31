@@ -1,4 +1,4 @@
-import { memo } from "react";
+import { lazy, memo, Suspense } from "react";
 // Desktop-grade Markdown prose + syntax-tinted unified diff renderer for CrossAgents Mobile.
 // Supports headings, lists, blockquotes, horizontal rules, tables, fenced code blocks with copy,
 // and inline bold / italic / strikethrough / code / links — zero raw HTML injection.
@@ -11,9 +11,11 @@ import type { HubTransport } from "../transport";
 import type { FileChange } from "../types";
 import { MobileMediaCard } from "./MobileMediaCard";
 
+const CanvasReply = lazy(() => import("./CanvasReply"));
+
 type Block =
   | { kind: "heading"; level: number; text: string }
-  | { kind: "code"; lang: string; code: string }
+  | { kind: "code"; lang: string; code: string; closed: boolean }
   | { kind: "quote"; lines: string[] }
   | { kind: "ul"; items: string[] }
   | { kind: "ol"; items: string[] }
@@ -60,18 +62,20 @@ function parseBlocks(text: string): Block[] {
       const marker = fence[1][0];
       const len = fence[1].length;
       const lang = fence[2].trim();
+      let closed = false;
       const buf: string[] = [];
       i++;
       while (i < lines.length) {
         const close = lines[i].trim();
         if (close.startsWith(marker.repeat(len)) && close.replace(new RegExp(`^${marker}+`), "").trim() === "") {
+          closed = true;
           i++;
           break;
         }
         buf.push(lines[i]);
         i++;
       }
-      blocks.push({ kind: "code", lang, code: buf.join("\n") });
+      blocks.push({ kind: "code", lang, code: buf.join("\n"), closed });
       continue;
     }
 
@@ -312,12 +316,14 @@ export const MarkdownView = memo(MarkdownBody);
 
 function MarkdownBody({
   text,
+  reply = false,
   className = "",
   agentId,
   transport,
   onZoomImage,
 }: {
   text: string;
+  reply?: boolean;
   className?: string;
   agentId?: string;
   transport?: HubTransport | null;
@@ -330,6 +336,12 @@ function MarkdownBody({
       {blocks.map((block, idx) => {
         switch (block.kind) {
           case "code":
+            if (reply && block.closed && block.lang.split(/\s+/)[0].toLowerCase() === "ca-canvas") {
+              const source = <CodeBlock lang={block.lang} code={block.code} />;
+              return <Suspense key={idx} fallback={source}>
+                <CanvasReply text={block.code} source={source} />
+              </Suspense>;
+            }
             return <CodeBlock key={idx} lang={block.lang} code={block.code} />;
           case "heading":
             return block.level <= 2 ? (

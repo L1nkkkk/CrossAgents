@@ -1,0 +1,48 @@
+.mobile-canvas {
+  margin: 12px 0;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  border: 1px solid #818d9e42;
+  border-radius: 14px;
+}
+.mobile-canvas-bar {
+  display: flex;
+  align-items: center;
+  padding: 0 10px;
+  font:
+    13px/1.4 system-ui,
+    sans-serif;
+}
+.mobile-canvas .mobile-canvas-bar strong {
+  margin-right: auto;
+  color: inherit;
+}
+.mobile-canvas-bar button {
+  font: inherit;
+  color: inherit;
+  background: none;
+  border: none;
+  padding: 12px;
+}
+.mobile-canvas-dialog {
+  width: 100vw;
+  height: 100dvh;
+  max-width: none;
+  max-height: none;
+  padding: env(safe-area-inset-top) 0 env(safe-area-inset-bottom);
+  margin: 0;
+  color: #eef3fa;
+  background: #111316;
+  border: 0;
+}
+.mobile-canvas-dialog .mobile-canvas {
+  margin: 0;
+  border: none;
+}
+.mobile-canvas-dialog .mobile-canvas-bar {
+  position: sticky;
+  top: 0;
+  background: #111316;
+  z-index: 1;
+}

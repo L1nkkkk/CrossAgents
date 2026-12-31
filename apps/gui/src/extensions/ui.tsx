@@ -3,7 +3,7 @@
 // shows its own failure card and offers 停用, while the rest of the page keeps rendering.
 
 import { extensionOfTab, type ExtTab } from "./tabs";
-import type { CardRegistration, ExtensionPanelContext } from "./host";
+import type { CardRegistration, ExtensionPanelContext, ReplyRegistration } from "./host";
 import { extensionHost, useExtensionTabs, useExtensions } from "./defaults";
 import { ExtensionBoundary, safeElement, type ExtensionFailureHandlers } from "./boundary";
 import { explainedText } from "./page/model";
@@ -47,6 +47,17 @@ export function ExtensionTabBody({ tab, follow }: { tab: ExtTab; follow?: string
           ? `扩展 ${name} 加载失败：${view.error ? explainedText(view.error) : "原因未知"}`
           : `扩展 ${name} 已停用。`;
   return <p className="muted small tool-blank">{text}</p>;
+}
+
+export function ExtensionReply({ entry, text, state }: {
+  entry: ReplyRegistration; text: string; state: Map<string, unknown>;
+}) {
+  const handlers = handlersFor(entry.extension, entry.title);
+  return (
+    <ExtensionBoundary key={entry.fingerprint} extension={entry.extension} handlers={handlers}>
+      {safeElement(entry.extension, () => entry.render({ text, state }), handlers)}
+    </ExtensionBoundary>
+  );
 }
 
 /** One tool call, drawn by the card its extension registered for it. */

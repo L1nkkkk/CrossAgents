@@ -34,6 +34,14 @@ export type ExtensionStatus = "loading" | "ready" | "failed" | "disabled";
 /** What a tab (or a page, or a settings block) is called, and what its render function gets. */
 export type ExtensionPanelContext = { follow?: string; extension: string };
 
+/** Each approved extension owns only its ca-<name> fence. No access to adjacent prose. */
+export type ReplyRegistration = {
+  extension: string;
+  fingerprint: string;
+  title: string;
+  render: (context: { text: string; state: Map<string, unknown> }) => React.ReactNode;
+};
+
 export type ExtensionCardContext = {
   extension: string;
   call: ToolCallItem;
@@ -106,6 +114,7 @@ export type ExtensionCa = {
     register(definition: { id: string; label?: string; render: PageRegistration["render"]; sidebar?: PageRegistration["sidebar"] }): void;
   };
   widgets: { register(definition: WidgetDefinition): void };
+  replies: { register(definition: Pick<ReplyRegistration, "title" | "render">): void };
   settings: {
     register(definition: { id: string; label?: string; render: (context: ExtensionPanelContext) => React.ReactNode }): void;
   };
@@ -146,6 +155,7 @@ export type ExtensionsSnapshot = {
   records: ReadonlyMap<string, ExtensionView>;
   tabs: ReadonlyMap<ExtTab, TabRegistration>;
   cards: ReadonlyMap<string, CardRegistration>;
+  replies: ReadonlyMap<string, ReplyRegistration>;
   pages: ReadonlyMap<string, PageRegistration>;
   settings: ReadonlyMap<string, SettingsRegistration>;
   loading: boolean;
@@ -215,6 +225,7 @@ type Rec = {
   generation: number;
   tabs: TabRegistration[];
   cards: CardRegistration[];
+  reply?: ReplyRegistration;
   pages: PageRegistration[];
   settings: SettingsRegistration[];
   styles: { href: string; link?: HTMLLinkElement }[];
@@ -278,6 +289,7 @@ export function createExtensionHost(options: ExtensionHostOptions) {
     const views = new Map<string, ExtensionView>();
     const tabs = new Map<ExtTab, TabRegistration>();
     const cards = new Map<string, CardRegistration>();
+    const replies = new Map<string, ReplyRegistration>();
     const pages = new Map<string, PageRegistration>();
     const settings = new Map<string, SettingsRegistration>();
     for (const rec of records.values()) {
@@ -294,6 +306,7 @@ export function createExtensionHost(options: ExtensionHostOptions) {
       });
       for (const tab of rec.tabs) tabs.set(tab.tab, tab);
       for (const card of rec.cards) cards.set(card.key, card);
+      if (rec.status === "ready" && rec.reply) replies.set("ca-" + rec.name, rec.reply);
       for (const page of rec.pages) pages.set(`${rec.name}/${page.id}`, page);
       for (const block of rec.settings) settings.set(`${rec.name}/${block.id}`, block);
     }
@@ -303,6 +316,7 @@ export function createExtensionHost(options: ExtensionHostOptions) {
       records: views,
       tabs,
       cards,
+      replies,
       pages,
       settings,
       loading,
@@ -367,6 +381,7 @@ export function createExtensionHost(options: ExtensionHostOptions) {
     }
     rec.tabs = [];
     rec.cards = [];
+    rec.reply = undefined;
     rec.pages = [];
     rec.settings = [];
     const own = rec.cleanup;
@@ -401,6 +416,16 @@ export function createExtensionHost(options: ExtensionHostOptions) {
       useCallback: React.useCallback,
       useRef: React.useRef,
       useSyncExternalStore: React.useSyncExternalStore,
+      replies: {
+        register({ title, render }) {
+          guard();
+          if (typeof title !== "string" || !title.trim() || typeof render !== "function") {
+            throw Error("回复渲染器需要标题和渲染函数");
+          }
+          rec.reply = { extension: rec.name, fingerprint, title: title.trim(), render };
+          publish();
+        },
+      },
       tabs: {
         register(definition) {
           guard();

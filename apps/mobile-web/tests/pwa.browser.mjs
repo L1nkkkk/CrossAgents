@@ -99,7 +99,10 @@ test("installed shell starts offline, preserves draft and drains exactly once", 
         "/v1/works/w":{work,runs:[run],history:[]},
         "/v1/runs/r/diff":{head:"work",base:"main",diff:"+ New change",truncated:false},
         "/v1/runs/r":{run,tasks:run.status === "awaiting_approval" ? [] : [{id:"t",title:"检查工作组",status:"reviewing",reviewer:"a"}]},
-        "/v1/agents/a/transcript":{agent,delivery:{state:"turn"},capabilities:{steer:true},turns:[],last_seq:1},
+        "/v1/agents/a/transcript":{agent,delivery:{state:"turn"},capabilities:{steer:true},turns:[{
+          message_id:"canvas",input:"LOD",sent_at:agent.created_at,completed_at:agent.created_at,
+          items:[{type:"output",stream:"text",text:'```ca-canvas\n{"type":"lod"}\n```'}],
+        }],last_seq:1},
         "/v1/questions":{items:[]}, "/v1/nodes":{nodes:[]}, "/v1/quota":{accounts},
       };
       res.end(JSON.stringify(data[path] ?? {}));
@@ -201,6 +204,9 @@ test("installed shell starts offline, preserves draft and drains exactly once", 
   await page.getByText("管理账号分组 · 1 个实例",{exact:true}).first().waitFor();
   assert.ok(split.member.account_id);
   await page.goto(url+"/#session?id=a");
+  const lod = page.locator(".mobile-canvas #lod");
+  await lod.press("ArrowRight");
+  assert.equal(await page.locator(".mobile-canvas #num").innerText(),"4.250");
   const box = page.locator(".composer-textarea");
   await box.fill("first draft");
   await page.locator('input[type=file]').setInputFiles({name:"sample.txt",mimeType:"text/plain",buffer:Buffer.from("hello")});
@@ -222,6 +228,8 @@ test("installed shell starts offline, preserves draft and drains exactly once", 
   await context.setOffline(true);
   await page.reload({waitUntil:"domcontentloaded"});
   assert.equal(await box.inputValue(),"first draft");
+  await lod.press("Home");
+  assert.equal(await page.locator(".mobile-canvas #num").innerText(),"0.000");
   await page.locator(".composer-send-btn").click();
   await page.getByText(/联网后自动发送/).waitFor();
   await box.fill("new edit");

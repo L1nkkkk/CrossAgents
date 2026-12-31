@@ -114,6 +114,26 @@ async function until(check: () => boolean, label: string, ms = 1000) {
   }
 }
 
+test("reply fences are namespaced, published only on success and withdrawn on disable", async () => {
+  const url = extensionEntryUrl("canvas", "fp1", "gui/index.js");
+  const modules = new Map<string, ExtensionModule>();
+  const run = harness([info("canvas", "fp1")], modules);
+  let late: (() => void) | undefined;
+  modules.set(url, {activate(ca) {
+    late = () => ca.replies.register({ title: "Canvas", render: ({ text }) => text });
+    late();
+    assert.equal(run.host.snapshot().replies.size, 0);
+  }});
+  await run.host.start();
+  const replies = run.host.snapshot().replies;
+  assert.deepEqual([...replies.keys()], ["ca-canvas"]);
+  assert.equal(replies.get("ca-canvas")!.render({ text: "value", state: new Map() }), "value");
+  run.setList([info("canvas", "fp1", false)]);
+  run.emitChanged("canvas");
+  await until(() => !run.host.snapshot().replies.size, "reply renderer removed");
+  assert.throws(late!);
+});
+
 test("widgets offer compatible modes, resolve to full pages and unload with their extension", async () => {
   const url = extensionEntryUrl("a", "fp1", "gui/index.js");
   const run = harness([info("a", "fp1")], new Map<string, ExtensionModule>([[url, {
@@ -145,6 +165,7 @@ test("an activate that throws halfway leaves nothing behind, and other extension
         activate: (ca) => {
           ca.tabs.register({ id: "panel", label: "面板", render: () => null });
           ca.toolCards.register("report", () => null);
+          ca.replies.register({ title: "unfinished", render: () => null });
           ca.events.on("run.finished", () => {});
           ca.styles.add("./panel.css");
           duringActivate = readyTabs(run.host.snapshot());
@@ -167,6 +188,7 @@ test("an activate that throws halfway leaves nothing behind, and other extension
   const snapshot = run.host.snapshot();
   const failed = snapshot.records.get("a")!;
   assert.equal(failed.status, "failed");
+  assert.equal(snapshot.replies.size, 0);
   assert.match(failed.error ?? "", /halfway/);
   assert.ok(failed.logs.some((line) => line.includes("加载失败")));
   assert.deepEqual([...snapshot.tabs.keys()], ["ext:b/panel"]);

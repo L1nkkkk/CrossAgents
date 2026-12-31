@@ -8,6 +8,8 @@
   font-family: var(--font-sans);
 }
 .reply-code { margin: .65em 0 1em; }
+.reply-extension { min-width: 0; }
+.reply-dialog .reply-extension { flex: 1; overflow: auto; }
 .reply-bar, .command-meta, .command-summary {
   display: flex;
   align-items: center;

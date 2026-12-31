@@ -1,0 +1,13 @@
+name = "canvas"
+api = 1
+version = "1.0.0"
+requires_hub = ">=0.4.14, <1.0.0"
+description = "CrossAgents Canvas · 在 AI 回复里操作图表、函数、步骤动画和三维线框。向新会话提供 ca-canvas 输出规范。"
+access = "read"
+
+[gui]
+entry = "gui/index.js"
+
+[[prompts]]
+groups = ["conversation", "lead"]
+file = "prompt.md"

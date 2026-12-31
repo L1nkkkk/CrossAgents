@@ -5,6 +5,7 @@ on:
     branches: [main]
     paths:
       - "apps/mobile-web/**"
+      - "extensions/canvas/gui/runtime.js"
       - "apps/shared/**"
       - "apps/gui/src/lib/accountCatalog.ts"
       - "apps/gui/src/lib/connectionScope.ts"

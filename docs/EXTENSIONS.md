@@ -14,6 +14,8 @@
 
 ## 插件中心与本地包
 
+[Canvas 交互回复](CANVAS.md)使用 `ca.replies.register({title,render})` 注册 `ca-<扩展名>` 消息围栏。桌面端在启用后加载已审批的插件，PWA 内置受支持的渲染器。入口见 [extensions/canvas](../extensions/canvas)。
+
 [官方故障诊断插件](DIAGNOSTICS.md)展示了如何组合后台事件、工作台组件、人工配置的复核规则和公开反馈。源码见 [extensions/diagnostics](../extensions/diagnostics)。
 
 从桌面 0.4.0 和 Hub 0.4.14 起，可在「更多工具 → 插件中心」导入本地文本包。可选的 [Work 看板](../extensions/work-board/gui/index.js) 使用现有 API 1 注册页面，独立维护分类规则、事件刷新和页面渲染。插件可独立更新，底层驱动、权限和桥接的变更仍须更新原生组件。

@@ -1159,7 +1159,7 @@ function ItemView({
           </details>
         );
       }
-      return <MarkdownView text={item.text} agentId={agentId} transport={transport} onZoomImage={onZoomImage} />;
+      return <MarkdownView reply text={item.text} agentId={agentId} transport={transport} onZoomImage={onZoomImage} />;
 
     case "tool_call": {
       const done = item.status === "completed";
