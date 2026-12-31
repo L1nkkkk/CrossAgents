@@ -114,6 +114,26 @@ async function until(check: () => boolean, label: string, ms = 1000) {
   }
 }
 
+test("widgets offer compatible modes, resolve to full pages and unload with their extension", async () => {
+  const url = extensionEntryUrl("a", "fp1", "gui/index.js");
+  const run = harness([info("a", "fp1")], new Map<string, ExtensionModule>([[url, {
+    activate(ca) {
+      ca.widgets.register({ id: "stats", title: "监控", defaultLocation: "left",
+        views: { full: () => "details", compact: () => "summary" } });
+      assert.throws(() => ca.widgets.register({ id: "bad", title: "x", views: {} }));
+      assert.throws(() => ca.widgets.register({ id: "bad", title: "x", views: { full: () => null }, defaultLocation: "statusbar" }));
+    },
+  }]]));
+  await run.host.start();
+  const page = run.host.snapshot().pages.get("a/stats")!;
+  assert.equal(page.render({ extension: "a" }), "details");
+  assert.equal(page.widget?.views.compact?.({ extension: "a" }), "summary");
+  assert.ok(!page.widget?.locations?.includes("statusbar"));
+  run.setList([]);
+  run.emitChanged("a");
+  await until(() => !run.host.snapshot().pages.size, "widget removed");
+});
+
 test("an activate that throws halfway leaves nothing behind, and other extensions load", async () => {
   const a = extensionEntryUrl("a", "fp1", "gui/index.js");
   const b = extensionEntryUrl("b", "fp1", "gui/index.js");

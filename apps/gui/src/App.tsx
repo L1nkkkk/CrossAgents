@@ -12,6 +12,8 @@ import { BrowserHost } from "./browser";
 import { startNew } from "./menubar";
 import { toggleRail } from "./rail";
 import { Sidebar, SidebarRail } from "./Sidebar";
+import { Dashboard, Stage, Region } from "./workbench/Cards";
+import { Workbench } from "./workbench/state";
 import { useSystemNotices } from "./notify";
 import { Titlebar, closeSidebarPeek, hoverSidebar, inDesktop, toggleSidebar, unhoverSidebar, useSidebar } from "./titlebar";
 import { setWindowMode, useWindowMode } from "./windowMode";
@@ -285,6 +287,9 @@ export function App() {
   /** What the tabs follow here; pages with neither conversation nor run have no docks. */
   let tools: Pick<Parameters<typeof ToolColumn>[0], "follow" | "task" | "run" | "onClose" | "onCloseTask"> | null = null;
   switch (section) {
+    case "dashboard":
+      main = <Dashboard />;
+      break;
     case "runs":
       main = a ? <RunView runId={a} selectedTask={b === "tasks" ? c : undefined} confirmDelete={b === "delete"} /> : <HomeView />;
       if (a && routeTask)
@@ -413,7 +418,7 @@ export function App() {
         </>
       )}
       <div className="center-col">
-        <main className="main">{mismatch ? <VersionMismatchView {...mismatch} /> : main}</main>
+        <Stage><main className="main">{mismatch ? <VersionMismatchView {...mismatch} /> : main}</main></Stage>
         {below && tools && (
           <>
             <div
@@ -429,6 +434,7 @@ title="拖动调整高度，双击还原，拖到底收起"
             </section>
           </>
         )}
+        <Region zone="statusbar" />
       </div>
       {drawer && tools && (
         <aside className="drawer">
@@ -467,12 +473,12 @@ title="拖动调整宽度，双击还原，拖到边上收起"
       </div>
     );
   }
-  if (!inDesktop) return app;
+  if (!inDesktop) return <Workbench route={route}>{app}</Workbench>;
   return (
-    <div className="window">
+    <Workbench route={route}><div className="window">
       <Titlebar />
       {app}
-    </div>
+    </div></Workbench>
   );
 }
 

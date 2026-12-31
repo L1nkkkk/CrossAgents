@@ -1,3 +1,4 @@
+import { LayoutButton, Picker } from "./workbench/Cards";
 // The window's title bar, drawn by the page like Codex's desktop app: back and forward, the
 // sidebar toggle and the 文件 / 编辑 / 视图 / 帮助 menus; the strip drags the window. Page and
 // tool-column headers stay the first row of their own panels, as in Codex.
@@ -124,12 +125,12 @@ export function Titlebar({ title }: { title?: string }) {
 
   const onBarMouseDown = (event: React.MouseEvent<HTMLElement>) => {
     if (!inTauri || event.button !== 0) return;
-    if ((event.target as Element).closest("button, a, input, [role='menu'], [role='menuitem']")) return;
+    if ((event.target as Element).closest("button, a, input, select, [role='menu'], [role='menuitem']")) return;
     window.crossagents?.command?.("drag");
   };
   const onBarDoubleClick = (event: React.MouseEvent<HTMLElement>) => {
     if (!inTauri) return;
-    if ((event.target as Element).closest("button, a, input, [role='menu'], [role='menuitem']")) return;
+    if ((event.target as Element).closest("button, a, input, select, [role='menu'], [role='menuitem']")) return;
     window.crossagents?.command?.("maximize");
   };
 
@@ -153,6 +154,8 @@ export function Titlebar({ title }: { title?: string }) {
       <MenuBar />
       {title && <div className="titlebar-title">{title}</div>}
       <div className="titlebar-right">
+        <Picker />
+        <LayoutButton />
         <div className="titlebar-mode-actions">
           <button
             type="button"

@@ -1,6 +1,6 @@
 name = "node-monitor"
 api = 1
-version = "1.2.0"
+version = "1.3.0"
 requires_hub = ">=0.4.14, <1.0.0"
 description = "节点监控 · 每核负载、内存、GPU 功耗与频率、网络、磁盘吞吐和运行时间。侧栏与详情共用按需采样。"
 access = "read"

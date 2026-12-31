@@ -392,6 +392,7 @@ export function activate(ca) {
 |---|---|
 | `ca.tabs.register` | 工具列的标签页 |
 | `ca.pages.register` | 主区页面及侧栏入口。可选 `sidebar` 渲染可折叠摘要 |
+| `ca.widgets.register` | [工作台卡片](WORKBENCH.md)。同一注册可提供极简、紧凑、标准和完整视图，自动生成页面入口。兼容旧桌面时先检测接口 |
 | `ca.toolCards.register(toolName, render)` | 自定义某个工具调用在对话里的卡片 |
 | `ca.settings.register` | 插件自己的设置区块 |
 | `ca.styles.add(path)` | 加一份 CSS；颜色用现有的 CSS 变量，换主题自动跟随 |

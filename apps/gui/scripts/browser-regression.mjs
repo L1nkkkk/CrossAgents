@@ -58,6 +58,8 @@ async function runUiRegression(page, url) {
 
   await page.navigate(`${url}/?scenario=model-search`);
   await until("!!document.querySelector('.mode-pick')");
+  // Headless Chrome can load unfocused. Account polling waits for focus.
+  await js("document.hasFocus = () => true; window.dispatchEvent(new Event('focus'))");
   await js("[...document.querySelectorAll('.mode-pick button')].find(b=>b.textContent.includes('Chat')).click()");
   const cold = await until("!!document.querySelector('.chip-model button')");
   await sleep(1000);
@@ -189,6 +191,50 @@ async function runUiRegression(page, url) {
   assert(modalAfter.inner > modalBefore.inner && modalAfter.outer === modalBefore.outer && matrix.modal.boundary.outer === modalBefore.outer, "modal independence");
   assert(Object.values(matrix).every((row) => Object.values(row).every((p) => p.window === 0)), "no window displacement");
   if (!isBaseline) assert(returning < 100 && menu.reads === readBefore, "return mount retains models without another request");
+  if (!baseline) {
+    await page.navigate(`${url}/?scenario=diagram&check=workbench`);
+    await until("!!document.querySelector('.convo-inner') && !!document.querySelector('.main textarea') && !!document.querySelector('.sidebar .member-top')");
+    const checkRight = async () => {
+      await until("!!document.querySelector('.wb-aux')");
+      await js(`(() => {
+        const toggle = document.querySelector('.wb-aux-toggle');
+        if (toggle.offsetWidth && toggle.getAttribute('aria-expanded') === 'false') toggle.click();
+      })()`);
+      await until("!!document.querySelector('.wb-right [data-widget=work]')");
+    };
+    // The editor must preserve the live conversation, including unsubmitted input.
+    await js(`(() => {
+      const input = window.__wbInput = document.querySelector('.main textarea');
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(input, 'draft for layout regression');
+      input.dispatchEvent(new Event('input', {bubbles:true}));
+      document.querySelector('.wb-nav .wb-layout-button').click();
+    })()`);
+    await until("!!document.querySelector('.wb-editor[open]')");
+    const choose = (id) => js(`(() => {
+      const sel=document.querySelector('.wb-editor header select');
+      sel.value=${JSON.stringify(id)};
+      sel.dispatchEvent(new Event('change',{bubbles:true}));
+    })()`);
+    await choose("develop");
+    await until("!!document.querySelector('.wb-preview-right .wb-card')");
+    await js("document.querySelector('.wb-editor header .primary').click()");
+    await checkRight();
+    const saved = await js("localStorage.getItem('crossagents.workbench.v1')");
+    await js("document.querySelector('.wb-nav .wb-layout-button').click()");
+    await until("!!document.querySelector('.wb-editor[open]')");
+    await choose("focus");
+    await js("document.querySelector('.wb-editor header button.primary').previousElementSibling.click()");
+    await until("!document.querySelector('.wb-editor')");
+    if (!saved || saved !== await js("localStorage.getItem('crossagents.workbench.v1')") || !(await js(`window.__wbInput === document.querySelector('.main textarea')
+        && window.__wbInput.value === 'draft for layout regression'
+        && !!document.querySelector('.wb-right [data-widget=work]')`))) {
+      throw new Error("layout save or cancel interrupted the conversation");
+    }
+    await page.navigate(`${url}/?scenario=diagram&check=restored`);
+    await until("!!document.querySelector('.convo-inner') && !!document.querySelector('.sidebar .member-top')");
+    await checkRight();
+    console.log("Workbench save/cancel kept the live composer and draft");
+  }
   if (!baseline) {
     // A previously paired desktop can switch routes without redeeming another code.
     for (const scenario of ["connection-link-remote", "connection-remote"]) {

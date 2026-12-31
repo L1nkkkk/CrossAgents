@@ -35,21 +35,20 @@ import { todoItems, visibleTodos, type TodoItem } from "./lib/todos";
 import { useUnsortedIssues } from "./lessons/unsorted";
 import { useUnboundProjects } from "./lessons/projects";
 import { FEATURE_LABELS, hiddenByHub, missingText, useFeatureSupport, useHubFeatures } from "./lib/features";
-import { useQuestions } from "./questions";
 import { startNew } from "./menubar";
 import { resetText } from "./lib/quota";
 import { groupPoolAccounts, memberNodeLabel } from "./lib/accountPool";
 import { openBeside } from "./panes";
 import { useExtensions } from "./extensions/defaults";
-import { handlersFor } from "./extensions/page/Host";
-import { RegisteredBody } from "./extensions/page/panels";
 import type { PageRegistration } from "./extensions/host";
-import { useQuota } from "./views/Quota";
 import { markWords } from "./lib/connection";
 import { useConnectionState } from "./lib/useConnection";
 import { OsIcon } from "./osIcon";
 import "./sidebar.css";
-import { CHATS, selectWorkspace, useWorkspaces, wsHref, wsKey } from "./workspace";
+import { LayoutDashboard } from "lucide-react";
+import { Region, LayoutButton } from "./workbench/Cards";
+import { useBoard } from "./workbench/state";
+import { CHATS, selectWorkspace, wsHref, wsKey } from "./workspace";
 import { encodeSessionDrag, ScopedNameLabel } from "./sessionRef";
 
 const Confirmed = createContext(true);
@@ -123,34 +122,9 @@ function extensionHref(page: PageRegistration) {
   return "#/ext/" + encodeURIComponent(page.extension) + "/" + encodeURIComponent(page.id);
 }
 
-function SidebarPanels({ pages, route }: { pages: PageRegistration[]; route: readonly string[] }) {
-  const folded = foldedPlugins.use();
-  if (!pages.length) return null;
-  return <div className="ext-side-panels">
-    {pages.map(page => {
-      const href = extensionHref(page);
-      const closed = folded.has(href);
-      const active = route[0] === "ext" && route[1] === page.extension && route[2] === page.id;
-      return <section key={href} className="ext-side-panel" aria-label={page.label}>
-        <div className="ext-side-header">
-          <button type="button" className="icon-btn" aria-label={(closed ? "展开" : "收起") + page.label}
-            aria-expanded={!closed} onClick={() => foldedPlugins.toggle(href)}>
-            <Icon name={closed ? "chevronRight" : "chevron"} size={13} />
-          </button>
-          <a href={href} aria-current={active ? "page" : undefined} title={page.label + " · " + page.extension}>
-            <span>{page.label}</span><Icon name="panel" size={13} />
-          </a>
-        </div>
-        {!closed && page.sidebar && <RegisteredBody registration={{ ...page, render: page.sidebar }} handlersFor={handlersFor} />}
-      </section>;
-    })}
-  </div>;
-}
-
 /** Minimalist 44px collapsed icon rail: expand, new, search, live/waiting session avatars, tools popover, settings. */
 export function SidebarRail({ route, onExpand }: { route: string[]; onExpand: () => void }) {
-  const agents = useHubData(() => api.listAgents().then((r) => r.agents), [], (e) => e.type.startsWith("agent."));
-  const questions = useQuestions();
+  const { projects: { agents }, questions } = useBoard();
   const unread = useUnread();
   const runningJobs = useRunningJobs();
   const [toolsOpen, setToolsOpen] = useState(false);
@@ -181,6 +155,7 @@ export function SidebarRail({ route, onExpand }: { route: string[]; onExpand: ()
       <a className={`rail-btn ${!route[0] ? "active" : ""}`} href="#/" onClick={() => selectWorkspace("")} title="新建会话 (Ctrl+N)" aria-label="新建会话">
         <Icon name="plus" size={16} />
       </a>
+      <a className={`rail-btn ${route[0]==="dashboard"?"active":""}`} href="#/dashboard" title="工作台" aria-label="工作台"><LayoutDashboard size={16}/></a>
       <a className={`rail-btn ${workRoute(route) ? "active" : ""}`} href="#/works" title="Work 工作组" aria-label="Work 工作组">
         <Icon name="panel" size={16} />
       </a>
@@ -507,9 +482,8 @@ function OtherWorks({ works, runs, agents, route }: { works: Work[]; runs: RunDe
 }
 
 export function Sidebar({ route }: { route: string[] }) {
-  const { list, tree, agents, loaded } = useWorkspaces();
+  const { projects: { list, tree, agents, loaded }, questions } = useBoard();
   const nodes = useNodes();
-  const questions = useQuestions();
   const pinned = usePinned();
   const order = projectOrder.use();
   const unread = useUnread();
@@ -599,7 +573,7 @@ export function Sidebar({ route }: { route: string[] }) {
   const unboundProjects = useUnboundProjects(runs);
   // Pages an extension registered (`ca.pages`): each is one row here, and only while it loaded.
   const registeredPages = [...useExtensions().pages.values()];
-  const extensionPages = registeredPages.filter(page => !page.sidebar);
+  const extensionPages = registeredPages.filter(page => !page.sidebar && !page.widget?.defaultLocation);
   const [onlyActive, setOnlyActive] = useState(false);
   const inToolRoute = ["usage", "expertise", "git", "lessons", "extensions", "ext"].includes(route[0] ?? "");
   const [toolsOpen, setToolsOpen] = useState(false);
@@ -759,6 +733,12 @@ export function Sidebar({ route }: { route: string[] }) {
               <Icon name="panel" size={16} />
               <span>Work 工作组</span>
             </a>
+            <div className="wb-nav">
+              <a className={"nav-new-full " + (route[0]==="dashboard"?"active":"")} href="#/dashboard">
+                <LayoutDashboard size={16}/><span>工作台</span>
+              </a>
+              <LayoutButton />
+            </div>
             <button
               type="button"
               className={`nav-tools-toggle ${inToolRoute ? "on" : ""}`}
@@ -814,7 +794,7 @@ export function Sidebar({ route }: { route: string[] }) {
               </div>
             )}
           </div>
-          <SidebarPanels pages={registeredPages.filter(page => page.sidebar)} route={route} />
+          <Region zone="left" />
           <div className="scroll">
             {extensionPages.length > 0 && (
               <section className="group ext-nav-pages">
@@ -1796,7 +1776,6 @@ function storedSet(key: string) {
 const projectOrder = storedSet("crossagents.projectOrder");
 const pins = storedSet("crossagents.pinned");
 const collapsedGroups = storedSet("crossagents.collapsed");
-const foldedPlugins = storedSet("crossagents.sidebar.foldedPages");
 const usePinned = pins.use;
 const togglePinned = pins.toggle;
 const useCollapsed = collapsedGroups.use;
@@ -1880,7 +1859,7 @@ function SidebarFooter({ route }: { route: string[] }) {
 
 /** Compact quota pill (`4/8`) with a hover/focus popover grouped by vendor (deduplicated across nodes). */
 function QuotaPill() {
-  const quota = useQuota();
+  const { quota } = useBoard();
   const nodes = useNodes();
   const localNodeName = (nodes.data ?? []).find((n) => n.local)?.hostname || "中心";
   const accounts = quota.data?.accounts ?? [];

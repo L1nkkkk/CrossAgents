@@ -1,6 +1,26 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { metrics, current, updateRows, monitoring, rate } from "../../extensions/node-monitor/gui/index.js";
+import { activate, metrics, current, updateRows, monitoring, rate } from "../../extensions/node-monitor/gui/index.js";
+
+test("one widget on current desktops and one sidebar page on older desktops",t=>{
+  const pages=[],widgets=[],tabs=[];
+  const ca={pages:{register:p=>pages.push(p)}, tabs:{register:p=>tabs.push(p)},styles:{add(){}}};
+  const previous=globalThis.document;
+  globalThis.document=new EventTarget();
+  t.after(()=>{if(previous===undefined)delete globalThis.document;else globalThis.document=previous});
+  const stop=activate({...ca,widgets:{register:w=>widgets.push(w)}});
+  assert.equal(widgets.length,1);
+  assert.equal(pages.length,0);
+  assert.deepEqual(Object.keys(widgets[0].views),["mini","compact","standard","full"]);
+  assert.equal(widgets[0].defaultLocation,"left");
+  stop();
+  const stopOld=activate(ca);
+  assert.equal(pages.length,1);
+  assert.equal(pages[0].id,widgets[0].id);
+  assert.equal(typeof pages[0].sidebar,"function");
+  assert.equal(tabs.length,2);
+  stopOld();
+});
 
 const pc={id:"pc",name:"Workstation",os:"windows",online:true,connected_at:"a"};
 const reading={cpu:0,temp:null,total:1000,used:800,gpus:[{load:13},{load:42,temp:43,used:0,total:4000}]};

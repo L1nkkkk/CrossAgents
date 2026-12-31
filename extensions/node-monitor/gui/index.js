@@ -227,7 +227,15 @@ export function activate(ca) {
           ? " · CPU 温度需要 LibreHardwareMonitor 或 OpenHardwareMonitor 提供传感器读数。"
           : " · 系统未提供可读的 CPU 温度。")));
   }
-  function Summary() {
+  function Mini() {
+    const {rows,error,stamp}=useMonitor();
+    const online=rows.filter(r=>r.online);
+    const r=online.find(r=>!r.local&&r.data) || online.find(r=>r.data);
+    return h("a",{href:"#/ext/node-monitor/overview",title:error||r?.name||"节点监控"},
+      stamp?online.length+"/"+rows.length+" 在线":error?"节点采样失败":"节点采样中",
+      r&&" · CPU "+percent(r.data.cpu)+" · 内存 "+percent(r.data.mem));
+  }
+  function Summary({standard=false}) {
     const {rows,stamp,busy,error,period} = useMonitor();
     const href = "#/ext/node-monitor/overview";
     return h("div",{className:"nm-mini"},
@@ -246,7 +254,9 @@ export function activate(ca) {
             h("span",null,r.name),
             h("small",null,r.status || (isNum(d.gpuTemp) ? "GPU "+degrees(d.gpuTemp)
               : isNum(d.cpuTemp) ? "CPU "+degrees(d.cpuTemp) : r.os))),
-          d && h("span",{className:"nm-mini-grid"},["cpu","mem","gpu"].map(k=>meter(k,d[k]))));
+          d && h("span",{className:"nm-mini-grid"+(standard?" nm-expanded":"")},
+            (standard?fields.map(([k])=>k):["cpu","mem","gpu"]).map(k=>meter(k,d[k]))),
+          standard && d && strip(d));
       }),
       h("a",{className:"nm-open",href},"查看节点详情 ↗"));
   }
@@ -276,7 +286,13 @@ export function activate(ca) {
           h("small",null,row.online?"在线":"离线",row.online && row.connected_at ? " · 连接于 "+new Date(row.connected_at).toLocaleString("zh-CN"):"")),
         details(row)));
   }
-  ca.pages.register({id:"overview",label:"节点监控",render:()=>h(Panel),sidebar:()=>h(Summary)});
+  if (ca.widgets?.register) {
+    ca.widgets.register({id:"overview",title:"节点监控",defaultLocation:"left",views:{
+      mini:()=>h(Mini),compact:()=>h(Summary),standard:()=>h(Summary,{standard:true}),full:()=>h(Panel)
+    }});
+  } else {
+    ca.pages.register({id:"overview",label:"节点监控",render:()=>h(Panel),sidebar:()=>h(Summary)});
+  }
   ca.tabs?.register({id:"monitor",label:"节点监控",render:()=>h("div",{className:"nm-tab"},h(Summary))});
   return monitor.dispose;
 }

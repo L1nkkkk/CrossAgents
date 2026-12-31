@@ -19,6 +19,7 @@ import type { JsonValue } from "@bindings/serde_json/JsonValue";
 import type { HubEvent } from "../hub";
 import { extTabOf, type ExtTab } from "./tabs.ts";
 import { normalizeToolName, type ToolCallItem } from "./toolcards.ts";
+import { allowed, modes, zones, type Mode, type Zone } from "../lib/workbench.ts";
 
 /** How long one extension's entry may take to import, and its `activate` to finish. */
 export const ACTIVATE_TIMEOUT_MS = 10_000;
@@ -60,6 +61,13 @@ export type CardRegistration = {
   render: (context: ExtensionCardContext) => React.ReactNode;
 };
 
+export type WidgetDefinition = {
+  id: string;
+  title: string;
+  locations?: Zone[];
+  defaultLocation?: Zone;
+  views: Partial<Record<Mode, (context: ExtensionPanelContext) => React.ReactNode>>;
+};
 export type PageRegistration = {
   extension: string;
   id: string;
@@ -68,6 +76,7 @@ export type PageRegistration = {
   render: (context: ExtensionPanelContext) => React.ReactNode;
   /** A compact companion view. The sidebar unmounts it when folded. */
   sidebar?: (context: ExtensionPanelContext) => React.ReactNode;
+  widget?: WidgetDefinition;
 };
 
 export type SettingsRegistration = PageRegistration;
@@ -96,6 +105,7 @@ export type ExtensionCa = {
   pages: {
     register(definition: { id: string; label?: string; render: PageRegistration["render"]; sidebar?: PageRegistration["sidebar"] }): void;
   };
+  widgets: { register(definition: WidgetDefinition): void };
   settings: {
     register(definition: { id: string; label?: string; render: (context: ExtensionPanelContext) => React.ReactNode }): void;
   };
@@ -408,6 +418,24 @@ export function createExtensionHost(options: ExtensionHostOptions) {
             fingerprint,
             render: definition.render,
           });
+          publish();
+        },
+      },
+      widgets: {
+        register(definition) {
+          guard();
+          const { id, title, views, locations = [...zones], defaultLocation } = definition;
+          if (!/^[a-zA-Z0-9_-]{1,96}$/.test(id) || !title?.trim() || !views ||
+              !Array.isArray(locations) || !locations.length || locations.some(zone => !zones.includes(zone)) ||
+              Object.entries(views).some(([key, view]) => !modes.includes(key as Mode) || typeof view !== "function"))
+            throw Error("无效的工作台模块定义");
+          const spec = {key:id, title, locations, modes:modes.filter(m => !!views[m])};
+          const usable = locations.filter(z => allowed(spec, z).length);
+          if (!usable.length || (defaultLocation && !usable.includes(defaultLocation))) throw Error("模块没有兼容的显示方式");
+          const render = views.full ?? views.standard ?? views.compact ?? views.mini!;
+          rec.pages = rec.pages.filter(p => p.id !== id);
+          rec.pages.push({extension:rec.name,id,label:title.trim(),fingerprint,render,
+            widget:{id,title,locations:usable,defaultLocation,views:{...views}}});
           publish();
         },
       },
