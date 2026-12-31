@@ -1,10 +1,26 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { metrics, current, updateRows, monitoring } from "../../extensions/node-monitor/gui/index.js";
+import { metrics, current, updateRows, monitoring, rate } from "../../extensions/node-monitor/gui/index.js";
 
 const pc={id:"pc",name:"Workstation",os:"windows",online:true,connected_at:"a"};
 const reading={cpu:0,temp:null,total:1000,used:800,gpus:[{load:13},{load:42,temp:43,used:0,total:4000}]};
 const packet={installed:true,now:100,local:reading,remote:{at:99,records:{pc:{connected:"a",sample:reading}}}};
+test("detailed readings retain valid zeros, isolate bad values and avoid duplicating the boot volume",()=>{
+  const data=metrics({perCore:[0,1.5,120,null],readRate:0,writeRate:-1,uptime:61,
+    disk:"C:",volumes:[{name:"C:"},{name:"D:",total:200,used:100}],
+    gpus:[{fan:0,watts:42.5,clock:-1,encode:120,decode:0}]});
+  assert.deepEqual(data.perCore,[0,1.5,null,null]);
+  assert.deepEqual(data.volumes.map(v=>[v.name,v.percent]),[["D:",50]]);
+  assert.equal(data.adapter.fan,0);
+  assert.equal(data.adapter.watts,42.5);
+  assert.equal(data.adapter.decode,0);
+  assert.equal(data.adapter.clock,null);
+  assert.equal(data.adapter.encode,null);
+  assert.equal(rate(data.readRate),"0 B/s");
+  assert.equal(rate(data.writeRate),"—");
+  assert.equal(rate(2**20),"1.0 MiB/s");
+  assert.equal(rate(undefined),"—");
+});
 test("both sidebars and detail share one query, one selection and one visibility listener",async t=>{
   const doc=Object.assign(new EventTarget(),{hidden:false});
   let calls=0;

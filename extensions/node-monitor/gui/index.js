@@ -2,7 +2,17 @@ const isNum = Number.isFinite;
 const pct = n => isNum(n) && n >= 0 && n <= 100 ? n : null;
 const temp = n => isNum(n) && n > 0 && n <= 140 ? n : null;
 const label = v => typeof v === "string" ? v.slice(0, 120) : "";
-const percent = n => isNum(n) ? Math.round(n) + "%" : "—";
+const percent = n => !isNum(n) ? "—" : n > 0 && n < 1 ? "<1%" : Math.round(n) + "%";
+const count = n => isNum(n) && n >= 0 ? n : null;
+export function rate(n) {
+  if (count(n) === null) return "—";
+  const i = n < 1024 ? 0 : Math.min(3, Math.floor(Math.log2(n) / 10));
+  return (n / 1024**i).toFixed(i ? 1 : 0) + " " + ["B","KiB","MiB","GiB"][i] + "/s";
+}
+function duration(seconds) {
+  const days = Math.floor(seconds / 86400);
+  return (days ? days + " 天 " : "") + Math.floor(seconds / 3600) % 24 + " 小时 " + Math.floor(seconds / 60) % 60 + " 分";
+}
 const degrees = n => isNum(n) ? Math.round(n) + "°C" : "—";
 const gib = n => (n / 1073741824).toFixed(1);
 const capacity = (a,b) => isNum(a) && isNum(b) && b > 0 && a >= 0 && a <= b
@@ -12,10 +22,18 @@ const capacity = (a,b) => isNum(a) && isNum(b) && b > 0 && a >= 0 && a <= b
 export function metrics(s) {
   const gpus = (Array.isArray(s.gpus) ? s.gpus : []).slice(0,16).filter(g => g && typeof g === "object")
     .map(g => ({ name: label(g.name), gpu: pct(g.load), temp: temp(g.temp), engine: g.source === "engine",
+      watts:count(g.watts), powerLimit:count(g.powerLimit), clock:count(g.clock), memoryClock:count(g.memoryClock),
+      fan:pct(g.fan), encode:pct(g.encode), decode:pct(g.decode),
       vram: capacity(g.used,g.total) }));
   const gpu = gpus.reduce((best,g) => !best || (g.gpu ?? -1) > (best.gpu ?? -1) ? g : best, null);
   const memory = capacity(s.used,s.total), storage = capacity(s.diskUsed,s.diskTotal);
   return { model: label(s.model), cores: isNum(s.cores) ? s.cores : null, cpu: pct(s.cpu),
+    perCore:Array.isArray(s.perCore) ? s.perCore.slice(0,128).map(pct) : [],
+    uptime:count(s.uptime), processes:count(s.processes), threads:count(s.threads),
+    rx:count(s.rx), tx:count(s.tx), readRate:count(s.readRate), writeRate:count(s.writeRate),
+    commit:capacity(s.committed,s.commitLimit), swap:capacity(s.swapUsed,s.swapTotal),
+    volumes:(Array.isArray(s.volumes)?s.volumes:[]).slice(0,32)
+      .filter(v=>v && label(v.name) && v.name!==s.disk).map(v=>({name:label(v.name),...capacity(v.used,v.total)})),
     cpuTemp: temp(s.temp), memory, mem: memory.percent, device:label(s.disk), storage, disk:storage.percent,
     gpu: gpu?.gpu, gpuTemp: gpu?.temp, adapter: gpu, vram: gpu?.vram.percent, gpus };
 }
@@ -149,6 +167,23 @@ export function activate(ca) {
         pts.map((p,i)=>p && h("circle",{key:i,cx:p[0],cy:p[1],r:1.8,fill:"currentColor"}))),
       h("small",null,subtitle));
   }
+  function strip(d) {
+    const watts = d.adapter?.watts;
+    const labels = [
+      ["内存", isNum(d.mem) && d.memory.text],
+      ["显存", isNum(d.vram) && d.adapter.vram.text],
+      ["磁盘", d.storage.free],
+      ["网络", (isNum(d.rx)||isNum(d.tx)) && "↓ "+rate(d.rx)+"  ↑ "+rate(d.tx)],
+      ["GPU", isNum(watts) && watts.toFixed(1)+" W"],
+    ];
+    return h("span",{className:"nm-strip"},labels.map(([k,v])=>v &&
+      h("span",{key:k},h("small",null,k),v)));
+  }
+  function facts(values) {
+    const items=values.filter(([,v])=>v!==false && v!=null);
+    return items.length>0 && h("dl",{className:"nm-facts"},items.map(([k,v])=>
+      h("div",{key:k},h("dt",null,k),h("dd",null,v))));
+  }
   function details(row) {
     const s = row.data;
     if (!s) return h("p",{className:"nm-note"},({
@@ -158,16 +193,34 @@ export function activate(ca) {
     })[row.status] || row.status + "，请刷新或检查采集器。");
     const gpu = s.adapter;
     return h(ca.Fragment,null,
-      h("div",{className:"nm-caption"},s.model, s.cores ? " · "+s.cores+" 逻辑核" : ""),
+      h("div",{className:"nm-caption"},s.model, s.cores ? " · "+s.cores+" 逻辑核" : "",
+        isNum(s.uptime) && " · 已开机 "+duration(s.uptime),
+        isNum(s.processes) && " · "+s.processes+" 进程",isNum(s.threads) && " · "+s.threads+" 线程"),
+      s.perCore.some(isNum) && h("div",{className:"nm-corebox"},
+        h("div",{className:"nm-line"},h("strong",null,"逻辑处理器"),h("small",null,"每格为一个逻辑核的实时负载")),
+        h("div",{className:"nm-cores"},s.perCore.map((v,i)=>h("span",{key:i,
+          style:{"--busy":(v??0)+"%"},title:"CPU "+i+" · "+percent(v)},
+          h("small",null,"#"+i),h("b",null,percent(v)))))),
       h("div",{className:"nm-charts"},
         chart(row,"cpu","CPU",isNum(s.cpuTemp) ? "温度 "+degrees(s.cpuTemp) : "CPU 温度未提供"),
         chart(row,"mem","内存",s.memory.text + (row.os==="macos"?" · 估算":"")),
         chart(row,"gpu","GPU",gpu ? gpu.name + (gpu.engine?" · 最忙引擎":"") : "未检测到可读 GPU"),
         chart(row,"vram","显存",gpu?.vram.text==="未提供" && row.arch==="aarch64" && row.os==="macos"
           ? "与系统共享内存" : gpu?.vram.text || "未提供")),
-      h("div",{className:"nm-spec"},h("b",null,"系统盘 "+s.device),s.storage.text,h("span",null,s.storage.free)),
-      s.gpus.map((g,i)=>h("div",{className:"nm-spec",key:i},h("b",null,g.name),
-        h("span",null,"负载 "+percent(g.gpu)),h("span",null,"温度 "+degrees(g.temp)),h("span",null,"显存 "+g.vram.text))),
+      facts([["网络下载",isNum(s.rx)&&rate(s.rx)],["网络上传",isNum(s.tx)&&rate(s.tx)],
+        ["磁盘读取",isNum(s.readRate)&&rate(s.readRate)],["磁盘写入",isNum(s.writeRate)&&rate(s.writeRate)]]),
+      h("div",{className:"nm-spec"},h("b",null,"内存"),s.memory.free,
+        isNum(s.commit.percent) && h("span",null,"已提交 "+s.commit.text),
+        isNum(s.swap.percent) && h("span",null,"交换空间 "+s.swap.text)),
+      [ {name:"系统盘 "+s.device,...s.storage}, ...s.volumes ].map(v=>
+        h("div",{className:"nm-spec",key:v.name},h("b",null,v.name),v.text,h("span",null,v.free))),
+      s.gpus.map((g,i)=>h("div",{key:i},
+        h("div",{className:"nm-spec"},h("b",null,g.name),
+          h("span",null,"负载 "+percent(g.gpu)),h("span",null,"温度 "+degrees(g.temp)),h("span",null,"显存 "+g.vram.text)),
+        facts([["功耗 / 上限",isNum(g.watts)&&g.watts.toFixed(1)+(isNum(g.powerLimit)?" / "+g.powerLimit:"")+" W"],
+          ["核心频率",isNum(g.clock)&&g.clock+" MHz"],["显存频率",isNum(g.memoryClock)&&g.memoryClock+" MHz"],
+          ["风扇转速比",isNum(g.fan)&&percent(g.fan)],
+          ["视频编码",isNum(g.encode)&&percent(g.encode)],["视频解码",isNum(g.decode)&&percent(g.decode)]]))),
       h("small",{className:"nm-foot"},"最近 36 次采样 · 仅保留在当前页面",
         s.gpus.length>1 && " · 曲线显示负载最高的 GPU",
         !isNum(s.cpuTemp) && (row.os==="windows"
@@ -216,7 +269,8 @@ export function activate(ca) {
           h("small",null,({windows:"Windows",linux:"Linux",macos:"macOS"})[r.os]||r.os," · ",r.arch)),
         r.data ? h("span",{className:"nm-values"},fields.map(([key])=>meter(key,r.data[key])),
           h("span",{className:"nm-temps"},h("small",null,"CPU ",degrees(r.data.cpuTemp)),h("small",null,"GPU ",degrees(r.data.gpuTemp))))
-          : h("span",{className:"nm-status"},r.status))),
+          : h("span",{className:"nm-status"},r.status),
+        r.data && strip(r.data))),
       row && h("div",{className:"nm-detail"},
         h("div",{className:"nm-line"},h("strong",null,row.name),
           h("small",null,row.online?"在线":"离线",row.online && row.connected_at ? " · 连接于 "+new Date(row.connected_at).toLocaleString("zh-CN"):"")),

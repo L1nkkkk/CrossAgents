@@ -3,7 +3,10 @@
 set -eu
 export LC_ALL=C
 export PATH=/usr/bin:/bin:/usr/sbin:/sbin
-cpu=$(top -l 2 -s 1 -n 0 | awk '/CPU usage:/ {gsub("%","",$7); if ($7 ~ /^[0-9.]+$/) v=100-$7} END {print v==""?"null":v}')
+summary=$(top -l 2 -s 1 -n 0)
+cpu=$(printf '%s\n' "$summary" | awk '/CPU usage:/ {gsub("%","",$7); if ($7 ~ /^[0-9.]+$/) v=100-$7} END {print v==""?"null":v}')
+counts=$(printf '%s\n' "$summary" | awk '/^Processes:/ {p=$2+0; for(i=2;i<=NF;i++) if($i ~ /^threads/) t=$(i-1)+0} END{if(p>0) printf ",\"processes\":%d",p; if(t>0) printf ",\"threads\":%d",t}')
+uptime=$(sysctl -n kern.boottime | awk -v now="$(date +%s)" '/sec =/ {if ($4+0>0 && $4+0<=now) print now-($4+0)}')
 model=$(sysctl -n machdep.cpu.brand_string | tr -cd 'A-Za-z0-9 ._()+-')
 cores=$(sysctl -n hw.logicalcpu)
 total=$(sysctl -n hw.memsize)
@@ -22,5 +25,5 @@ for helper in /opt/homebrew/bin/osx-cpu-temp /usr/local/bin/osx-cpu-temp; do
     break
   fi
 done
-printf '{"cpu":%s,"temp":%s,"model":"%s","cores":%s,"total":%s,"used":%s,"disk":"/Data","diskTotal":%s,"gpus":[{"name":"GPU","load":%s}]}\n' \
-  "$cpu" "${temp:-null}" "$model" "$cores" "$total" "$used" "$disk" "${gpu:-null}"
+printf '{"cpu":%s,"temp":%s,"model":"%s","cores":%s,"total":%s,"used":%s,"disk":"/Data","diskTotal":%s,"gpus":[{"name":"GPU","load":%s}],"uptime":%s%s}\n' \
+  "$cpu" "${temp:-null}" "$model" "$cores" "$total" "$used" "$disk" "${gpu:-null}" "${uptime:-null}" "$counts"
