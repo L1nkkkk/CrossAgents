@@ -1,0 +1,38 @@
+name = "diagnostics"
+api = 1
+version = "1.0.0"
+requires_hub = ">=0.4.14, <1.0.0"
+description = "CrossAgents 故障诊断 · 后台归并会话异常、节点对照、可选 AI 复核与 GitHub 反馈。写权限用于向指定会话发送复核请求。"
+access = "write"
+
+[gui]
+entry = "gui/index.js"
+
+[[on]]
+event = "agent.error"
+command = ["python3", "-B", "main.py"]
+timeout_secs = 50
+
+[[tools]]
+name = "manage"
+description = "仅供人的故障诊断面板使用。查看记录、配置复核、检查节点或处理 GitHub 反馈。"
+groups = ["human"]
+command = ["python3", "-B", "main.py"]
+timeout_secs = 50
+
+[tools.input_schema]
+type = "object"
+required = ["action"]
+additionalProperties = false
+
+[tools.input_schema.properties]
+action = { type = "string", enum = ["list", "settings", "watch", "unwatch", "probe", "review", "draft", "search", "track", "publish", "arm", "disarm", "resolve", "delete"] }
+id = { type = "integer", minimum = 1 }
+source = { type = "string", maxLength = 80 }
+reviewer = { type = "string", maxLength = 80 }
+mode = { type = "string", enum = ["once", "continuous"] }
+metrics = { type = "boolean" }
+steps = { type = "string", maxLength = 1800 }
+expected = { type = "string", maxLength = 500 }
+control = { type = "string", maxLength = 900 }
+approved = { type = "string", maxLength = 80 }

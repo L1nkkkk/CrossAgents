@@ -1,0 +1,43 @@
+<!doctype html><html lang="zh-CN" data-theme="dark"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<body style="overflow:auto"><div class="page-inner ext-host"><section class="ext-panel">
+<header class="ext-panel-head"><span>CrossAgents</span><span class="muted small">扩展 diagnostics</span></header>
+<div class="ext-panel-body" id="panel"></div></section></div>
+<script type="module">
+import React from "react";
+import { createRoot } from "react-dom/client";
+import { activate } from "/extensions/diagnostics/gui/index.js";
+import "/apps/gui/src/styles.css";
+import "/extensions/diagnostics/gui/diagnostics.css";
+const samples=[
+ ["疑似产品缺陷","CrossAgents 内部异常","app","在隔离目录中使用相同输入对比原生 CLI 和 CrossAgents，记录首个分歧。"],
+ ["执行环境","本机连接中断","local","检查本机服务及代理状态。"],
+ ["账号或厂商","限流或配额不足","quota","检查厂商配额和重试时间。"],
+ ["工作区保护","检测到未提交的重叠改动","conflict","保留改动和任务分支。"],
+];
+const agents=["Nova","Iris","Rune","Sage"].map((name,i)=>({id:String(i),name,cwd:"/fixtures",status:"idle",plugin:"codex",model:"GPT"}));
+const nodes=[{id:"local",name:"Hub 中心"},{id:"remote",name:"开发机"}];
+const items=samples.map(([category,symptom,kind,hint],i)=>({
+  id:i+1, count:4-i, source:String(i), last:Date.now()/1000-i*1800,closed:0,
+  review:i===0?"sent":null, target:i===0?"1":null,
+  evidence:{category,symptom,kind,hint,hub:"0.4.14",vendor:"codex",cli:"1.0.0",machine:["windows","x86_64"],metrics:{cpu:21,ram:62,disk:78,gpu:12}},
+}));
+const root=createRoot(document.getElementById("panel"));
+const state={items,metrics:true,watch:[]};
+window.hits=[];
+let views;
+const dispose=activate({...React,styles:{add(){}},widgets:{register(w){views=w.views}},tabs:{register(){}},settings:{register(){}},
+  events:{on(){return ()=>{}}},hub:{request:async(method,path)=>{
+    if(method==="POST"){window.hits.push(path);return;}
+    return path==="/v1/agents"?{agents}:{nodes};
+  }},tools:{call:async(_,input)=>{
+    const {action,source,reviewer,mode}=input;
+    window.hits.push(action);
+    if(action==="watch")state.watch=[{source,reviewer,mode}];
+    if(action==="probe")return {nodes:nodes.map(n=>({node:n.id,online:true,canCheck:true,machine:["windows","x86_64"],hub:{version:"1.0.0",installed:true},reported:{version:"1.0.0",installed:true}}))};
+    if(action==="draft")return {title:"测试预览",body:"这里是测试用例",approved:"no"};
+    return state;
+  }}});
+root.render(views.full());
+window.cleanup=()=>{root.unmount();dispose()};
+</script></body></html>
