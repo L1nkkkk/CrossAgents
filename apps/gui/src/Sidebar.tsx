@@ -41,6 +41,9 @@ import { resetText } from "./lib/quota";
 import { groupPoolAccounts, memberNodeLabel } from "./lib/accountPool";
 import { openBeside } from "./panes";
 import { useExtensions } from "./extensions/defaults";
+import { handlersFor } from "./extensions/page/Host";
+import { RegisteredBody } from "./extensions/page/panels";
+import type { PageRegistration } from "./extensions/host";
 import { useQuota } from "./views/Quota";
 import { markWords } from "./lib/connection";
 import { useConnectionState } from "./lib/useConnection";
@@ -116,6 +119,34 @@ const CRAWL_DELAY = 200;
 const CRAWL_PX_PER_MS = 0.04;
 /** Clipped by less than this, moving reads as jitter, not as showing more. */
 const CRAWL_MIN_PX = 8;
+function extensionHref(page: PageRegistration) {
+  return "#/ext/" + encodeURIComponent(page.extension) + "/" + encodeURIComponent(page.id);
+}
+
+function SidebarPanels({ pages, route }: { pages: PageRegistration[]; route: readonly string[] }) {
+  const folded = foldedPlugins.use();
+  if (!pages.length) return null;
+  return <div className="ext-side-panels">
+    {pages.map(page => {
+      const href = extensionHref(page);
+      const closed = folded.has(href);
+      const active = route[0] === "ext" && route[1] === page.extension && route[2] === page.id;
+      return <section key={href} className="ext-side-panel" aria-label={page.label}>
+        <div className="ext-side-header">
+          <button type="button" className="icon-btn" aria-label={(closed ? "展开" : "收起") + page.label}
+            aria-expanded={!closed} onClick={() => foldedPlugins.toggle(href)}>
+            <Icon name={closed ? "chevronRight" : "chevron"} size={13} />
+          </button>
+          <a href={href} aria-current={active ? "page" : undefined} title={page.label + " · " + page.extension}>
+            <span>{page.label}</span><Icon name="panel" size={13} />
+          </a>
+        </div>
+        {!closed && page.sidebar && <RegisteredBody registration={{ ...page, render: page.sidebar }} handlersFor={handlersFor} />}
+      </section>;
+    })}
+  </div>;
+}
+
 /** Minimalist 44px collapsed icon rail: expand, new, search, live/waiting session avatars, tools popover, settings. */
 export function SidebarRail({ route, onExpand }: { route: string[]; onExpand: () => void }) {
   const agents = useHubData(() => api.listAgents().then((r) => r.agents), [], (e) => e.type.startsWith("agent."));
@@ -123,6 +154,7 @@ export function SidebarRail({ route, onExpand }: { route: string[]; onExpand: ()
   const unread = useUnread();
   const runningJobs = useRunningJobs();
   const [toolsOpen, setToolsOpen] = useState(false);
+  const pages = useExtensions().pages;
   const inToolRoute = ["usage", "expertise", "git", "lessons", "extensions", "ext"].includes(route[0] ?? "");
   const waitingIds = new Set((questions.data?.items ?? []).filter((q) => q.status === "open").map((q) => q.from));
 
@@ -216,6 +248,12 @@ export function SidebarRail({ route, onExpand }: { route: string[]; onExpand: ()
               <Icon name="panel" size={14} />
               <span className="menu-label">插件中心</span>
             </a>
+            {[...pages.values()].map(page => (
+              <a key={extensionHref(page)} className="menu-item" href={extensionHref(page)} onClick={() => setToolsOpen(false)}>
+                <Icon name="panel" size={14} />
+                <span className="menu-label">{page.label}</span>
+              </a>
+            ))}
           </div>
         </>
       )}
@@ -560,7 +598,8 @@ export function Sidebar({ route }: { route: string[] }) {
   const unsortedIssues = useUnsortedIssues(runs);
   const unboundProjects = useUnboundProjects(runs);
   // Pages an extension registered (`ca.pages`): each is one row here, and only while it loaded.
-  const extensionPages = [...useExtensions().pages.values()];
+  const registeredPages = [...useExtensions().pages.values()];
+  const extensionPages = registeredPages.filter(page => !page.sidebar);
   const [onlyActive, setOnlyActive] = useState(false);
   const inToolRoute = ["usage", "expertise", "git", "lessons", "extensions", "ext"].includes(route[0] ?? "");
   const [toolsOpen, setToolsOpen] = useState(false);
@@ -775,6 +814,7 @@ export function Sidebar({ route }: { route: string[] }) {
               </div>
             )}
           </div>
+          <SidebarPanels pages={registeredPages.filter(page => page.sidebar)} route={route} />
           <div className="scroll">
             {extensionPages.length > 0 && (
               <section className="group ext-nav-pages">
@@ -785,7 +825,7 @@ export function Sidebar({ route }: { route: string[] }) {
                   const active = route[0] === "ext" && route[1] === page.extension && route[2] === page.id;
                   return (
                     <div key={`${page.extension}/${page.id}`} className={"nav-row " + (active ? "active" : "")}>
-                      <a className="row-link" href={`#/ext/${encodeURIComponent(page.extension)}/${encodeURIComponent(page.id)}`} title={`${page.label} · 扩展 ${page.extension}`}>
+                      <a className="row-link" href={extensionHref(page)} title={`${page.label} · 扩展 ${page.extension}`}>
                         <span className="row-lead">
                           <Icon name="panel" size={14} />
                         </span>
@@ -1756,6 +1796,7 @@ function storedSet(key: string) {
 const projectOrder = storedSet("crossagents.projectOrder");
 const pins = storedSet("crossagents.pinned");
 const collapsedGroups = storedSet("crossagents.collapsed");
+const foldedPlugins = storedSet("crossagents.sidebar.foldedPages");
 const usePinned = pins.use;
 const togglePinned = pins.toggle;
 const useCollapsed = collapsedGroups.use;

@@ -169,6 +169,7 @@ test("a version switch cleans the old registrations first, then imports the new 
       {
         activate: (ca) => {
           ca.tabs.register({ id: "panel", label: "v1", render: () => null });
+          ca.pages.register({ id: "main", render: () => "detail", sidebar: ({ extension }) => extension + " summary" });
           ca.toolCards.register("report", () => null);
           return () => {
             ownCleanups++;
@@ -181,6 +182,7 @@ test("a version switch cleans the old registrations first, then imports the new 
       {
         activate: (ca) => {
           ca.tabs.register({ id: "panel", label: "v2", render: () => null });
+          ca.pages.register({ id: "main", render: () => "detail v2" });
         },
       },
     ],
@@ -188,6 +190,7 @@ test("a version switch cleans the old registrations first, then imports the new 
   const run = harness([info("a", "fp1")], modules);
   await run.host.start();
   assert.equal(run.host.snapshot().tabs.get("ext:a/panel")!.label, "v1");
+  assert.equal(run.host.snapshot().pages.get("a/main")!.sidebar!({ extension: "a" }), "a summary");
   assert.equal(run.host.snapshot().cards.size, 1, "the bare name is stored qualified");
 
   run.setList([info("a", "fp2")]);
@@ -196,6 +199,8 @@ test("a version switch cleans the old registrations first, then imports the new 
 
   const snapshot = run.host.snapshot();
   assert.equal(snapshot.tabs.get("ext:a/panel")!.label, "v2");
+  assert.equal(snapshot.pages.get("a/main")!.sidebar, undefined);
+  assert.equal(snapshot.pages.get("a/main")!.render({ extension: "a" }), "detail v2");
   assert.equal(snapshot.tabs.size, 1, "the old tab was removed, not duplicated");
   assert.equal(snapshot.cards.size, 0, "a card only the old version registered is gone");
   assert.equal(ownCleanups, 1, "the extension's own cleanup ran");

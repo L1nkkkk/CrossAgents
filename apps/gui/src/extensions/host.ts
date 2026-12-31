@@ -66,6 +66,8 @@ export type PageRegistration = {
   label: string;
   fingerprint: string;
   render: (context: ExtensionPanelContext) => React.ReactNode;
+  /** A compact companion view. The sidebar unmounts it when folded. */
+  sidebar?: (context: ExtensionPanelContext) => React.ReactNode;
 };
 
 export type SettingsRegistration = PageRegistration;
@@ -92,7 +94,7 @@ export type ExtensionCa = {
     register(definition: { id: string; label?: string; render: (context: ExtensionPanelContext) => React.ReactNode }): void;
   };
   pages: {
-    register(definition: { id: string; label?: string; render: (context: ExtensionPanelContext) => React.ReactNode }): void;
+    register(definition: { id: string; label?: string; render: PageRegistration["render"]; sidebar?: PageRegistration["sidebar"] }): void;
   };
   settings: {
     register(definition: { id: string; label?: string; render: (context: ExtensionPanelContext) => React.ReactNode }): void;
@@ -414,8 +416,9 @@ export function createExtensionHost(options: ExtensionHostOptions) {
           guard();
           if (!definition || typeof definition.id !== "string" || !definition.id) throw new Error("page id 必须是非空字符串");
           if (typeof definition.render !== "function") throw new Error("page 需要一个 render 函数");
+          if (definition.sidebar !== undefined && typeof definition.sidebar !== "function") throw new Error("page 的 sidebar 必须是渲染函数");
           rec.pages = rec.pages.filter((page) => page.id !== definition.id);
-          rec.pages.push({ extension: rec.name, id: definition.id, label: definition.label?.trim() || definition.id, fingerprint, render: definition.render });
+          rec.pages.push({ extension: rec.name, id: definition.id, label: definition.label?.trim() || definition.id, fingerprint, render: definition.render, sidebar: definition.sidebar });
           publish();
         },
       },

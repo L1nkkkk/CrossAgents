@@ -157,3 +157,9 @@
   word-break: break-word;
 }
 
+.ext-side-panels { flex:0 1 auto; min-height:0; max-height:32%; overflow:auto; padding:0 10px 4px; }
+.ext-side-panel { border-top:1px solid var(--border); padding:3px 0; overflow-wrap:anywhere; }
+.ext-side-header, .ext-side-header a { display:flex; align-items:center; min-width:0; gap:5px; }
+.ext-side-header a { flex:1; justify-content:space-between; padding:6px 8px 6px 0; font-size:12px; font-weight:600; color:var(--text-2); }
+.ext-side-header a:is(:hover,[aria-current]) { color:var(--accent-text); }
+.ext-side-header span { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }

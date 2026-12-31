@@ -391,7 +391,7 @@ export function activate(ca) {
 | 接口 | 用途 |
 |---|---|
 | `ca.tabs.register` | 工具列的标签页 |
-| `ca.pages.register` | 主区的一个页面，加侧栏入口 |
+| `ca.pages.register` | 主区页面及侧栏入口。可选 `sidebar` 渲染可折叠摘要 |
 | `ca.toolCards.register(toolName, render)` | 自定义某个工具调用在对话里的卡片 |
 | `ca.settings.register` | 插件自己的设置区块 |
 | `ca.styles.add(path)` | 加一份 CSS；颜色用现有的 CSS 变量，换主题自动跟随 |
@@ -400,6 +400,23 @@ export function activate(ca) {
 | `ca.React`、`ca.html`、`useState` 等 | 和主程序共用同一个 React；`html` 是 [htm](https://github.com/developit/htm)，不用构建 |
 
 扩展只能拿到 `ca`，import 不到 `src/` 里的模块。这样内部怎么重构都不会弄坏扩展，`api = 1` 才有意义。
+
+#### 可折叠的侧栏摘要
+
+插件可以在同一页面注册中提供两种视图。桌面界面负责标题链接、折叠、布局和错误隔离。原版 0.4.0 界面忽略 `sidebar`，仍可使用完整页面。支持摘要的界面将入口移到会话列表上方，极简导航模式在「更多工具」中提供链接。
+
+```js
+export function activate(ca) {
+  const h = ca.createElement;
+  ca.pages.register({
+    id: "overview", label: "工作概况",
+    render: () => h("div", null, "完整页面"),
+    sidebar: () => h("small", null, "侧栏摘要"),
+  });
+}
+```
+
+摘要与页面分别挂载，折叠会卸载摘要。多个视图要共用数据时，可以在 `activate` 中创建一份状态，通过 `ca.useSyncExternalStore` 订阅，最后一个视图卸载时停止外部请求。完整示例见[节点监控](NODE-MONITOR.md)和[插件源码](../extensions/node-monitor/gui/index.js)。
 
 ### 要改的地方
 
