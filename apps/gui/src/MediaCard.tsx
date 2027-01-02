@@ -112,7 +112,12 @@ export function MediaCard({
 
   const handlePreviewPdf = async () => {
     const res = loaded ?? (await fetchMedia());
-    if (res) setPdfOpen(true);
+    if (!res) return;
+    if (res.blob.type.split(";")[0] !== "application/pdf") {
+      setError("返回的文件类型不是 PDF，已停止预览。");
+      return;
+    }
+    setPdfOpen(true);
   };
 
   const handleToggleText = async () => {

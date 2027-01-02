@@ -1,5 +1,7 @@
 import { writeClipboard } from "./lib/clipboard";
-import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from "react";
+import { createContext, memo, useContext, useEffect, useRef, useState, type ReactNode } from "react";
+import { mathProps } from "../../shared/replyMath";
+import "../../shared/replyMath.css";
 import { useAvatarImage } from "./avatarImages";
 import { MermaidBlock } from "./mermaid";
 import { ReplyCode, PreviewDialog } from "./ReplyCode";
@@ -218,6 +220,10 @@ export function Prose({ text, doc = false, headingIds, reply = false }: { text: 
 
 const ReplyContext = createContext(false);
 
+const ReplyMath = memo(({ source }: { source: string }) =>
+  <span {...mathProps(source, () => import("katex"))} />,
+);
+
 function FencedCode({ block }: { block: Extract<Block, { t: "code" }> }) {
   const { lang, text, incomplete } = block;
   if (useContext(ReplyContext)) return <ReplyCode lang={lang} text={text} incomplete={incomplete}
@@ -368,6 +374,8 @@ function renderBlocks(blocks: Block[], doc = false, headingIds?: string[], headi
   const flowing = (text: string) => renderInline(parseInline(doc ? softBreaks(text) : text));
   return blocks.map((b, i) => {
     switch (b.t) {
+      case "math":
+        return <ReplyMath key={i} source={b.text} />;
       case "p":
         return <p key={i}>{flowing(b.text)}</p>;
       case "h": {
@@ -435,6 +443,8 @@ function renderInline(spans: Inline[], insideLink = false): ReactNode[] {
   const pictures = new Set<string>();
   const nodes: ReactNode[] = spans.map((s, i) => {
     switch (s.t) {
+      case "math":
+        return <ReplyMath key={i} source={s.text} />;
       case "text":
         return s.text;
       case "code":

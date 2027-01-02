@@ -51,6 +51,12 @@ mod tests {
             &Method::POST,
             "/v1/runs/one/tasks/two/files/resolve"
         ));
+        for scope in ["agents/one", "runs/one", "runs/one/tasks/two"] {
+            let media = format!("/v1/{scope}/files/media");
+            assert!(allowed(&Method::GET, &media));
+            assert!(!allowed(&Method::POST, &media));
+            assert!(!allowed(&Method::GET, &format!("{media}/other")));
+        }
         assert!(allowed(&Method::GET, "/v1/hub/update"));
         assert!(allowed(&Method::POST, "/v1/hub/update/check"));
         assert!(allowed(&Method::POST, "/v1/hub/update/apply"));

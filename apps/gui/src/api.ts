@@ -742,6 +742,10 @@ export const api = {
   filesTree,
   /** A file's text (up to 1 MiB), or `binary` without it. */
   filesContent,
+  filesMedia: (scope: FileScope, path: string, offset: number, limit: number) => {
+    const query = new URLSearchParams({ path, offset: String(offset), limit: String(limit) });
+    return request<MediaContent>("GET", scopePath(scope) + "/files/media?" + query);
+  },
   filesResolve,
   /** Uncommitted changes in the scope's working copy, for the tree's M marks and dots. */
   filesStatus,

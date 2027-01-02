@@ -15,6 +15,7 @@
     "tauri:update-manifest": "node scripts/tauri-update-manifest.mjs",
     "test": "node --test \"src/lib/*.test.ts\" \"src/extensions/*.test.ts\" && node --test scripts/packaging.test.mjs",
     "test:browser": "node scripts/browser-regression.mjs",
+    "test:files": "node scripts/file-preview.browser.mjs",
     "test:browser-page": "node --test scripts/browser-page.test.mjs"
   },
   "devDependencies": {
@@ -41,6 +42,8 @@
   },
   "description": "CrossAgents desktop GUI (Tauri), a pure client of the hub API",
   "dependencies": {
-    "htm": "^3.1.1"
+    "@zip.js/zip.js": "2.41.0",
+    "htm": "^3.1.1",
+    "katex": "0.18.10"
   }
 }

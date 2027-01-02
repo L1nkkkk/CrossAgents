@@ -9,12 +9,15 @@ import { ChevronDown, ChevronLeft, ChevronRight, Copy, ExternalLink, File, FileC
 import type { FileContentResponse } from "@bindings/FileContentResponse";
 import type { FileEntry } from "@bindings/FileEntry";
 import type { FileStatusEntry } from "@bindings/FileStatusEntry";
-import { api, errorText, getBridge, scopeKey, scopePath, type FileScope } from "./api";
+import { api, ApiError, errorText, getBridge, scopeKey, scopePath, type FileScope } from "./api";
 import { browserAvailable, isHtmlPath, openBrowserFile } from "./browser";
 import { DocLinksProvider, FileScopeProvider, Prose } from "./components";
 import { resolvePath } from "./fileResolve";
 import { highlight, langOf, type Lang } from "./lib/highlight";
 import { baseOf, changeIndex, changeMark, currentHeading, dirOf, outlineOf, type ChangeMark, type Heading } from "./lib/files";
+import { binaryPreview, textPreview } from "./lib/filePreview";
+import { BinaryFilePreview, TextFilePreview, PREVIEW_CHUNK } from "./FilePreview";
+import type { MediaContent } from "@bindings/MediaContent";
 import "./files.css";
 
 export type OpenFile = { scope: FileScope; path: string; line?: number };
@@ -85,7 +88,22 @@ export function FileViewerHost() {
 }
 
 type Dir = FileEntry[] | "loading" | { error: string };
-type FileState = FileContentResponse | "loading" | { error: string } | null;
+type ViewerFile = FileContentResponse & { first?: MediaContent };
+type FileState = ViewerFile | "loading" | { error: string } | null;
+
+async function loadPreviewFile(scope: FileScope, path: string): Promise<ViewerFile> {
+  if (!binaryPreview(path)) return api.filesContent(scope, path);
+  const first = await api.filesMedia(scope, path, 0, PREVIEW_CHUNK).catch(e => {
+    if (scope.kind !== "agent" && e instanceof ApiError && e.status === 404 && e.code === "http")
+      throw Error("Hub 未提供工作树媒体预览接口，请更新 Hub 或用默认程序打开。");
+    throw e;
+  });
+  return { path, abs_path: first.path, size: first.size, binary: true, truncated: false, first };
+}
+
+function canOpenFile(file: FileState, path: string | null) {
+  return !!loadedOf(file) || !!(path && binaryPreview(path) && file && file !== "loading" && "error" in file);
+}
 const NO_MARKS: ChangeMark = { files: new Map(), dirs: new Set() };
 /** A file asked for from outside the tree; `nonce` tells asking again from the same file. */
 type Target = { path: string; line?: number; nonce: number };
@@ -97,6 +115,7 @@ function useFileBrowser(scope: FileScope, target: Target | null, initial?: { ope
   const [open, setOpen] = useState<Set<string>>(initial?.open ?? new Set([""]));
   const [root, setRoot] = useState("");
   const [path, setPath] = useState<string | null>(null);
+  const [resolvedNonce, setResolvedNonce] = useState<number>();
   const [line, setLine] = useState<number | undefined>(target?.line);
   const [file, setFile] = useState<FileState>(null);
   const [reloads, setReloads] = useState(0);
@@ -117,14 +136,16 @@ function useFileBrowser(scope: FileScope, target: Target | null, initial?: { ope
     if (!target) return;
     let live = true;
     setLine(target.line);
+    setPath(null);
     setFile("loading");
     resolvePath(scope, target.path).then((rel) => {
       if (!live) return;
       if (!rel) {
-        setPath(target.path);
+        setResolvedNonce(target.nonce);
         setFile({ error: "文件不存在，或不在这个工作区内" });
         return;
       }
+      setResolvedNonce(target.nonce);
       setPath(rel);
       const ups = parentDirs(rel);
       setOpen((s) => new Set([...s, "", ...ups]));
@@ -145,10 +166,10 @@ function useFileBrowser(scope: FileScope, target: Target | null, initial?: { ope
 
   // The file itself.
   useEffect(() => {
-    if (!path) return;
+    if (!path || target?.nonce !== resolvedNonce) return;
     let live = true;
     setFile("loading");
-    api.filesContent(scope, path).then(
+    loadPreviewFile(scope, path).then(
       (r) => live && setFile(r),
       (e) => live && setFile({ error: errorText(e) }),
     );
@@ -156,7 +177,7 @@ function useFileBrowser(scope: FileScope, target: Target | null, initial?: { ope
       live = false;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [path, target?.nonce, reloads]);
+  }, [path, target?.nonce, resolvedNonce, reloads]);
 
   const toggle = (dir: string) => {
     setOpen((s) => {
@@ -269,7 +290,7 @@ function FileViewer({ target }: { target: Current }) {
             {bridge?.openPath && (
               <button
                 className="ghost small"
-                disabled={!loaded}
+                disabled={!canOpenFile(file, path)}
                 title="用系统默认程序打开这个文件"
                 onClick={() => path && bridge.openPath!(scopePath(scope), path).then(({ copy }) => notice.show(copy)).catch((e) => setFile({ error: errorText(e) }))}
               >
@@ -373,7 +394,7 @@ function usePaneBrowser(scope: FileScope, saved?: PaneSaved) {
     }
     let live = true;
     setFile("loading");
-    api.filesContent(scope, active).then(
+    loadPreviewFile(scope, active).then(
       (r) => live && setFile(r),
       (e) => live && setFile({ error: errorText(e) }),
     );
@@ -513,6 +534,7 @@ export function FilesPane({ scope }: { scope: FileScope }) {
   const marks = useMemo(() => changeIndex(b.status), [b.status]);
   const loaded = loadedOf(b.file);
   const markdown = !!loaded && langOf(loaded.path) === "md";
+  const previewable = markdown || !!(loaded && !loaded.binary && !loaded.truncated && textPreview(loaded.path));
   const headings = useMemo(() => (markdown && loaded?.text ? outlineOf(loaded.text) : []), [markdown, loaded?.text]);
   const sourceOfActive = b.active ? (source[b.active] ?? !!b.line) : false;
 
@@ -574,7 +596,7 @@ export function FilesPane({ scope }: { scope: FileScope }) {
         path={b.active}
         line={b.line}
         title={loaded?.abs_path}
-        markdown={markdown}
+        previewable={previewable}
         source={sourceOfActive}
         onSource={setActiveSource}
         outline={outline}
@@ -582,7 +604,7 @@ export function FilesPane({ scope }: { scope: FileScope }) {
         canOutline={headings.length > 0}
         onZoom={() => b.active && openFile({ scope, path: b.active, line: b.line })}
         onReload={b.reload}
-        canOpen={!!bridge?.openPath && !!loaded}
+        canOpen={!!bridge?.openPath && canOpenFile(b.file, b.active)}
         onOpen={(path) => bridge?.openPath?.(scopePath(scope), path).then(({ copy }) => notice.show(copy)).catch((e) => b.setFile({ error: errorText(e) }))}
       />
       {notice.visible && <div className="fv-banner" role="status">打开的是副本，改动不会写回中心</div>}
@@ -594,8 +616,8 @@ export function FilesPane({ scope }: { scope: FileScope }) {
           onLine={b.setLine}
           nonce={b.reloads}
           onFollow={(path, at) => b.openPath(path, at)}
-          source={markdown ? sourceOfActive : undefined}
-          onSource={markdown ? setActiveSource : undefined}
+          source={previewable ? sourceOfActive : undefined}
+          onSource={previewable ? setActiveSource : undefined}
           outline={outline}
           onOutline={setOutline}
         />
@@ -654,7 +676,7 @@ function FileCrumbs({
   path,
   line,
   title,
-  markdown,
+  previewable,
   source,
   onSource,
   outline,
@@ -668,7 +690,7 @@ function FileCrumbs({
   path: string;
   line?: number;
   title?: string;
-  markdown: boolean;
+  previewable: boolean;
   source: boolean;
   onSource: (value: boolean) => void;
   outline: boolean;
@@ -692,7 +714,7 @@ function FileCrumbs({
         {line && <span className="fp-line-tag">第 {line} 行</span>}
       </nav>
       <div className="fp-crumb-actions">
-        {markdown && <DisplayControls source={source} onSource={onSource} outline={outline} onOutline={onOutline} canOutline={canOutline} />}
+        {previewable && <DisplayControls source={source} onSource={onSource} outline={outline} onOutline={onOutline} canOutline={canOutline} />}
         <button className="ghost icon" onClick={onReload} title="重新读取" aria-label="重新读取">
           <RefreshCw size={13} />
         </button>
@@ -713,7 +735,7 @@ function FileCrumbs({
 function DisplayControls({ source, onSource, outline, onOutline, canOutline }: { source: boolean; onSource: (value: boolean) => void; outline: boolean; onOutline: (value: boolean) => void; canOutline: boolean }) {
   return (
     <>
-      <div className="segmented small" role="tablist" aria-label="Markdown 显示方式">
+      <div className="segmented small" role="tablist" aria-label="文件显示方式">
         <button role="tab" aria-selected={!source} className={!source ? "active" : ""} onClick={() => onSource(false)}>
           预览
         </button>
@@ -922,7 +944,6 @@ function FileBody({
   const uid = useId().replace(/:/g, "");
   const text = file && file !== "loading" && !("error" in file) && !file.binary ? (file.text ?? "") : null;
   const lang = file && file !== "loading" && !("error" in file) ? langOf(file.path) : "text";
-  const lines = useMemo(() => (text === null ? [] : highlight(text, lang)), [text, lang]);
   // A link to a line is about the source; otherwise the person's choice holds from file to file.
   const [choice, setChoice] = useState<boolean | null>(null);
   const [ownOutline, setOwnOutline] = useState(true);
@@ -932,7 +953,11 @@ function FileBody({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [nonce]);
   const showSource = source ?? choice ?? !!line;
-  const rendered = lang === "md" && !showSource;
+  const loaded = loadedOf(file);
+  const format = loaded && !loaded.truncated && !loaded.binary ? textPreview(loaded.path) : undefined;
+  const previewable = lang === "md" || !!format;
+  const rendered = previewable && !showSource;
+  const lines = useMemo(() => (text === null || rendered ? [] : highlight(text, lang)), [text, lang, rendered]);
   const showOutline = outline ?? ownOutline;
   const filePath = loadedOf(file)?.path ?? "";
   const docLinks = { dir: filePath.slice(0, Math.max(0, filePath.lastIndexOf("/"))), open: onFollow };
@@ -950,6 +975,7 @@ function FileBody({
 
   if (!file || file === "loading") return <div className="fv-empty">正在读取文件…</div>;
   if ("error" in file) return <div className="fv-empty err">{file.error}</div>;
+  if (file.first) return <BinaryFilePreview key={file.path} scope={scope} path={file.path} first={file.first} />;
   if (file.binary)
     return (
       <div className="fv-empty">
@@ -966,13 +992,15 @@ function FileBody({
           文件较大（{bytes(file.size)}），只显示了前 1 MB 的内容。
         </div>
       )}
-      {line && line > lines.length && <div className="fv-banner">文件只有 {lines.length} 行，没有第 {line} 行。</div>}
-      {lang === "md" && !controlled && (
+      {!rendered && line && line > lines.length && <div className="fv-banner">文件只有 {lines.length} 行，没有第 {line} 行。</div>}
+      {previewable && !controlled && (
         <div className="fv-md-bar">
           <DisplayControls source={showSource} onSource={(value) => setSource(value)} outline={showOutline} onOutline={(value) => setOutline(value)} canOutline={headings.length > 0} />
         </div>
       )}
-      {rendered ? (
+      {rendered && format ? (
+        <TextFilePreview key={file.path} format={format} text={text ?? ""} />
+      ) : rendered ? (
         <MarkdownView text={text ?? ""} scope={scope} links={docLinks} headings={headings} headingIds={headingIds} outline={showOutline} />
       ) : (
       <div className="fv-code" ref={scroller}>

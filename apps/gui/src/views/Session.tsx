@@ -370,25 +370,27 @@ export function SessionView({
             </aside>
           </>
         )}
-        <div className="dock">
-          {/* One strip is enough: the pane beside leaves it to the main one. A run page passes its
-              own strip (`top`), scoped to that run, so the dock's list would add every other run's
-              「告诉你」 (docs/tasks/SELF.md B3). */}
-          {!onClose && !side && <div className="dock-asks" ref={questionArea}><QuestionList agents={everyone} questions={questions} />{questionId && !questions.loading && (!questions.data || !pending(questions.data.items).some((item) => item.id === questionId && item.from === agent.id)) && <p role="alert" className="question-missing">找不到这条待办：它可能已处理、已过期或不属于此会话。{questions.error && ` ${questions.error}`}</p>}</div>}
-          {!onClose && !sidebar.docked && <NeedsYouStrip agents={everyone} tree={runs} />}
-          {!side && <RunStrip runs={liveRuns} agents={everyone} />}
-          <BackgroundJobsBar agent={agent} />
-          <QueuePanel agent={agent} queued={queued} delivery={transcript.delivery} />
-          {incident && !isModerationError(incident) && (
-            <div className="error-bar">
-              <strong role="alert">{errorHint(incident, transcript.exit)}</strong>
-              <span className="mono small" title={incident}>{incident}</span>
-              <Incident key={agent.id + ":" + lastTurn?.message_id} message={incident} exit={transcript.exit}
-                insert={agent.archived_at || draft.trim() ? undefined : setDraft} />
-              {diagnostics && <a className="small" href="#/ext/diagnostics/overview">查看故障历史与节点对照 ↗</a>}
-            </div>
-          )}
-          {poisoned && !agent.archived_at && <SessionModeration agent={agent} turn={poisoned} />}
+        <div className="session-bottom">
+          <div className="dock">
+            {/* One strip is enough: the pane beside leaves it to the main one. A run page passes its
+                own strip (`top`), scoped to that run, so the dock's list would add every other run's
+                「告诉你」 (docs/tasks/SELF.md B3). */}
+            {!onClose && !side && <div className="dock-asks" ref={questionArea}><QuestionList agents={everyone} questions={questions} />{questionId && !questions.loading && (!questions.data || !pending(questions.data.items).some((item) => item.id === questionId && item.from === agent.id)) && <p role="alert" className="question-missing">找不到这条待办：它可能已处理、已过期或不属于此会话。{questions.error && ` ${questions.error}`}</p>}</div>}
+            {!onClose && !sidebar.docked && <NeedsYouStrip agents={everyone} tree={runs} />}
+            {!side && <RunStrip runs={liveRuns} agents={everyone} />}
+            <BackgroundJobsBar agent={agent} />
+            <QueuePanel agent={agent} queued={queued} delivery={transcript.delivery} />
+            {incident && !isModerationError(incident) && (
+              <div className="error-bar">
+                <strong role="alert">{errorHint(incident, transcript.exit)}</strong>
+                <span className="mono small" title={incident}>{incident}</span>
+                <Incident key={agent.id + ":" + lastTurn?.message_id} message={incident} exit={transcript.exit}
+                  insert={agent.archived_at || draft.trim() ? undefined : setDraft} />
+                {diagnostics && <a className="small" href="#/ext/diagnostics/overview">查看故障历史与节点对照 ↗</a>}
+              </div>
+            )}
+            {poisoned && !agent.archived_at && <SessionModeration agent={agent} turn={poisoned} />}
+          </div>
           {agent.archived_at ? (
             <div className="archived-bar">
               <Icon name="archive" size={14} />
@@ -1207,6 +1209,18 @@ function Conversation({
   const first = remembered >= 0 ? remembered : Math.max(0, turns.length - HISTORY_PAGE);
   const visible = first ? turns.slice(first) : turns;
   const follow = useMemo(() => ({ el: ref, stick }), []);
+  // A formula, image or split resize can reflow a reply without another turn
+  // render. Keep each pane pinned independently unless reading older text.
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    const observer = new ResizeObserver(() => {
+      if (stick.current && !pendingScroll.current) el.scrollTop = el.scrollHeight;
+    });
+    observer.observe(el);
+    if (el.firstElementChild) observer.observe(el.firstElementChild, { box: "border-box" });
+    return () => observer.disconnect();
+  }, []);
   const chatProfile = useChatProfile();
   // The run page shows its lead's conversation inside the run's scope: paths there are the run's.
   const outerScope = useFileScope();

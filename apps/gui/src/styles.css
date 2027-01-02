@@ -1072,7 +1072,16 @@ code.bare { background: none; padding: 0; }
 .split .convo-inner { padding-top: 20px; }
 
 /* Above the composer: needs-you strip, run strip, background jobs, queue, errors. Same column as the composer. */
-.dock { display: flex; flex-direction: column; }
+/* Keep messages visible even when a narrow pane stacks questions, work
+   and a pending plan. Leave the input's upward menus outside the scroller. */
+.session-bottom { display: flex; flex-direction: column; min-height: 0; max-height: 65%; }
+.session-bottom > .dock { display: flex; flex-direction: column; overflow: auto; }
+.session-bottom > .dock > * { flex: none; }
+.session-bottom .dock-asks > .asks { max-height: none; }
+.session-bottom > .composer-wrap { flex: none; }
+.session-bottom > .composer-wrap:has(> .plan-dock) { flex: 0 1 auto; overflow: auto; }
+.session-bottom .plan-dock { display: flex; flex-direction: column; max-height: 100%; }
+.session-bottom .plan-dock-body { min-height: 72px; }
 .dock > .needs-you,
 .dock > .run-strip,
 .dock > .bg-jobs-bar,
@@ -1081,7 +1090,7 @@ code.bare { background: none; padding: 0; }
 .dock > .dock-asks,
 .dock > .error-bar,
 .dock > .moderation-bar,
-.dock > .archived-bar {
+.session-bottom > .archived-bar {
   width: calc(100% - var(--pane-gutter) * 2);
   max-width: 780px;
   margin-left: auto;
@@ -1850,7 +1859,7 @@ button.account-who { display: inline-flex; align-items: center; gap: 4px; }
    its composer keep left of it. */
 .pane { position: relative; }
 .pane.with-rail { --pane-rail: 280px; }
-.pane.with-rail .convo, .pane.with-rail .dock { padding-right: var(--pane-rail); }
+.pane.with-rail .convo, .pane.with-rail .session-bottom { padding-right: var(--pane-rail); }
 .rail { position: absolute; top: 14px; right: 14px; width: 250px; max-height: calc(100% - 28px); overflow: auto; display: flex; flex-direction: column; gap: 10px; z-index: 2; }
 .pane > .topbar ~ .rail { top: 64px; max-height: calc(100% - 78px); }
 .rail-card { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-lg); padding: 6px 8px 8px; box-shadow: 0 1px 2px rgba(0, 0, 0, 0.04); }

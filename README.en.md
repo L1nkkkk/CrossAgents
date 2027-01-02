@@ -67,7 +67,7 @@ Manage multiple isolated vendor accounts side by side with live quota windows, c
 ## Key Features
 
 - **Three-Mode Native Desktop Shell (Tauri)**:
-  - **Efficiency Mode**: Full multi-pane workbench with split views, commit graphs, diffs, and workspace file inspector.
+  - **Efficiency Mode**: Full multi-pane workbench with split views, commit graphs, diffs, and a [workspace file inspector](docs/FILE-PREVIEW.md) for images, tables, Office text, notebooks, and media.
   - **Classic Mode**: Narrow floating panel with full-featured in-pane New Session & Chat, vertical OS Node Dock, and native Windows `DwmFlush()` display-refresh edge-dock drawer (zero Aero Snap deformation).
   - **Mini HUD**: Compact always-on-top overlay with collapsible status pill, opacity presets, and blur auto-fade.
 - **Cross-Platform Multi-Node Execution (Windows / macOS / Linux)**: Control your local hub alongside connected remote `crossagents node run` daemons (with built-in NAT traversal, WebRTC P2P relay, and remote directory browsing) from one unified UI.

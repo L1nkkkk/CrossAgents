@@ -263,6 +263,14 @@ async function runUiRegression(page, url) {
     console.log("Workbench save/cancel kept the live composer and draft");
 
     // Simulate a remote split. Hold both large responses until both panes can render.
+    const mathReply = [
+      "### 公式与长回复",
+      "正文内容。\n".repeat(80),
+      "1. **度量 $W^T W$**，径向分量 $n_z = \\sqrt{1-n_x^2-n_y^2}$。",
+      "2. 矩阵群 $GL(4)$，距离 $\\mu\\|Z-Z_{\\text{ref}}\\|^2$。",
+      "$$" + "x+".repeat(120) + "y$$",
+      "回复最后一行",
+    ].join("\n");
     await page.navigate(`${url}/?scenario=agent-workspace-sidebar&check=split`);
     await until("!!document.querySelector('.sidebar .member-top')");
     await js(`(async () => {
@@ -280,6 +288,15 @@ async function runUiRegression(page, url) {
           log.limits.push(new URL(path, location.href).searchParams.get("limit"));
           if (path.includes('slim=true')) log.preview++;
           else { log.full++; await gate; }
+          const response = await original(...args);
+          const transcript = JSON.parse(response.body);
+          const ts = new Date().toISOString();
+          transcript.turns = [{
+            message_id: "math-" + transcript.agent.id, input: "演示", from: {kind:"human"},
+            sent_at: ts, started_at: ts, completed_at: ts, stop_reason: "end_turn",
+            items: [{type: "output", stream: "text", text: ${JSON.stringify(mathReply)}}],
+          }];
+          return {...response, body: JSON.stringify(transcript)};
         }
         return original(...args);
       };
@@ -292,8 +309,25 @@ async function runUiRegression(page, url) {
     assert(split.preview === 2 && split.full === 2 && split.lists === 0, "one preview per pane, no duplicate window lists");
     assert(split.limits.every(limit => limit === "4"), "neither pane loads older turns before scrolling");
     await js("window.releaseDetails()");
-    await until("!document.querySelector('.split-session .convo-inner [role=status]')");
+    await until("!document.querySelector('.split-session .convo-inner > [role=status]')");
     console.log("Remote split rendered both previews before details, without repeating agent or run lists");
+    await until("document.querySelectorAll('.split-session .agent-text math').length === 10");
+    await until("Array.from(document.querySelectorAll('.split-session .convo')).every(el => el.scrollHeight-el.scrollTop-el.clientHeight <= 2)");
+    assert(await js(`[...document.querySelectorAll('.split-session .convo')].every(el => {
+      const long = el.querySelector('.reply-math.display');
+      return el.clientHeight > 100 && el.scrollWidth <= el.clientWidth + 1 && long.scrollWidth > long.clientWidth &&
+        el.querySelector('math msqrt') && el.innerText.includes("回复最后一行");
+    })`), "both panes keep wide equations inside the reply");
+    await js("document.querySelector('.split-session .convo').scrollTop = 320");
+    await js("new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))");
+    await js("document.querySelectorAll('.split-session .convo-inner').forEach(el => el.style.paddingBottom = '360px')");
+    await until("document.querySelectorAll('.split-session .convo')[1].scrollTop > 320");
+    await js("new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))");
+    assert(await js(`(() => {
+      const [a,b] = document.querySelectorAll('.split-session .convo');
+      return Math.abs(a.scrollTop - 320) < 2 && b.scrollHeight-b.scrollTop-b.clientHeight <= 2;
+    })()`), "reflow preserves the left reader and follows only the pinned right pane");
+    console.log("Split equations and independent scroll passed");
     await page.navigate(`${url}/?scenario=tool-images`);
     await until("!!document.querySelector('.steps-summary[aria-expanded=false]') && document.querySelectorAll('.sp-shots .thumb').length === 1");
     await js("document.querySelector('.steps-summary').click()");

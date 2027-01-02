@@ -2,6 +2,29 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { parseBlocks, parseInline, softBreaks } from "./markdown.ts";
 
+test("math stays intact in bold text, lists, and multi-line display blocks", () => {
+  const formula = "$n_z = \\sqrt{1-n_x^2-n_y^2}$";
+  assert.deepEqual(parseInline("**" + formula + "**"), [
+    { t: "strong", children: [{ t: "math", text: formula }] },
+  ]);
+  const display = "\\[\n\\frac{a}{b}\n- c\n\\]";
+  assert.deepEqual(parseBlocks("前文\n" + display + "\n后文"), [
+    { t: "p", text: "前文" }, { t: "math", text: display }, { t: "p", text: "后文" },
+  ]);
+  assert.deepEqual(parseInline("\\(a*b\\) 和 $GL(4)$"), [
+    { t: "math", text: "\\(a*b\\)" }, { t: "text", text: " 和 " }, { t: "math", text: "$GL(4)$" },
+  ]);
+});
+
+test("code, prices and incomplete math stay readable while streaming", () => {
+  assert.deepEqual(parseInline("`$a_b$`，$5 到 $10 和 \\$20"), [
+    { t: "code", text: "$a_b$" }, { t: "text", text: "，$5 到 $10 和 $20" },
+  ]);
+  assert.deepEqual(parseBlocks("$$\nx^2\n```ts\n$x$\n```\n结束"), [
+    { t: "p", text: "$$\nx^2" }, { t: "code", lang: "ts", text: "$x$" }, { t: "p", text: "结束" },
+  ]);
+});
+
 test("a document's hard-wrapped lines join into one paragraph", () => {
   assert.equal(softBreaks("one line"), "one line");
   assert.equal(softBreaks("wrapped\n  here"), "wrapped here");

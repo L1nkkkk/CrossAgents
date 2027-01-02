@@ -4,12 +4,14 @@
 // tables, and inline code, bold, italic, strikethrough and links. Pure; tested in
 // markdown.test.ts.
 
+import { displayEnd, displayStart, withMath } from "../../../shared/replyMath.ts";
 import { fileLinkTarget } from "./filelinks.ts";
 import { mediaKindOfPath } from "./attachments.ts";
 
 export type InlineMediaKind = "audio" | "video" | "pdf" | "text" | "file";
 
 export type Inline =
+  | { t: "math"; text: string }
   | { t: "text"; text: string }
   | { t: "code"; text: string }
   | { t: "strong" | "em" | "del"; children: Inline[] }
@@ -25,6 +27,7 @@ export type Inline =
 export type ListItem = { text: string; children: Block[] };
 
 export type Block =
+  | { t: "math"; text: string }
   | { t: "p"; text: string }
   | { t: "h"; level: number; text: string }
   | { t: "code"; lang: string; text: string; incomplete?: true }
@@ -87,6 +90,15 @@ export function parseBlocks(text: string): Block[] {
       flush();
       i++;
       continue;
+    }
+    if (displayStart.test(line.trimStart())) {
+      const end = displayEnd(lines, i);
+      if (end !== undefined) {
+        flush();
+        blocks.push({ t: "math", text: lines.slice(i, end + 1).join("\n").trim() });
+        i = end + 1;
+        continue;
+      }
     }
     const heading = line.match(HEADING);
     if (heading) {
@@ -185,7 +197,7 @@ export function softBreaks(text: string): string {
   });
 }
 
-const INLINE = /(`+)([\s\S]*?[^`])\1(?!`)|\*\*([\s\S]+?)\*\*|__([\s\S]+?)__|~~([\s\S]+?)~~|\*([^\s*](?:[\s\S]*?[^\s*])?)\*|(?<![\w])_([^\s_](?:[\s\S]*?[^\s_])?)_(?![\w])|!\[([^\]]*)\]\(([^)\s]+)\)|\[([^\]]+)\]\(([^)\s]+)\)|\n/;
+const INLINE = withMath(/(`+)([\s\S]*?[^`])\1(?!`)|\*\*([\s\S]+?)\*\*|__([\s\S]+?)__|~~([\s\S]+?)~~|\*([^\s*](?:[\s\S]*?[^\s*])?)\*|(?<![\w])_([^\s_](?:[\s\S]*?[^\s_])?)_(?![\w])|!\[([^\]]*)\]\(([^)\s]+)\)|\[([^\]]+)\]\(([^)\s]+)\)|\n/);
 
 /** An embedded media or image reference; web addresses stay links since the page loads no remote media. */
 function imageNode(alt: string, target: string, all: string): Inline {
@@ -210,7 +222,9 @@ export function parseInline(text: string): Inline[] {
     }
     if (m.index > 0) out.push({ t: "text", text: rest.slice(0, m.index) });
     const [all, , code, strong, strong2, del, em, em2, imageAlt, imageTarget, label, href] = m;
-    if (imageTarget !== undefined) out.push(imageNode(imageAlt, imageTarget, all));
+    if (m.groups?.math) out.push({ t: "math", text: all });
+    else if (m.groups?.escapedDollar) out.push({ t: "text", text: "$" });
+    else if (imageTarget !== undefined) out.push(imageNode(imageAlt, imageTarget, all));
     else if (code !== undefined) out.push({ t: "code", text: code.trim() });
     else if (strong !== undefined || strong2 !== undefined) out.push({ t: "strong", children: parseInline(strong ?? strong2) });
     else if (del !== undefined) out.push({ t: "del", children: parseInline(del) });
