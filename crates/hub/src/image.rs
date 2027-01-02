@@ -131,11 +131,7 @@ pub fn locate(root: &Path, input: &str) -> Result<PathBuf, FileError> {
 /// extension is an image's, the file is at most [`MAX_IMAGE_BYTES`], and its first bytes
 /// are the format's.
 pub async fn load(abs: &Path, input: &str) -> Result<(ImageType, Vec<u8>), FileError> {
-    let kind = ImageType::of_path(abs).ok_or_else(|| {
-        FileError::BadRequest(format!(
-            "{input} is not an image: images are png, jpg, jpeg, gif, webp, bmp and svg"
-        ))
-    })?;
+    let kind = image_type(abs, input)?;
     let meta = tokio::fs::metadata(abs)
         .await
         .map_err(|_| FileError::NotFound(format!("no file {input}")))?;
@@ -150,19 +146,32 @@ pub async fn load(abs: &Path, input: &str) -> Result<(ImageType, Vec<u8>), FileE
     let bytes = tokio::fs::read(abs)
         .await
         .map_err(|e| FileError::Failed(format!("cannot read {input}: {e}")))?;
+    validate(kind, &bytes, input)?;
+    Ok((kind, bytes))
+}
+
+pub(crate) fn image_type(path: &Path, input: &str) -> Result<ImageType, FileError> {
+    ImageType::of_path(path).ok_or_else(|| {
+        FileError::BadRequest(format!(
+            "{input} is not an image: images are png, jpg, jpeg, gif, webp, bmp and svg"
+        ))
+    })
+}
+
+pub(crate) fn validate(kind: ImageType, bytes: &[u8], input: &str) -> Result<(), FileError> {
     if bytes.len() as u64 > MAX_IMAGE_BYTES {
         return Err(too_big(input, bytes.len() as u64));
     }
-    if !kind.matches(&bytes) {
+    if !kind.matches(bytes) {
         return Err(FileError::BadRequest(format!(
             "{input} does not start like {} (its name and its content disagree)",
             kind.name()
         )));
     }
-    Ok((kind, bytes))
+    Ok(())
 }
 
-fn too_big(input: &str, len: u64) -> FileError {
+pub(crate) fn too_big(input: &str, len: u64) -> FileError {
     FileError::BadRequest(format!(
         "{input} is {:.1} MB; an image may be at most {} MB",
         len as f64 / (1024.0 * 1024.0),

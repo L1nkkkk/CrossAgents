@@ -244,6 +244,41 @@ async fn raw_reads_run_and_task_by_key_and_id() {
         updated_at: now,
     };
     hub.bus.store().insert_task(&task).await.unwrap();
+    // Same relative name, different files. Check paginated reads using a
+    // read-only token and deny an absolute path into another temp workspace.
+    std::fs::write(workspace.path().join("data.csv"), "a,run").unwrap();
+    std::fs::write(task_dir.path().join("data.csv"), "a,job").unwrap();
+    for (suffix, data) in [
+        (String::new(), "cnVu"),
+        (format!("/tasks/{}", task.key), "am9i"),
+        (format!("/tasks/{}", task.id), "am9i"),
+    ] {
+        let url = format!("{base}/v1/runs/{}{suffix}/files/media", run.id);
+        let response = client
+            .get(format!("{url}?path=data.csv&offset=2&limit=3"))
+            .bearer_auth(&hub.read_token)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        let part: crossagents_api_types::MediaContent = response.json().await.unwrap();
+        assert_eq!(part.data, data);
+        assert!(part.eof);
+        assert_eq!(part.offset, 2);
+        assert_eq!(part.size, 5);
+        let outside = home.path().join("other.csv");
+        std::fs::write(&outside, "private").unwrap();
+        let mut query = reqwest::Url::parse(&url).unwrap();
+        query.query_pairs_mut().append_pair("path", &outside.to_string_lossy());
+        let denied = client
+            .get(query)
+            .bearer_auth(&hub.read_token)
+            .send()
+            .await
+            .unwrap();
+        assert!(denied.status().is_client_error());
+    }
     let routes = [
         (
             format!("/v1/runs/{}/files/raw?path=run.bin", run.id),

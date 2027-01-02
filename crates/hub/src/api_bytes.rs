@@ -8,6 +8,7 @@ use axum::{
     routing::get,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use crossagents_api_types::MediaContent;
 use crossagents_core::{Agent, AgentKey, CoreError, RunId, TaskId};
 use crossagents_orchestrator::files::{FileError, FilesScope, resolve_in_root};
 use serde::Deserialize;
@@ -166,30 +167,48 @@ async fn remote_raw(state: &AppState, agent: &Agent, path: &str) -> Result<Respo
     }
     let root = agent.cwd.to_string_lossy().replace('\\', "/");
     let expected = format!("{}/{}", root.trim_end_matches('/'), path);
+    let (_, bytes) = remote_bytes(state, agent, &expected, |part| {
+        if part.path.replace('\\', "/") != expected {
+            return Err(AppError::forbidden("unexpected remote workspace file"));
+        }
+        if part.size > MAX_RAW_FILE_BYTES {
+            return Err(AppError::payload_too_large("remote file exceeds preview limit"));
+        }
+        Ok(())
+    })
+    .await?;
+    Ok(download(path, bytes))
+}
+
+/// Reassemble a node's scoped ReadMedia replies. Each endpoint checks its own
+/// path, type and size restrictions before any chunk is decoded or appended.
+pub(crate) async fn remote_bytes(
+    state: &AppState,
+    agent: &Agent,
+    path: &str,
+    validate: impl Fn(&MediaContent) -> Result<(), AppError>,
+) -> Result<(String, Vec<u8>), AppError> {
     // Leave room for base64 encoding and JSON in node result requests.
     const CHUNK: u64 = 1024 * 1024;
     let mut bytes = Vec::new();
-    let mut total = None;
+    let mut identity = None;
     loop {
         let offset = bytes.len() as u64;
         let part = crate::api_nodes::remote_agent_files_media(
             state,
             agent,
-            &expected,
+            path,
             Some(offset),
             Some(CHUNK),
         )
         .await?
         .0;
-        if part.path.replace('\\', "/") != expected {
-            return Err(AppError::forbidden("unexpected remote workspace file"));
-        }
-        if part.size > MAX_RAW_FILE_BYTES {
-            return Ok(StatusCode::PAYLOAD_TOO_LARGE.into_response());
-        }
+        validate(&part)?;
+        let (canonical, total) = identity.get_or_insert_with(|| (part.path.clone(), part.size));
         let invalid = || CoreError::Agent("inconsistent remote file chunk".into());
         if part.offset != offset
-            || *total.get_or_insert(part.size) != part.size
+            || *total != part.size
+            || *canonical != part.path
             || part.data.len() > (CHUNK as usize).div_ceil(3) * 4
         {
             return Err(invalid().into());
@@ -205,10 +224,11 @@ async fn remote_raw(state: &AppState, agent: &Agent, path: &str) -> Result<Respo
         }
         bytes.extend_from_slice(&chunk);
         if part.eof {
-            return Ok(download(path, bytes));
+            return Ok((part.path, bytes));
         }
     }
 }
+
 async fn run_raw(
     State(state): State<Arc<AppState>>,
     Path(key): Path<String>,

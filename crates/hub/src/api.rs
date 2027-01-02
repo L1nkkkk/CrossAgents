@@ -319,6 +319,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/v1/agents/{key}/files/resolve", post(agent_files_resolve))
         .route("/v1/runs/{key}/files/tree", get(run_files_tree))
         .route("/v1/runs/{key}/files/content", get(run_files_content))
+        .route("/v1/runs/{key}/files/media", get(run_files_media))
         .route("/v1/runs/{key}/files/status", get(run_files_status))
         .route("/v1/runs/{key}/files/search", get(run_files_search))
         .route("/v1/runs/{key}/files/resolve", post(run_files_resolve))
@@ -329,6 +330,10 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route(
             "/v1/runs/{key}/tasks/{task}/files/content",
             get(task_files_content),
+        )
+        .route(
+            "/v1/runs/{key}/tasks/{task}/files/media",
+            get(task_files_media),
         )
         .route(
             "/v1/runs/{key}/tasks/{task}/files/status",
@@ -410,6 +415,10 @@ impl AppError {
 
     pub(crate) fn forbidden(message: impl Into<String>) -> Self {
         Self::new(StatusCode::FORBIDDEN, ErrorCode::Forbidden, message)
+    }
+
+    pub(crate) fn payload_too_large(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::PAYLOAD_TOO_LARGE, ErrorCode::BadRequest, message)
     }
 
     pub(crate) fn internal(message: impl Into<String>) -> Self {
@@ -4241,15 +4250,37 @@ async fn agent_files_image(
             "path is missing: `?path=<an image inside the agent's working directory or the system temp directory>`",
         ));
     }
-    let root = state
-        .orchestrator
-        .files_root(FilesScope::Agent(&agent))
+    let (path, kind, bytes) = if crate::runtime::is_remote_agent(&agent) {
+        // Resolve paths on the owning node, including Windows drive letters
+        // and the node's temp directory. Never fall back to the Hub's disk.
+        let kind = crate::image::image_type(std::path::Path::new(input), input)?;
+        let (path, bytes) = crate::api_bytes::remote_bytes(&state, &agent, input, |part| {
+            if part.size > crate::image::MAX_IMAGE_BYTES {
+                return Err(crate::image::too_big(input, part.size).into());
+            }
+            if part.kind != crossagents_api_types::MediaKind::Image
+                || part.mime != kind.content_type()
+                || crate::image::ImageType::of_path(std::path::Path::new(&part.path)) != Some(kind)
+            {
+                return Err(AppError::bad_request("unexpected remote image type"));
+            }
+            Ok(())
+        })
         .await?;
-    crate::paths::refuse_remote(&root, input)?;
-    let abs = crate::image::locate(&root, input)?;
-    let (kind, bytes) = crate::image::load(&abs, input).await?;
+        crate::image::validate(kind, &bytes, input)?;
+        (path, kind, bytes)
+    } else {
+        let root = state
+            .orchestrator
+            .files_root(FilesScope::Agent(&agent))
+            .await?;
+        crate::paths::refuse_remote(&root, input)?;
+        let abs = crate::image::locate(&root, input)?;
+        let (kind, bytes) = crate::image::load(&abs, input).await?;
+        (abs.display().to_string(), kind, bytes)
+    };
     Ok(Json(ImageContent {
-        path: abs.display().to_string(),
+        path,
         mime: kind.content_type().to_owned(),
         size: bytes.len() as u64,
         data: STANDARD.encode(&bytes),
@@ -4306,6 +4337,44 @@ async fn agent_files_media(
     })
     .await
     .map_err(|e| AppError::from(CoreError::Agent(format!("media read failed: {e}"))))??;
+    Ok(Json(content))
+}
+
+async fn run_files_media(
+    State(state): State<Arc<AppState>>,
+    Path(key): Path<String>,
+    Query(q): Query<MediaQuery>,
+) -> ApiResult<Json<MediaContent>> {
+    let run = resolve_run(&state, &key).await?;
+    workspace_media(&state, FilesScope::Run(run), q).await
+}
+
+async fn task_files_media(
+    State(state): State<Arc<AppState>>,
+    Path((key, task)): Path<(String, String)>,
+    Query(q): Query<MediaQuery>,
+) -> ApiResult<Json<MediaContent>> {
+    let run = resolve_run(&state, &key).await?;
+    let task = resolve_task(&state, run, &task).await?;
+    workspace_media(&state, FilesScope::Task { run, task }, q).await
+}
+
+// Work files belong strictly to the checkout. Unlike conversation media,
+// they must never resolve in the system temp or attachments directories.
+async fn workspace_media(
+    state: &AppState,
+    scope: FilesScope<'_>,
+    q: MediaQuery,
+) -> ApiResult<Json<MediaContent>> {
+    let path = q.path.unwrap_or_default();
+    crate::paths::refuse_remote_in(&state.orchestrator, scope, &path).await?;
+    let root = state.orchestrator.files_root(scope).await?;
+    let content = tokio::task::spawn_blocking(move || {
+        let (abs, rel) = crossagents_orchestrator::files::resolve_in_root(&root, &path)?;
+        crate::media::load_chunk(&abs, &rel, q.offset, q.limit)
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("media read failed: {e}")))??;
     Ok(Json(content))
 }
 

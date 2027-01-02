@@ -962,6 +962,7 @@ async fn user_profile_accepts_raw_base64_and_data_url_avatars() {
 #[tokio::test]
 async fn remote_agent_files_and_node_dirs_end_to_end() {
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
     use crossagents_api_types::{
         FileContentResponse, FileKind, FileSearchResponse, FileTreeResponse, NodeDirsResponse,
         ResolvePathsRequest, ResolvePathsResponse,
@@ -1231,6 +1232,52 @@ async fn remote_agent_files_and_node_dirs_end_to_end() {
         assert_eq!(raw(path).send().await.unwrap().status().as_u16(), 400);
     }
     assert_eq!(preview_reads.load(Ordering::SeqCst), 2);
+
+    // Tool calls usually carry an absolute path. Even if the Hub happens to
+    // have the same directory, only the owning node can read the image.
+    let image = |path: &str| {
+        let mut url =
+            reqwest::Url::parse(&format!("{base}/v1/agents/{}/files/image", agent.id)).unwrap();
+        url.query_pairs_mut().append_pair("path", path);
+        http.get(url).bearer_auth(&hub.token)
+    };
+    let image_rel = "src/图 1.png";
+    let image_path = work.path().join(image_rel);
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    png.resize(1024 * 1024 + 7, 0x5a);
+    std::fs::write(&image_path, &png).unwrap();
+    for path in [image_path.to_str().unwrap(), image_rel] {
+        let result: crossagents_api_types::ImageContent = image(path)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(result.mime, "image/png");
+        assert_eq!(result.size, png.len() as u64);
+        assert_eq!(
+            result.path,
+            dunce::canonicalize(&image_path).unwrap().to_string_lossy()
+        );
+        assert!(STANDARD.decode(&result.data).unwrap() == png);
+    }
+    assert_eq!(preview_reads.load(Ordering::SeqCst), 6);
+    assert_eq!(image("README.md").send().await.unwrap().status(), 400);
+    assert_eq!(preview_reads.load(Ordering::SeqCst), 6);
+    // A media SVG header check alone is weaker than the image endpoint's.
+    std::fs::write(work.path().join("fake.svg"), "<html><svg/></html>").unwrap();
+    assert_eq!(image("fake.svg").send().await.unwrap().status(), 400);
+    std::fs::File::options()
+        .write(true)
+        .open(&image_path)
+        .unwrap()
+        .set_len(crossagents_hub::image::MAX_IMAGE_BYTES + 1)
+        .unwrap();
+    assert_eq!(image(image_rel).send().await.unwrap().status(), 400);
+    assert_eq!(preview_reads.load(Ordering::SeqCst), 8);
 
     // Path traversal must be refused.
     let bad_tree = http
