@@ -16,7 +16,8 @@ if (!host) throw new Error("Could not determine the Rust host target");
 const run = (program, args, cwd = gui) => execFileSync(program, args, { cwd, stdio: "inherit" });
 const npm = (args) => run(process.execPath, [process.env.npm_execpath, ...args]);
 
-run("cargo", ["build", "--release", "--locked", "-p", "crossagents-cli", "-p", "crossagents-link"], repo);
+const jobs = windows ? ["-j", "4"] : [];
+run("cargo", ["build", "--release", "--locked", ...jobs, "-p", "crossagents-cli", "-p", "crossagents-link"], repo);
 const metadata = JSON.parse(execFileSync("cargo", ["metadata", "--no-deps", "--format-version", "1"], {
   cwd: repo, encoding: "utf8",
 }));
@@ -69,4 +70,4 @@ if (!windows && !linux) {
   configs.push("--config", JSON.stringify({ bundle: { icon: ["binaries/icons/icon.icns", "../build/icon.png"] } }));
 }
 npm(["exec", "--", "tauri", "build", ...configs,
-  "--features", "bundled-hub", "--bundles", windows ? "nsis" : linux ? "deb,appimage" : "app,dmg", "--", "--locked"]);
+  "--features", "bundled-hub", "--bundles", windows ? "nsis" : linux ? "deb,appimage" : "app,dmg", "--", "--locked", ...jobs]);
