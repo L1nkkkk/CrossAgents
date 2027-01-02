@@ -2964,7 +2964,7 @@ a {
 .outbox-row span { flex:1; min-width:0; overflow-wrap:anywhere; }
 .delivery-mode { max-width: 6.5em; flex-shrink:0; }
 
-.turn-block:not(:last-of-type) { content-visibility:auto; contain-intrinsic-block-size:auto 240px; }
+.turn-block:not([data-latest]) { content-visibility:auto; contain-intrinsic-block-size:auto 240px; }
 
 .push-options { font-size:13px; }
 .push-options label { display:flex; align-items:center; justify-content:space-between; min-height:38px; }

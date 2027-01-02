@@ -1,0 +1,22 @@
+.reply-math {
+  display: inline-block;
+  max-width: 100%;
+  overflow-x: auto;
+  vertical-align: middle;
+  padding: .1em .05em;
+  white-space: nowrap;
+  word-break: normal;
+  font-size: 1.08em;
+  overscroll-behavior-x: contain;
+}
+
+.reply-math.display {
+  display: block;
+  margin: .55em 0;
+  padding-block: .35em;
+}
+
+.reply-math math[display="block"] {
+  width: max-content;
+  margin: 0 auto;
+}

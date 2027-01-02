@@ -10,10 +10,16 @@ import { copyText } from "../store";
 import type { HubTransport } from "../transport";
 import type { FileChange } from "../types";
 import { MobileMediaCard } from "./MobileMediaCard";
+import { displayEnd, displayStart, mathProps, withMath } from "../../../shared/replyMath";
+import "../../../shared/replyMath.css";
 
 const CanvasReply = lazy(() => import("./CanvasReply"));
+const ReplyMath = memo(({ source }: { source: string }) =>
+  <span {...mathProps(source, () => import("katex"))} />,
+);
 
 type Block =
+  | { kind: "math"; text: string }
   | { kind: "heading"; level: number; text: string }
   | { kind: "code"; lang: string; code: string; closed: boolean }
   | { kind: "quote"; lines: string[] }
@@ -77,6 +83,15 @@ function parseBlocks(text: string): Block[] {
       }
       blocks.push({ kind: "code", lang, code: buf.join("\n"), closed });
       continue;
+    }
+
+    if (displayStart.test(trimmed)) {
+      const end = displayEnd(lines, i);
+      if (end !== undefined) {
+        blocks.push({ kind: "math", text: lines.slice(i, end + 1).join("\n").trim() });
+        i = end + 1;
+        continue;
+      }
     }
 
     // Horizontal rule
@@ -148,6 +163,7 @@ function parseBlocks(text: string): Block[] {
       const nt = next.trim();
       if (
         !nt ||
+        displayStart.test(nt) ||
         /^(`{3,}|~{3,})/.test(nt) ||
         /^#{1,6}\s+/.test(nt) ||
         /^([-*_])(\s*\1){2,}$/.test(nt) ||
@@ -175,8 +191,9 @@ interface MediaCtx {
 
 function renderInline(text: string, ctx?: MediaCtx): ReactNode[] {
   const parts: ReactNode[] = [];
-  const regex =
-    /(`[^`\n]+`|!\[([^\]\n]*)\]\(([^)\s]+)\)|\[([^\]\n]+)\]\(([^)\s]+)\)|\*\*[^*\n]+\*\*|~~[^~\n]+~~|\*[^*\n]+\*|https?:\/\/[^\s)<>]+)/g;
+  const regex = withMath(
+    /(`[^`\n]+`|!\[([^\]\n]*)\]\(([^)\s]+)\)|\[([^\]\n]+)\]\(([^)\s]+)\)|\*\*[^*\n]+\*\*|~~[^~\n]+~~|\*[^*\n]+\*|https?:\/\/[^\s)<>]+)/g,
+  );
   let lastIndex = 0;
   let match: RegExpExecArray | null;
   let key = 0;
@@ -264,6 +281,10 @@ function renderInline(text: string, ctx?: MediaCtx): ReactNode[] {
           );
         }
       }
+    } else if (token === "\\$") {
+      parts.push("$");
+    } else if (match.groups?.math) {
+      parts.push(<ReplyMath key={key++} source={token} />);
     } else if (token.startsWith("**") && token.endsWith("**")) {
       parts.push(<strong key={key++}>{renderInline(token.slice(2, -2), ctx)}</strong>);
     } else if (token.startsWith("~~") && token.endsWith("~~")) {
@@ -335,6 +356,8 @@ function MarkdownBody({
     <div className={`prose ${className}`}>
       {blocks.map((block, idx) => {
         switch (block.kind) {
+          case "math":
+            return <ReplyMath key={idx} source={block.text} />;
           case "code":
             if (reply && block.closed && block.lang.split(/\s+/)[0].toLowerCase() === "ca-canvas") {
               const source = <CodeBlock lang={block.lang} code={block.code} />;

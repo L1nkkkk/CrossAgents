@@ -404,7 +404,10 @@ export function SessionScreen({
   function scrollToBottom(behavior: ScrollBehavior = "smooth") {
     isNearBottomRef.current = true;
     setShowJumpBottom(false);
-    bottomRef.current?.scrollIntoView({ behavior });
+    anchor.current = undefined;
+    setUnread(0);
+    const el = messagesRef.current;
+    if (el) el.scrollTo({ top: el.scrollHeight, behavior });
   }
 
   // Only auto-scroll on initial open or when user is already near the bottom (never hijack reading older turns).
@@ -424,6 +427,20 @@ export function SessionScreen({
       bottomRef.current?.scrollIntoView({behavior:"auto"});
     }
   }, [lastTurnId, lastItemLen]);
+
+  // Lazy equations, diagrams and the composer can resize after the last
+  // text event. Follow these changes only while the reader is at the end.
+  useEffect(() => {
+    const el = messagesRef.current;
+    const last = el?.querySelector<HTMLElement>("[data-latest]");
+    if (!el || !last) return;
+    const observer = new ResizeObserver(() => {
+      if (isNearBottomRef.current) el.scrollTop = el.scrollHeight;
+    });
+    observer.observe(el);
+    observer.observe(last);
+    return () => observer.disconnect();
+  }, [agentId, lastTurnId]);
 
   const previousTurn = useRef(lastTurnId);
   useEffect(() => {
@@ -692,7 +709,8 @@ export function SessionScreen({
                 );
 
                 return (
-                  <div key={turn.message_id} data-turn={turn.message_id} className="turn-block">
+                  <div key={turn.message_id} data-turn={turn.message_id}
+                    data-latest={turn.message_id === lastTurnId || undefined} className="turn-block">
                     {hasPersonContent && (
                       <div className="person-turn">
                         <div className="person-turn-col">
@@ -812,7 +830,7 @@ export function SessionScreen({
           <button
             type="button"
             className="scroll-bottom-btn"
-            onClick={() => scrollToBottom("smooth")}
+            onClick={() => scrollToBottom("instant")}
             aria-label="回到底部"
             title="回到底部"
           >

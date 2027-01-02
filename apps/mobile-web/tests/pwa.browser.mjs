@@ -19,6 +19,20 @@ test("installed shell starts offline, preserves draft and drains exactly once", 
     models_known:true,models:[{id:"demo",efforts:["high"]}]});
   const accounts = [account("local-user","local"), account("other-user","pc")];
   const messages = [];
+  const reply = [
+    "### 三、矩阵与向量示例",
+    "这是长回复中的一个段落。\n\n".repeat(12),
+    "1. **矩阵乘法（$W^T W$ 的结果）**，使用 $J^T J$ 替代。",
+    "2. 单位向量的径向分量 $n_z = \\sqrt{1-n_x^2-n_y^2}$。",
+    "3. 示例包含 **$GL(4)$ 群**。",
+    "- 迭代 $K$ 步求出 $Z_{\\text{ref}}$，计算距离 $\\mu\\|Z-Z_{\\text{ref}}\\|^2$。",
+    "", "\\[", "\\frac{a}{b} + \\sqrt{c}", "\\]", "",
+    "$$" + "x+".repeat(50) + "y$$",
+    "", "行内代码 `$n_z$` 和价格 $5 到 $10，括号公式 \\(x^2\\)。",
+    "```txt", "$W^T W$", "```",
+    "保留错误 $\\notARealMacro{x}$，未完成 $a + b",
+    "", "回复最后一行",
+  ].join("\n");
   const errors = [];
   let broken = false;
   let releaseOverride;
@@ -101,7 +115,7 @@ test("installed shell starts offline, preserves draft and drains exactly once", 
         "/v1/runs/r":{run,tasks:run.status === "awaiting_approval" ? [] : [{id:"t",title:"检查工作组",status:"reviewing",reviewer:"a"}]},
         "/v1/agents/a/transcript":{agent,delivery:{state:"turn"},capabilities:{steer:true},turns:[{
           message_id:"canvas",input:"LOD",sent_at:agent.created_at,completed_at:agent.created_at,
-          items:[{type:"output",stream:"text",text:'```ca-canvas\n{"type":"lod"}\n```'}],
+          items:[{type:"output",stream:"text",text:'```ca-canvas\n{"type":"lod"}\n```\n'+reply}],
         }],last_seq:1},
         "/v1/questions":{items:[]}, "/v1/nodes":{nodes:[]}, "/v1/quota":{accounts},
       };
@@ -204,6 +218,32 @@ test("installed shell starts offline, preserves draft and drains exactly once", 
   await page.getByText("管理账号分组 · 1 个实例",{exact:true}).first().waitFor();
   assert.ok(split.member.account_id);
   await page.goto(url+"/#session?id=a");
+  const formulas = page.locator(".reply-math math");
+  await formulas.first().waitFor();
+  assert.equal(await formulas.count(),10);
+  assert.equal(await page.locator("strong math").count(),2);
+  assert.equal(await page.locator("math msqrt").count(),2);
+  assert.equal(await page.locator("math mfrac").count(),1);
+  assert.equal(await page.locator(".md-inline-code").first().innerText(),"$n_z$");
+  assert.equal(await page.locator("pre").filter({hasText:"$W^T W$"}).count(),1);
+  const prose = await page.locator(".assistant-body .prose").innerText();
+  for (const text of ["$5 到 $10", "$\\notARealMacro{x}$", "$a + b"]) assert.ok(prose.includes(text), text);
+  assert.ok(await page.locator(".reply-math.display").last().evaluate(el => el.scrollWidth > el.clientWidth));
+  const scroller = page.locator(".session-messages");
+  assert.ok(await scroller.evaluate(el => el.scrollWidth <= el.clientWidth));
+  // Ensure the initial long reply overflows by more than the 120px follow threshold.
+  await page.waitForFunction(() => {
+    const el = document.querySelector(".session-messages");
+    return el.scrollHeight - el.clientHeight > 120 && el.scrollHeight - el.clientHeight - el.scrollTop <= 2;
+  });
+  await scroller.evaluate(el => { el.scrollTop = 0; });
+  await page.getByRole("button",{name:"回到底部"}).click();
+  await page.waitForFunction(() => {
+    const el = document.querySelector(".session-messages");
+    return el.scrollHeight - el.scrollTop - el.clientHeight <= 2;
+  });
+  const last = await page.getByText("回复最后一行",{exact:true}).boundingBox();
+  assert.ok(last.y > 0 && last.y + last.height <= (await page.locator(".composer-dock").boundingBox()).y);
   const lod = page.locator(".mobile-canvas #lod");
   await lod.press("ArrowRight");
   assert.equal(await page.locator(".mobile-canvas #num").innerText(),"4.250");
@@ -228,6 +268,8 @@ test("installed shell starts offline, preserves draft and drains exactly once", 
   await context.setOffline(true);
   await page.reload({waitUntil:"domcontentloaded"});
   assert.equal(await box.inputValue(),"first draft");
+  await formulas.first().waitFor();
+  assert.equal(await formulas.count(),10);
   await lod.press("Home");
   assert.equal(await page.locator(".mobile-canvas #num").innerText(),"0.000");
   await page.locator(".composer-send-btn").click();
@@ -264,7 +306,37 @@ test("installed shell starts offline, preserves draft and drains exactly once", 
   await Promise.all([page.waitForEvent("domcontentloaded"),page.locator(".update-prompt .accent").click()]);
   assert.equal(await box.inputValue(),"after upgrade");
   await page.getByText("hello world",{exact:true}).waitFor();
+  // The first events can replay against the cached Canvas turn before the
+  // delayed snapshot replaces it. Test reading positions on the new snapshot.
+  await page.locator('[data-turn="canvas"]').waitFor({state:"detached"});
+  await page.locator('[data-turn="m"]').getByText("hello world",{exact:true}).waitFor();
   assert.equal(await page.getByText("incoming",{exact:true}).count(),1);
+  // A long answer can arrive in multiple events, even mid-formula.
+  const output = (seq,text) => stream.write("data: "+JSON.stringify({
+    seq,type:"agent.output",ts:agent.created_at,data:{id:"a",message_id:"m",text},
+  })+"\n\n");
+  output(6,"\n\n"+"流式输出的正文。\n".repeat(240)+"\n$n_z = \\sqrt{1-");
+  await page.getByText("$n_z = \\sqrt{1-",{exact:true}).waitFor();
+  output(7,"n_x^2-n_y^2}$\n\n第一段结束");
+  const streamed = page.locator('[data-turn="m"] .assistant-body');
+  await streamed.locator("math msqrt").waitFor();
+  const atBottom = () => {
+    const el = document.querySelector(".session-messages");
+    return el.scrollHeight - el.scrollTop - el.clientHeight <= 2;
+  };
+  await page.waitForFunction(atBottom);
+  await scroller.evaluate(el => { el.scrollTop = 120; });
+  const jump = page.getByRole("button",{name:"回到底部"});
+  await jump.waitFor();
+  output(8,"\n\n完整结尾 $GL(4)$");
+  await page.getByText(/完整结尾/).waitFor();
+  assert.equal(await scroller.evaluate(el => el.scrollTop),120);
+  await streamed.locator("math").nth(1).waitFor();
+  assert.equal(await streamed.locator("math").count(),2);
+  await jump.click();
+  await page.waitForFunction(atBottom);
+  assert.ok(await page.getByText(/完整结尾/).evaluate(el =>
+    el.getBoundingClientRect().bottom <= document.querySelector(".composer-dock").getBoundingClientRect().top));
   await page.getByRole("button",{name:"返回",exact:true}).click();
   await page.getByText("草稿",{exact:true}).waitFor();
   await page.locator(".agent-row").filter({hasText:"PWA Fixture"}).click();
